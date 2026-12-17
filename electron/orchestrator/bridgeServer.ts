@@ -64,6 +64,12 @@ export interface BridgeHandlers {
     workspaceMode?: 'worktree' | 'direct';
     projectPath?: string;
   }) => Promise<unknown>;
+  onDotsSetup?: (payload: {
+    enabled?: boolean;
+    autoStartTunnel?: boolean;
+    startTunnel?: boolean;
+    preferred?: 'ngrok' | 'cloudflared';
+  }) => Promise<unknown>;
   onGetSnapshot?: () => unknown;
 }
 
@@ -239,6 +245,16 @@ export class LocalBridgeServer {
               text: String(body.text || ''),
               workspaceMode: body.workspaceMode as 'worktree' | 'direct' | undefined,
               projectPath: body.projectPath ? String(body.projectPath) : undefined,
+            });
+          } else if (req.url === '/api/dots/setup' && this.handlers.onDotsSetup) {
+            result = await this.handlers.onDotsSetup({
+              enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+              autoStartTunnel: typeof body.autoStartTunnel === 'boolean' ? body.autoStartTunnel : undefined,
+              startTunnel: typeof body.startTunnel === 'boolean' ? body.startTunnel : undefined,
+              preferred:
+                body.preferred === 'ngrok' || body.preferred === 'cloudflared'
+                  ? body.preferred
+                  : undefined,
             });
           } else {
             res.writeHead(404, { 'Content-Type': 'application/json' });

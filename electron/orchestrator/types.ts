@@ -87,6 +87,7 @@ export interface DotsBridgeSettings {
   requireOAuth: boolean;
   publicUrl: string;
   ngrokDomain?: string;
+  autoStartTunnel?: boolean;
 }
 
 export interface DotsSubscriptionSummary {

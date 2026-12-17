@@ -233,6 +233,36 @@ export class OrchestratorEngine {
         }
         return res;
       },
+      onDotsSetup: async (payload) => {
+        const curr = this.store.getSettings();
+        const nextDots = {
+          ...curr.dotsBridge,
+          ...(typeof payload.enabled === 'boolean' ? { enabled: payload.enabled } : {}),
+          ...(typeof payload.autoStartTunnel === 'boolean'
+            ? { autoStartTunnel: payload.autoStartTunnel }
+            : {}),
+        };
+        const nextAgents = {
+          ...curr.agents,
+          dots: {
+            ...curr.agents.dots,
+            ...(typeof payload.enabled === 'boolean' ? { enabled: payload.enabled } : {}),
+          },
+        };
+        this.store.updateSettings({ dotsBridge: nextDots, agents: nextAgents });
+        await this.dotsBridge.applySettings(nextDots);
+        let tunnelRes: { ok: boolean; publicUrl?: string; error?: string } | undefined;
+        if (payload.startTunnel && nextDots.enabled) {
+          tunnelRes = await this.dotsBridge.startTunnel(payload.preferred);
+        }
+        this.syncDotsStatusIntoAgentMaps();
+        this.emitSnapshot();
+        return {
+          ok: tunnelRes ? tunnelRes.ok : true,
+          tunnel: tunnelRes,
+          status: this.dotsBridge.getStatus(),
+        };
+      },
     });
   }
 
@@ -241,6 +271,9 @@ export class OrchestratorEngine {
     const dotsCfg = this.store.getSettings().dotsBridge;
     if (dotsCfg?.enabled) {
       await this.dotsBridge.applySettings(dotsCfg);
+      if (dotsCfg.autoStartTunnel && !dotsCfg.publicUrl?.trim()) {
+        void this.dotsBridge.startTunnel();
+      }
     }
     await this.refreshCliStatuses();
   }

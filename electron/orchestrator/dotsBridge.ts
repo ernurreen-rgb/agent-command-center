@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -150,6 +151,25 @@ function postWebhookJson(
   });
 }
 
+function hasNgrokAuthtoken(): boolean {
+  const candidates = [
+    path.join(process.env.LOCALAPPDATA || '', 'ngrok', 'ngrok.yml'),
+    path.join(os.homedir(), '.config', 'ngrok', 'ngrok.yml'),
+    path.join(os.homedir(), '.ngrok2', 'ngrok.yml'),
+  ];
+  for (const file of candidates) {
+    try {
+      if (file && fs.existsSync(file)) {
+        const text = fs.readFileSync(file, 'utf8');
+        if (/^\s*authtoken\s*:\s*\S+/m.test(text)) return true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
 function findTunnelExecutable(name: 'ngrok' | 'cloudflared'): string | null {
   if (process.platform === 'win32') {
     try {
@@ -167,6 +187,7 @@ function findTunnelExecutable(name: 'ngrok' | 'cloudflared'): string | null {
     const localApp = process.env.LOCALAPPDATA || '';
     const candidates = [
       path.join(localApp, 'Microsoft', 'WindowsApps', `${name}.exe`),
+      path.join(localApp, 'Microsoft', 'WinGet', 'Links', `${name}.exe`),
       `C:\\Program Files\\${name}\\${name}.exe`,
       `C:\\Program Files (x86)\\${name}\\${name}.exe`,
     ];
@@ -529,6 +550,7 @@ export class DotsBridgeServer {
 
     const ngrokExe = findTunnelExecutable('ngrok');
     const cfExe = findTunnelExecutable('cloudflared');
+    const preferNgrok = Boolean(ngrokExe && hasNgrokAuthtoken() && this.settings.ngrokDomain?.trim());
     const choice: 'ngrok' | 'cloudflared' | null =
       preferred === 'cloudflared'
         ? cfExe
@@ -536,11 +558,19 @@ export class DotsBridgeServer {
           : ngrokExe
             ? 'ngrok'
             : null
-        : ngrokExe
-          ? 'ngrok'
-          : cfExe
-            ? 'cloudflared'
-            : null;
+        : preferred === 'ngrok'
+          ? ngrokExe
+            ? 'ngrok'
+            : cfExe
+              ? 'cloudflared'
+              : null
+          : preferNgrok
+            ? 'ngrok'
+            : cfExe
+              ? 'cloudflared'
+              : ngrokExe
+                ? 'ngrok'
+                : null;
 
     if (!choice) {
       this.tunnelError = 'Не найден ngrok или cloudflared. Установи ngrok или вставь свой HTTPS URL.';
@@ -602,21 +632,27 @@ export class DotsBridgeServer {
         ? 'Нужен бесплатный authtoken ngrok (dashboard.ngrok.com) — вставь его ниже.'
         : stderrBuf.trim().slice(0, 220) || 'Не удалось поднять туннель ngrok.';
       this.stopTunnel();
+      if (!preferred && cfExe) {
+        return this.startTunnel('cloudflared');
+      }
       this.tunnelError = hint;
       this.callbacks.onStatusChanged();
       return { ok: false, error: hint };
     }
 
     if (choice === 'cloudflared' && cfExe) {
-      const proc = spawn(cfExe, ['tunnel', '--url', `http://127.0.0.1:${this.runningPort}`], {
+      const proc = spawn(cfExe, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${this.runningPort}`], {
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.tunnelProc = proc;
       this.tunnelProvider = 'cloudflared';
       let foundUrl = '';
+      let cfLog = '';
       const onOut = (d: Buffer) => {
-        const m = d.toString('utf8').match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+        const txt = d.toString('utf8');
+        cfLog = (cfLog + txt).slice(-1200);
+        const m = txt.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
         if (m) foundUrl = m[0];
       };
       proc.stdout?.on('data', onOut);
@@ -629,7 +665,7 @@ export class DotsBridgeServer {
         }
       });
 
-      const deadline = Date.now() + 12_000;
+      const deadline = Date.now() + 22_000;
       while (Date.now() < deadline && !foundUrl && proc.exitCode === null) {
         await new Promise((r) => setTimeout(r, 300));
       }
@@ -640,7 +676,7 @@ export class DotsBridgeServer {
         return { ok: true, publicUrl: this.tunnelUrl };
       }
       this.stopTunnel();
-      this.tunnelError = 'Не удалось получить URL от cloudflared.';
+      this.tunnelError = cfLog.trim().slice(-200) || 'Не удалось получить URL от cloudflared.';
       this.callbacks.onStatusChanged();
       return { ok: false, error: this.tunnelError };
     }

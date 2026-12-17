@@ -433,11 +433,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         ? 'Запуск…'
                         : dotsStatus?.tunnelActive && dotsStatus.tunnelProvider !== 'custom'
                           ? `Остановить ${dotsStatus.tunnelProvider}`
-                          : dotsStatus?.tunnelAvailable.ngrok
-                            ? 'Запустить туннель (ngrok)'
-                            : dotsStatus?.tunnelAvailable.cloudflared
-                              ? 'Запустить туннель (cloudflared)'
-                              : 'Запустить туннель'}
+                          : dotsStatus?.tunnelAvailable.cloudflared && !dotsCfg.ngrokDomain?.trim()
+                            ? 'Запустить туннель (cloudflared)'
+                            : dotsStatus?.tunnelAvailable.ngrok
+                              ? 'Запустить туннель (ngrok)'
+                              : dotsStatus?.tunnelAvailable.cloudflared
+                                ? 'Запустить туннель (cloudflared)'
+                                : 'Запустить туннель'}
                     </button>
 
                     <button
