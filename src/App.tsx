@@ -195,7 +195,6 @@ export default function App() {
   const [feedFilter, setFeedFilter] = useState<FeedFilter>('all');
   const [agentScopeMode, setAgentScopeMode] = useState<AgentScopeMode>('involved');
   const [composerTarget, setComposerTarget] = useState<ComposerTarget>('chief');
-  const [focusedRunId, setFocusedRunId] = useState<string | null>(null);
   const [directiveText, setDirectiveText] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<AttachmentItem[]>([]);
   const [lightboxAttachment, setLightboxAttachment] = useState<AttachmentItem | null>(null);
@@ -645,8 +644,12 @@ export default function App() {
   };
 
   const handleInspectRun = (runId: string) => {
-    setFocusedRunId(runId);
-    setTeamDrawerOpen(true);
+    if (!activeMission) return;
+    void window.commandCenter.openRunInCli(activeMission.id, runId).then((res) => {
+      if (!res.ok && res.message) {
+        setErrorBanner(res.message);
+      }
+    });
   };
 
   const liveElapsed = activeRunningStartedAt
@@ -926,8 +929,6 @@ export default function App() {
               }
               authQuotas={snapshot.authQuotas}
               liveAgents={snapshot.liveAgents}
-              liveStreams={liveStreams}
-              focusedRunId={focusedRunId}
               nowMs={nowMs}
               onPickFolder={() => void window.commandCenter.pickFolder()}
               onOpenProjectContext={(tab) => setProjectContextTab(tab)}

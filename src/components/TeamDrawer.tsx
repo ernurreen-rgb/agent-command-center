@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Brain,
   Code2,
@@ -38,8 +38,6 @@ interface TeamDrawerProps {
   availableModels: Record<AgentId, ModelOption[]>;
   authQuotas: Record<AgentId, AgentAuthQuota>;
   liveAgents: Record<AgentId, LiveAgentState>;
-  liveStreams: Record<string, string[]>;
-  focusedRunId?: string | null;
   nowMs: number;
   onPickFolder: () => void;
   onOpenProjectContext: (tab: ProjectContextTab) => void;
@@ -66,8 +64,6 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   availableModels,
   authQuotas,
   liveAgents,
-  liveStreams,
-  focusedRunId,
   nowMs,
   onPickFolder,
   onOpenProjectContext,
@@ -83,29 +79,9 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   onOpenRunInCli,
   onDiscardWorktree,
 }) => {
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [refreshingQuotas, setRefreshingQuotas] = useState(false);
-  const logEndRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (focusedRunId) {
-      setSelectedRunId(focusedRunId);
-    }
-  }, [focusedRunId]);
 
   const runs = mission?.runs ?? [];
-  const activeRun =
-    runs.find((r) => r.id === selectedRunId) ??
-    runs.find((r) => r.status === 'running') ??
-    null;
-
-  const displayedLines = activeRun
-    ? liveStreams[activeRun.id] ?? activeRun.streamLines ?? []
-    : [];
-
-  useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [displayedLines.length, activeRun?.id]);
 
   const handleRefreshQuotas = async () => {
     setRefreshingQuotas(true);
@@ -416,109 +392,53 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
           </div>
         </section>
 
-        {/* Section 3: Запуски и логи (exact Claude Code Desktop "Результаты" look) */}
+        {/* Section 3: Запуски (single-click opens Antigravity UI / native CLI) */}
         {runs.length > 0 && (
           <section className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11.5px] font-medium text-[#8A8983] dark:text-[#7D7C75]">
-                Запуски ({runs.length})
-              </span>
-              <span className="text-[10.5px] text-[#A3A29A] dark:text-[#6E6D66]">
-                2× клик → открыть
-              </span>
+            <div className="text-[11.5px] font-medium text-[#8A8983] dark:text-[#7D7C75]">
+              Запуски ({runs.length})
             </div>
 
             <div className="space-y-0.5">
-              {runs.map((run) => {
-                const isSelected = activeRun?.id === run.id;
-                return (
-                  <button
-                    key={run.id}
-                    onClick={() => setSelectedRunId(isSelected ? null : run.id)}
-                    onDoubleClick={(e) => {
-                      e.preventDefault();
-                      if (mission) onOpenRunInCli(mission.id, run.id);
-                    }}
-                    title={
-                      run.agent === 'antigravity'
-                        ? 'Клик — лог · Двойной клик — открыть в окне Antigravity UI'
-                        : 'Клик — лог · Двойной клик — открыть сессию в родном CLI'
-                    }
-                    className={`group w-full flex items-center justify-between gap-2 px-1.5 py-1 rounded-md text-left transition cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#F2F1ED] dark:bg-[#2C2B29] text-[#1F1F1E] dark:text-[#ECEBE4]'
-                        : 'text-[#3D3D3A] dark:text-[#BDBCB4] hover:bg-[#F7F7F5] dark:hover:bg-[#262523]'
-                    }`}
-                  >
-                    <span className="inline-flex items-center gap-1.5 min-w-0">
-                      {run.status === 'running' ? (
-                        <Loader2 className="w-3.5 h-3.5 text-[#C66547] animate-spin shrink-0" />
-                      ) : (
-                        <Code2 className="w-3.5 h-3.5 text-[#8A8983] shrink-0" />
-                      )}
-                      <span className="truncate text-[12px]">
-                        {AGENT_META[run.agent].label}:{' '}
-                        {run.taskTitle.replace(/^Chief Directive:\s*/i, '')}
-                      </span>
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 shrink-0">
-                      {run.usage?.durationMs && (
-                        <span className="text-[10.5px] font-code text-[#9B9A93]">
-                          {formatUsageCompact({ durationMs: run.usage.durationMs })}
-                        </span>
-                      )}
-                      <Terminal className="w-3 h-3 text-[#8A8983] opacity-0 group-hover:opacity-80 transition" />
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Quiet expandable log viewer when a run is clicked */}
-            {activeRun && (
-              <div className="mt-2 rounded-lg border border-[#EAEAE6] dark:border-[#32312E] bg-[#F7F7F5] dark:bg-[#171615] p-2.5 max-h-56 overflow-y-auto font-code text-[11px] leading-relaxed select-text">
-                <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-[#EAEAE6] dark:border-[#2C2B29] text-[10px] text-[#8A8983] select-none">
-                  <span className="truncate">{AGENT_META[activeRun.agent].label}</span>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span>
-                      {activeRun.status === 'running'
-                        ? formatStopwatch(activeRun.startedAt, nowMs)
-                        : formatUsageCompact(activeRun.usage)}
-                    </span>
-                    {mission && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenRunInCli(mission.id, activeRun.id)}
-                        title="Открыть эту сессию в родном CLI"
-                        className="inline-flex items-center gap-1 text-[#5C5B57] dark:text-[#BDBCB4] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] hover:underline cursor-pointer font-sans"
-                      >
-                        <Terminal className="w-2.5 h-2.5" />
-                        <span>CLI</span>
-                      </button>
+              {runs.map((run) => (
+                <button
+                  key={run.id}
+                  onClick={() => {
+                    if (mission) onOpenRunInCli(mission.id, run.id);
+                  }}
+                  title={
+                    run.agent === 'antigravity'
+                      ? 'Открыть в окне Antigravity'
+                      : 'Открыть сессию в родном CLI'
+                  }
+                  className="group w-full flex items-center justify-between gap-2 px-1.5 py-1 rounded-md text-left text-[#3D3D3A] dark:text-[#BDBCB4] hover:bg-[#F7F7F5] dark:hover:bg-[#262523] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] transition cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    {run.status === 'running' ? (
+                      <Loader2 className="w-3.5 h-3.5 text-[#C66547] animate-spin shrink-0" />
+                    ) : (
+                      <Code2 className="w-3.5 h-3.5 text-[#8A8983] shrink-0" />
                     )}
-                  </div>
-                </div>
-                {displayedLines.length === 0 ? (
-                  <div className="text-[#9B9A93]">Ожидаю вывод…</div>
-                ) : (
-                  displayedLines.map((line, i) => (
-                    <div
-                      key={i}
-                      className={`break-words whitespace-pre-wrap ${
-                        line.startsWith('[error]') || line.startsWith('[stderr]')
-                          ? 'text-[#B84A39] dark:text-[#E28F72]'
-                          : line.startsWith('Tool →')
-                            ? 'text-[#3B5998] dark:text-[#89A8E0]'
-                            : 'text-[#3D3D3A] dark:text-[#C5C4BC]'
-                      }`}
-                    >
-                      {line}
-                    </div>
-                  ))
-                )}
-                <div ref={logEndRef} />
-              </div>
-            )}
+                    <span className="truncate text-[12px]">
+                      {AGENT_META[run.agent].label}:{' '}
+                      {run.taskTitle.replace(/^Chief Directive:\s*/i, '')}
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                    {run.usage?.durationMs && (
+                      <span className="text-[10.5px] font-code text-[#9B9A93]">
+                        {formatUsageCompact({ durationMs: run.usage.durationMs })}
+                      </span>
+                    )}
+                    {run.agent === 'antigravity' ? (
+                      <ExternalLink className="w-3 h-3 text-[#8A8983] opacity-0 group-hover:opacity-80 transition" />
+                    ) : (
+                      <Terminal className="w-3 h-3 text-[#8A8983] opacity-0 group-hover:opacity-80 transition" />
+                    )}
+                  </span>
+                </button>
+              ))}
+            </div>
           </section>
         )}
 
