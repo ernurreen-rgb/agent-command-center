@@ -117,6 +117,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
     CC_MISSION_ID: opts.missionId,
     CC_CHIEF_AGENT: opts.isChief ? opts.agent : '',
     CC_AGENT_ID: opts.agent,
+    ...(opts.agent === 'claude' && opts.isChief ? { MCP_TOOL_TIMEOUT: '1800000' } : {}),
   };
 
   if (opts.agent === 'claude') {

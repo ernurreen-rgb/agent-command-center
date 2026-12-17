@@ -150,93 +150,135 @@ export class LocalBridgeServer {
         const body = chunks.length ? (JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>) : {};
         const missionId = String(body.missionId || this.activeMissionId || '');
 
-        let result: unknown;
-        if (req.url === '/api/delegate') {
-          result = await this.handlers.onDelegate({
-            missionId,
-            targetAgent: body.targetAgent as AgentId,
-            taskTitle: String(body.taskTitle || 'Subtask'),
-            prompt: String(body.prompt || ''),
-            reuseSession: body.reuseSession !== false,
+        const isLongRunning =
+          req.url === '/api/delegate' ||
+          req.url === '/api/delegate-parallel' ||
+          req.url === '/api/approval';
+
+        // For long-running operations (delegations / human approvals that can take >5 min),
+        // flush HTTP headers immediately and send JSON whitespace keepalive every 15s
+        // so neither headersTimeout nor idle socket timeouts ever fire.
+        let heartbeatTimer: NodeJS.Timeout | null = null;
+        if (isLongRunning) {
+          req.socket?.setTimeout(0);
+          req.socket?.setKeepAlive(true, 15_000);
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
           });
-        } else if (req.url === '/api/delegate-parallel') {
-          const rawTasks = Array.isArray(body.tasks) ? body.tasks : [];
-          result = await this.handlers.onDelegateParallel({
-            missionId,
-            tasks: rawTasks.map((t: Record<string, unknown>) => ({
-              targetAgent: (t.targetAgent || t.target_agent) as AgentId,
-              taskTitle: String(t.taskTitle || t.task_title || 'Parallel Subtask'),
-              prompt: String(t.prompt || ''),
-              reuseSession: t.reuseSession !== false && t.reuse_session !== false,
-            })),
-          });
-        } else if (req.url === '/api/report') {
-          result = await this.handlers.onReport({
-            missionId,
-            author: (body.author as AgentId) || 'claude',
-            title: String(body.title || 'Status Report'),
-            summary: String(body.summary || ''),
-            status: (body.status as ReportStatus) || 'done',
-            filesChanged: Array.isArray(body.filesChanged) ? body.filesChanged.map(String) : undefined,
-            workersUsed: Array.isArray(body.workersUsed) ? (body.workersUsed as AgentId[]) : undefined,
-            risks: Array.isArray(body.risks) ? body.risks.map(String) : undefined,
-            nextSteps: Array.isArray(body.nextSteps) ? body.nextSteps.map(String) : undefined,
-          });
-        } else if (req.url === '/api/approval') {
-          result = await this.handlers.onRequestApproval({
-            missionId,
-            author: (body.author as AgentId) || 'claude',
-            title: String(body.title || 'Approval Required'),
-            description: String(body.description || ''),
-            options: Array.isArray(body.options) ? body.options.map(String) : undefined,
-          });
-        } else if (req.url === '/api/team-status') {
-          result = await this.handlers.onGetTeamStatus(missionId);
-        } else if (req.url === '/api/diff') {
-          result = await this.handlers.onGetProjectDiff(missionId);
-        } else if (req.url === '/api/open-browser' && this.handlers.onOpenInBrowser) {
-          result = await this.handlers.onOpenInBrowser({
-            missionId,
-            target: String(body.target || ''),
-          });
-        } else if (req.url === '/api/directive' && this.handlers.onSendDirective) {
-          result = await this.handlers.onSendDirective({
-            missionId: body.missionId ? String(body.missionId) : undefined,
-            text: String(body.text || ''),
-            chiefAgent: body.chiefAgent as AgentId | undefined,
-            workspaceMode: body.workspaceMode as 'worktree' | 'direct' | undefined,
-            projectPath: body.projectPath ? String(body.projectPath) : undefined,
-          });
-        } else if (req.url === '/api/direct-message' && this.handlers.onSendDirectMessage) {
-          result = await this.handlers.onSendDirectMessage({
-            missionId: body.missionId ? String(body.missionId) : undefined,
-            targetAgent: body.targetAgent as AgentId,
-            text: String(body.text || ''),
-            workspaceMode: body.workspaceMode as 'worktree' | 'direct' | undefined,
-            projectPath: body.projectPath ? String(body.projectPath) : undefined,
-          });
-        } else {
-          res.writeHead(404, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Not found' }));
-          return;
+          res.flushHeaders();
+          heartbeatTimer = setInterval(() => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.write(' ');
+            }
+          }, 15_000);
         }
 
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
+        try {
+          let result: unknown;
+          if (req.url === '/api/delegate') {
+            result = await this.handlers.onDelegate({
+              missionId,
+              targetAgent: body.targetAgent as AgentId,
+              taskTitle: String(body.taskTitle || 'Subtask'),
+              prompt: String(body.prompt || ''),
+              reuseSession: body.reuseSession !== false,
+            });
+          } else if (req.url === '/api/delegate-parallel') {
+            const rawTasks = Array.isArray(body.tasks) ? body.tasks : [];
+            result = await this.handlers.onDelegateParallel({
+              missionId,
+              tasks: rawTasks.map((t: Record<string, unknown>) => ({
+                targetAgent: (t.targetAgent || t.target_agent) as AgentId,
+                taskTitle: String(t.taskTitle || t.task_title || 'Parallel Subtask'),
+                prompt: String(t.prompt || ''),
+                reuseSession: t.reuseSession !== false && t.reuse_session !== false,
+              })),
+            });
+          } else if (req.url === '/api/report') {
+            result = await this.handlers.onReport({
+              missionId,
+              author: (body.author as AgentId) || 'claude',
+              title: String(body.title || 'Status Report'),
+              summary: String(body.summary || ''),
+              status: (body.status as ReportStatus) || 'done',
+              filesChanged: Array.isArray(body.filesChanged) ? body.filesChanged.map(String) : undefined,
+              workersUsed: Array.isArray(body.workersUsed) ? (body.workersUsed as AgentId[]) : undefined,
+              risks: Array.isArray(body.risks) ? body.risks.map(String) : undefined,
+              nextSteps: Array.isArray(body.nextSteps) ? body.nextSteps.map(String) : undefined,
+            });
+          } else if (req.url === '/api/approval') {
+            result = await this.handlers.onRequestApproval({
+              missionId,
+              author: (body.author as AgentId) || 'claude',
+              title: String(body.title || 'Approval Required'),
+              description: String(body.description || ''),
+              options: Array.isArray(body.options) ? body.options.map(String) : undefined,
+            });
+          } else if (req.url === '/api/team-status') {
+            result = await this.handlers.onGetTeamStatus(missionId);
+          } else if (req.url === '/api/diff') {
+            result = await this.handlers.onGetProjectDiff(missionId);
+          } else if (req.url === '/api/open-browser' && this.handlers.onOpenInBrowser) {
+            result = await this.handlers.onOpenInBrowser({
+              missionId,
+              target: String(body.target || ''),
+            });
+          } else if (req.url === '/api/directive' && this.handlers.onSendDirective) {
+            result = await this.handlers.onSendDirective({
+              missionId: body.missionId ? String(body.missionId) : undefined,
+              text: String(body.text || ''),
+              chiefAgent: body.chiefAgent as AgentId | undefined,
+              workspaceMode: body.workspaceMode as 'worktree' | 'direct' | undefined,
+              projectPath: body.projectPath ? String(body.projectPath) : undefined,
+            });
+          } else if (req.url === '/api/direct-message' && this.handlers.onSendDirectMessage) {
+            result = await this.handlers.onSendDirectMessage({
+              missionId: body.missionId ? String(body.missionId) : undefined,
+              targetAgent: body.targetAgent as AgentId,
+              text: String(body.text || ''),
+              workspaceMode: body.workspaceMode as 'worktree' | 'direct' | undefined,
+              projectPath: body.projectPath ? String(body.projectPath) : undefined,
+            });
+          } else {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Not found' }));
+            return;
+          }
+
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+          }
+          if (!isLongRunning && !res.headersSent) {
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          }
+          res.end(JSON.stringify(result));
+        } finally {
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+          }
+        }
       } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+        }
+        if (!res.writableEnded) {
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          );
+        }
       }
     });
 
-    // Long timeout because request_approval waits for the human user in the Desktop App
+    // Disable request/header timeouts for long delegations & approvals; keep idle keepAlive reasonable
     this.server.requestTimeout = 0;
     this.server.headersTimeout = 0;
+    this.server.keepAliveTimeout = 5_000;
+    this.server.setTimeout(0);
 
     return new Promise<number>((resolve, reject) => {
       this.server!.once('error', reject);

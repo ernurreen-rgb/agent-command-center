@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -28,6 +29,52 @@ function resolveBridgeConfig() {
   return { url, token, missionId, chiefAgent };
 }
 
+function postJsonNoTimeout(targetUrl, token, payload) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const bodyStr = JSON.stringify(payload);
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: parsed.pathname + parsed.search,
+        method: 'POST',
+        agent: false,
+        timeout: 0,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(bodyStr),
+          'Connection': 'close',
+          'x-cc-token': token,
+        },
+      },
+      (res) => {
+        res.socket?.setTimeout(0);
+        res.socket?.setKeepAlive(true, 15_000);
+        const chunks = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8').trim();
+          resolve({
+            ok: (res.statusCode ?? 500) >= 200 && (res.statusCode ?? 500) < 300,
+            status: res.statusCode ?? 500,
+            text,
+          });
+        });
+        res.on('error', reject);
+      }
+    );
+    req.setTimeout(0);
+    req.on('socket', (sock) => {
+      sock.setTimeout(0);
+      sock.setKeepAlive(true, 15_000);
+    });
+    req.on('error', reject);
+    req.write(bodyStr);
+    req.end();
+  });
+}
+
 async function callBridge(endpoint, body) {
   const cfg = resolveBridgeConfig();
   if (!cfg.url || !cfg.token) {
@@ -37,24 +84,22 @@ async function callBridge(endpoint, body) {
     };
   }
 
-  const res = await fetch(`${cfg.url}${endpoint}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-cc-token': cfg.token,
-    },
-    body: JSON.stringify({
+  try {
+    const res = await postJsonNoTimeout(`${cfg.url}${endpoint}`, cfg.token, {
       missionId: cfg.missionId,
       author: cfg.chiefAgent,
       ...body,
-    }),
-  });
-
-  const text = await res.text();
-  try {
-    return JSON.parse(text);
-  } catch {
-    return { ok: res.ok, raw: text };
+    });
+    try {
+      return JSON.parse(res.text);
+    } catch {
+      return { ok: res.ok, raw: res.text };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Bridge request error: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 }
 

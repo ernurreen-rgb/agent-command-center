@@ -11,6 +11,7 @@
  *   node ccTool.mjs approval --title "Подтверждение" --description "Детали" --options "Одобрить,Отклонить"
  */
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -76,20 +77,54 @@ async function post(endpoint, payload) {
     console.error('Command Center bridge is not running.');
     process.exit(1);
   }
-  const res = await fetch(`${cfg.url}${endpoint}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-cc-token': cfg.token,
-    },
-    body: JSON.stringify({
-      missionId: cfg.missionId,
-      author: cfg.author,
-      ...payload,
-    }),
+  const parsed = new URL(`${cfg.url}${endpoint}`);
+  const bodyStr = JSON.stringify({
+    missionId: cfg.missionId,
+    author: cfg.author,
+    ...payload,
   });
-  const text = await res.text();
-  console.log(text);
+
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: parsed.pathname + parsed.search,
+        method: 'POST',
+        agent: false,
+        timeout: 0,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(bodyStr),
+          'Connection': 'close',
+          'x-cc-token': cfg.token,
+        },
+      },
+      (response) => {
+        response.socket?.setTimeout(0);
+        response.socket?.setKeepAlive(true, 15_000);
+        const chunks = [];
+        response.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        response.on('end', () => {
+          resolve({
+            ok: (response.statusCode ?? 500) >= 200 && (response.statusCode ?? 500) < 300,
+            text: Buffer.concat(chunks).toString('utf8').trim(),
+          });
+        });
+        response.on('error', reject);
+      }
+    );
+    req.setTimeout(0);
+    req.on('socket', (sock) => {
+      sock.setTimeout(0);
+      sock.setKeepAlive(true, 15_000);
+    });
+    req.on('error', reject);
+    req.write(bodyStr);
+    req.end();
+  });
+
+  console.log(res.text);
   if (!res.ok) process.exit(1);
 }
 
