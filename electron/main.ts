@@ -1,7 +1,9 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import http from 'node:http';
+import net from 'node:net';
+import { spawn, type ChildProcess } from 'node:child_process';
 import {
   app,
   BrowserWindow,
@@ -20,10 +22,130 @@ import { LocalPreviewServer } from './orchestrator/previewServer';
 import type { AgentId, AppSettings, AttachmentItem, WorkspaceMode } from './orchestrator/types';
 
 let mainWindow: BrowserWindow | null = null;
+let agyHubWindow: BrowserWindow | null = null;
+let agyHubProcess: ChildProcess | null = null;
+let agyHubPort = 0;
 let tray: Tray | null = null;
 let engine: OrchestratorEngine | null = null;
 let previewServer: LocalPreviewServer | null = null;
 let isQuitting = false;
+
+function findFreeLocalPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function checkHttpReady(url: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const req = http.get(url, { timeout: 1000 }, (res) => {
+      res.resume();
+      resolve((res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 500);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+async function ensureAgyHubRunning(agyExe: string, cwd: string): Promise<string> {
+  if (
+    agyHubProcess &&
+    !agyHubProcess.killed &&
+    agyHubProcess.exitCode === null &&
+    agyHubPort > 0
+  ) {
+    const existingUrl = `http://127.0.0.1:${agyHubPort}`;
+    if (await checkHttpReady(existingUrl)) {
+      return existingUrl;
+    }
+  }
+
+  if (agyHubProcess && agyHubProcess.exitCode === null) {
+    try {
+      agyHubProcess.kill();
+    } catch {
+      // ignore
+    }
+  }
+
+  const port = await findFreeLocalPort();
+  const child = spawn(agyExe, ['--hub', '--hub-port', String(port)], {
+    cwd,
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  agyHubProcess = child;
+  agyHubPort = port;
+  child.on('exit', () => {
+    if (agyHubProcess === child) {
+      agyHubProcess = null;
+      agyHubPort = 0;
+    }
+  });
+
+  const url = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error('agy --hub завершился раньше запуска.');
+    }
+    if (await checkHttpReady(url)) {
+      return url;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error('Таймаут запуска Antigravity Web UI (--hub).');
+}
+
+function openAgyHubWindow(url: string, sessionId?: string): void {
+  const title = sessionId ? `Antigravity · ${sessionId.slice(0, 8)}` : 'Antigravity';
+  if (agyHubWindow && !agyHubWindow.isDestroyed()) {
+    agyHubWindow.setTitle(title);
+    if (agyHubWindow.isMinimized()) agyHubWindow.restore();
+    agyHubWindow.show();
+    agyHubWindow.focus();
+    agyHubWindow.webContents.reload();
+    return;
+  }
+
+  const initialTheme = engine?.getSnapshot().settings.theme ?? 'light';
+  agyHubWindow = new BrowserWindow({
+    width: 1220,
+    height: 820,
+    minWidth: 860,
+    minHeight: 580,
+    backgroundColor: initialTheme === 'light' ? '#ffffff' : '#1f1e1d',
+    title,
+    icon: createAppIcon(),
+    autoHideMenuBar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  agyHubWindow.webContents.setWindowOpenHandler(({ url: nextUrl }) => {
+    if (/^https?:\/\//i.test(nextUrl)) {
+      void shell.openExternal(nextUrl);
+    }
+    return { action: 'deny' };
+  });
+
+  void agyHubWindow.loadURL(url);
+  agyHubWindow.on('closed', () => {
+    agyHubWindow = null;
+  });
+}
 
 const MIN_UI_ZOOM = 70;
 const MAX_UI_ZOOM = 150;
@@ -622,7 +744,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'cc:open-run-in-cli',
-    (_ev, missionId: string, runId: string): { ok: boolean; message?: string } => {
+    async (_ev, missionId: string, runId: string): Promise<{ ok: boolean; message?: string }> => {
       const snap = engine?.getSnapshot();
       const mission = snap?.missions.find((m) => m.id === missionId);
       const run = mission?.runs.find((r) => r.id === runId);
@@ -644,6 +766,20 @@ function registerIpcHandlers(): void {
         (mission.projectPath && fs.existsSync(mission.projectPath)
           ? mission.projectPath
           : process.cwd());
+
+      // For Antigravity: open its native graphical Web UI (agy --hub) inside a clean desktop window!
+      if (run.agent === 'antigravity') {
+        try {
+          const hubUrl = await ensureAgyHubRunning(cli.executablePath, cwd);
+          openAgyHubWindow(hubUrl, sessionId);
+          return { ok: true };
+        } catch (err) {
+          return {
+            ok: false,
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
 
       const psEscape = (s: string) => `'${s.replace(/'/g, "''")}'`;
       const cliArgs: string[] = [];
@@ -806,6 +942,14 @@ if (!gotLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    if (agyHubProcess && agyHubProcess.exitCode === null) {
+      try {
+        agyHubProcess.kill();
+      } catch {
+        // ignore
+      }
+      agyHubProcess = null;
+    }
     previewServer?.stop();
     engine?.shutdown();
   });

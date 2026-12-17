@@ -424,7 +424,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                 Запуски ({runs.length})
               </span>
               <span className="text-[10.5px] text-[#A3A29A] dark:text-[#6E6D66]">
-                2× клик → CLI
+                2× клик → открыть
               </span>
             </div>
 
@@ -439,7 +439,11 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                       e.preventDefault();
                       if (mission) onOpenRunInCli(mission.id, run.id);
                     }}
-                    title="Клик — лог · Двойной клик — открыть сессию в родном CLI"
+                    title={
+                      run.agent === 'antigravity'
+                        ? 'Клик — лог · Двойной клик — открыть в окне Antigravity UI'
+                        : 'Клик — лог · Двойной клик — открыть сессию в родном CLI'
+                    }
                     className={`group w-full flex items-center justify-between gap-2 px-1.5 py-1 rounded-md text-left transition cursor-pointer ${
                       isSelected
                         ? 'bg-[#F2F1ED] dark:bg-[#2C2B29] text-[#1F1F1E] dark:text-[#ECEBE4]'
