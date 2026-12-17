@@ -646,15 +646,44 @@ function registerIpcHandlers(): void {
           : process.cwd());
 
       const psEscape = (s: string) => `'${s.replace(/'/g, "''")}'`;
+      const agentCfg = snap?.settings.agents[run.agent];
       const cliArgs: string[] = [];
       if (cli.nodeScriptPath) cliArgs.push(cli.nodeScriptPath);
 
       if (run.agent === 'claude') {
         if (sessionId) cliArgs.push('--resume', sessionId);
+        if (agentCfg?.model?.trim()) cliArgs.push('--model', agentCfg.model.trim());
+        if (agentCfg?.effort) cliArgs.push('--effort', agentCfg.effort);
       } else if (run.agent === 'codex') {
         if (sessionId) cliArgs.push('resume', sessionId);
+        if (agentCfg?.model?.trim()) cliArgs.push('-m', agentCfg.model.trim());
+        if (agentCfg?.effort) {
+          const codexEffort = agentCfg.effort === 'max' ? 'xhigh' : agentCfg.effort;
+          cliArgs.push('-c', `model_reasoning_effort="${codexEffort}"`);
+        }
       } else if (run.agent === 'antigravity') {
         if (sessionId) cliArgs.push('--resume', sessionId);
+        const rawModel = agentCfg?.model?.trim();
+        const rawEffort = agentCfg?.effort;
+        let resolvedModel = rawModel;
+        let resolvedEffort: string | undefined = rawEffort || undefined;
+        if (rawModel) {
+          const entry = (snap?.availableModels?.antigravity ?? []).find((m) => m.id === rawModel);
+          if (entry?.effortSlugs) {
+            const order = rawEffort
+              ? [rawEffort, 'xhigh', 'high', 'medium', 'low']
+              : ['high', 'medium', 'xhigh', 'low'];
+            for (const key of order) {
+              if (entry.effortSlugs[key]) {
+                resolvedModel = entry.effortSlugs[key];
+                resolvedEffort = undefined;
+                break;
+              }
+            }
+          }
+        }
+        if (resolvedModel) cliArgs.push('--model', resolvedModel);
+        if (resolvedEffort) cliArgs.push('--effort', resolvedEffort);
       }
 
       if (process.platform === 'win32') {
