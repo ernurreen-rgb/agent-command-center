@@ -761,6 +761,8 @@ export class DotsBridgeServer {
       const proc = spawn(
         sshExe,
         [
+          '-p',
+          '443',
           '-o',
           'StrictHostKeyChecking=no',
           '-o',
@@ -771,12 +773,9 @@ export class DotsBridgeServer {
           'ServerAliveInterval=30',
           '-o',
           'ServerAliveCountMax=3',
-          '-R',
-          `80:127.0.0.1:${this.runningPort}`,
-          'nokey@localhost.run',
-          '--',
-          '--output',
-          'json',
+          '-T',
+          `-R0:127.0.0.1:${this.runningPort}`,
+          'free.pinggy.io',
         ],
         {
           windowsHide: true,
@@ -790,29 +789,9 @@ export class DotsBridgeServer {
       const onOut = (d: Buffer) => {
         const txt = d.toString('utf8');
         sshLog = (sshLog + txt).slice(-1200);
-        for (const line of txt.split(/\r?\n/)) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          if (trimmed.startsWith('{')) {
-            try {
-              const parsed = JSON.parse(trimmed) as {
-                subject?: string;
-                data?: { address?: string };
-              };
-              const addr = parsed.data?.address || parsed.subject;
-              if (addr && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(addr)) {
-                foundUrl = `https://${addr}`;
-                return;
-              }
-            } catch {
-              // not complete json
-            }
-          }
-          const m = trimmed.match(/https:\/\/[a-z0-9.-]+\.lhr\.life/i);
-          if (m) {
-            foundUrl = m[0];
-            return;
-          }
+        const m = txt.match(/https:\/\/[a-z0-9.-]+\.(?:pinggy-free\.link|pinggy\.link|pinggy\.net)/i);
+        if (m) {
+          foundUrl = m[0];
         }
       };
       proc.stdout?.on('data', onOut);

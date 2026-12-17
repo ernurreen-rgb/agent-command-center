@@ -440,7 +440,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {tunnelBusy
                         ? 'Запуск…'
                         : dotsStatus?.tunnelActive && dotsStatus.tunnelProvider !== 'custom'
-                          ? `Остановить (${dotsStatus.tunnelProvider === 'ssh' ? 'localhost.run' : dotsStatus.tunnelProvider})`
+                          ? `Остановить (${dotsStatus.tunnelProvider === 'ssh' ? 'pinggy.io' : dotsStatus.tunnelProvider})`
                           : dotsCfg.ngrokDomain?.trim() && dotsStatus?.tunnelAvailable.ngrok
                             ? 'Запустить туннель (ngrok)'
                             : dotsStatus?.tunnelAvailable.ssh
