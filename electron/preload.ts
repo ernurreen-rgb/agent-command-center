@@ -61,6 +61,11 @@ const api = {
     ipcRenderer.invoke('cc:import-project-instructions', projectPath),
   openProjectFile: (missionId: string | undefined, filePath: string) =>
     ipcRenderer.invoke('cc:open-project-file', missionId, filePath),
+  preparePreview: (missionId?: string, filePath?: string) =>
+    ipcRenderer.invoke('cc:prepare-preview', missionId, filePath),
+  captureWebview: (webContentsId: number, label?: string) =>
+    ipcRenderer.invoke('cc:capture-webview', webContentsId, label),
+  openExternalUrl: (target: string) => ipcRenderer.invoke('cc:open-external-url', target),
   saveAttachment: (payload: {
     name: string;
     mimeType: string;
@@ -104,6 +109,28 @@ const api = {
     const handler = (_ev: Electron.IpcRendererEvent, zoom: number) => callback(zoom);
     ipcRenderer.on('cc:zoom-changed', handler);
     return () => ipcRenderer.removeListener('cc:zoom-changed', handler);
+  },
+
+  onPreviewFilesChanged: (callback: (changedFile: string) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, changedFile: string) => callback(changedFile);
+    ipcRenderer.on('cc:preview-files-changed', handler);
+    return () => ipcRenderer.removeListener('cc:preview-files-changed', handler);
+  },
+
+  onOpenPreview: (
+    callback: (payload: {
+      url: string;
+      baseUrl: string;
+      rootDir: string;
+      htmlFiles: string[];
+    }) => void
+  ) => {
+    const handler = (
+      _ev: Electron.IpcRendererEvent,
+      payload: { url: string; baseUrl: string; rootDir: string; htmlFiles: string[] }
+    ) => callback(payload);
+    ipcRenderer.on('cc:open-preview', handler);
+    return () => ipcRenderer.removeListener('cc:open-preview', handler);
   },
 };
 

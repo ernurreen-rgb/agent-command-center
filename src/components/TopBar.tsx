@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { PanelRight, Pin } from 'lucide-react';
+import { Globe, PanelRight, Pin } from 'lucide-react';
 import { AGENT_META, type AgentId } from '../types';
 
 export type FeedFilter = 'all' | AgentId;
@@ -12,10 +12,12 @@ interface TopBarProps {
   feedFilter: FeedFilter;
   filterCounts: Record<FeedFilter, number>;
   agentScopeMode: AgentScopeMode;
+  previewOpen: boolean;
   teamDrawerOpen: boolean;
   onRenameMission?: (title: string) => void;
   onSelectFeedFilter: (filter: FeedFilter) => void;
   onSelectAgentScopeMode: (mode: AgentScopeMode) => void;
+  onTogglePreview: () => void;
   onToggleTeamDrawer: () => void;
 }
 
@@ -28,10 +30,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   feedFilter,
   filterCounts,
   agentScopeMode,
+  previewOpen,
   teamDrawerOpen,
   onRenameMission,
   onSelectFeedFilter,
   onSelectAgentScopeMode,
+  onTogglePreview,
   onToggleTeamDrawer,
 }) => {
   const [editing, setEditing] = useState(false);
@@ -137,8 +141,21 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       )}
 
-      {/* Right: Clean inspector toggle icon (like Claude Code Desktop top-right) */}
+      {/* Right: Live Preview toggle + Inspector toggle */}
       <div className="flex items-center gap-1 shrink-0">
+        <button
+          onClick={onTogglePreview}
+          title="Открыть / скрыть встроенный Live Preview"
+          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[12px] transition cursor-pointer ${
+            previewOpen
+              ? 'bg-[#F2F1ED] dark:bg-[#2E2D2A] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium'
+              : 'text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] hover:bg-[#F5F4F0] dark:hover:bg-[#2A2926]'
+          }`}
+        >
+          <Globe className="w-3.5 h-3.5" />
+          <span>Превью</span>
+        </button>
+
         <button
           onClick={onToggleTeamDrawer}
           title="Показать / скрыть правую панель"

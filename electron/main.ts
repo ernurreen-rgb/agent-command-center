@@ -13,13 +13,16 @@ import {
   Notification,
   shell,
   Tray,
+  webContents,
 } from 'electron';
 import { OrchestratorEngine } from './orchestrator/engine';
+import { LocalPreviewServer } from './orchestrator/previewServer';
 import type { AgentId, AppSettings, AttachmentItem, WorkspaceMode } from './orchestrator/types';
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let engine: OrchestratorEngine | null = null;
+let previewServer: LocalPreviewServer | null = null;
 let isQuitting = false;
 
 const MIN_UI_ZOOM = 70;
@@ -114,6 +117,7 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      webviewTag: true,
     },
   });
 
@@ -336,6 +340,125 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(
+    'cc:prepare-preview',
+    async (_ev, missionId?: string, filePath?: string) => {
+      try {
+        if (!previewServer) {
+          return { ok: false, error: 'Preview server unavailable.' };
+        }
+        const cleanFile = (filePath || '').trim();
+        if (/^https?:\/\//i.test(cleanFile)) {
+          return { ok: true, url: cleanFile, baseUrl: '', rootDir: '', htmlFiles: [] as string[] };
+        }
+
+        const snap = engine?.getSnapshot();
+        const mission = missionId
+          ? snap?.missions.find((m) => m.id === missionId)
+          : undefined;
+        let rootDir =
+          mission?.workspaceMode === 'worktree' && mission.worktreePath
+            ? mission.worktreePath
+            : mission?.projectPath || snap?.settings.projectPath || '';
+
+        let preferredRel: string | undefined;
+        if (cleanFile) {
+          const stripped = cleanFile.replace(/:\d+(?::\d+)?$/, '');
+          if (path.isAbsolute(stripped) && fs.existsSync(stripped)) {
+            const normRoot = rootDir ? path.resolve(rootDir).toLowerCase() : '';
+            const normTarget = path.resolve(stripped).toLowerCase();
+            if (normRoot && normTarget.startsWith(normRoot + path.sep)) {
+              preferredRel = path.relative(rootDir, stripped);
+            } else {
+              rootDir = path.dirname(stripped);
+              preferredRel = path.basename(stripped);
+            }
+          } else {
+            preferredRel = stripped;
+            if (
+              mission?.projectPath &&
+              rootDir !== mission.projectPath &&
+              !fs.existsSync(path.resolve(rootDir, stripped)) &&
+              fs.existsSync(path.resolve(mission.projectPath, stripped))
+            ) {
+              rootDir = mission.projectPath;
+            }
+          }
+        }
+
+        if (!rootDir || !fs.existsSync(rootDir)) {
+          return { ok: false, error: 'Папка проекта не найдена.' };
+        }
+
+        const info = await previewServer.setRootDir(rootDir, preferredRel);
+        return {
+          ok: true,
+          url: info.entryUrl,
+          baseUrl: info.baseUrl,
+          rootDir: info.rootDir,
+          htmlFiles: info.htmlFiles,
+        };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'cc:capture-webview',
+    async (_ev, webContentsId: number, label?: string) => {
+      try {
+        const wc = webContents.fromId(webContentsId);
+        if (!wc || wc.isDestroyed()) {
+          return { ok: false, error: 'Превью ещё не загружено.' };
+        }
+        const image = await wc.capturePage();
+        if (image.isEmpty()) {
+          return { ok: false, error: 'Не удалось снять скриншот превью.' };
+        }
+        const pngBuf = image.toPNG();
+        const attachDir = path.join(app.getPath('userData'), 'attachments');
+        fs.mkdirSync(attachDir, { recursive: true });
+        const id = `img_${crypto.randomBytes(5).toString('hex')}`;
+        const safeLabel = (label || 'preview')
+          .replace(/[^a-zA-Z0-9а-яА-ЯёЁ_-]/g, '_')
+          .slice(0, 32);
+        const fileName = `${id}_${safeLabel}.png`;
+        const fullPath = path.join(attachDir, fileName);
+        fs.writeFileSync(fullPath, pngBuf);
+
+        const attachment: AttachmentItem = {
+          id,
+          name: `${safeLabel || 'preview'}.png`,
+          path: fullPath,
+          mimeType: 'image/png',
+          sizeBytes: pngBuf.length,
+        };
+        const dataUrl = `data:image/png;base64,${pngBuf.toString('base64')}`;
+        return { ok: true, attachment, dataUrl };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
+    }
+  );
+
+  ipcMain.handle('cc:open-external-url', async (_ev, target: string) => {
+    try {
+      if (!target) return { ok: false };
+      if (/^https?:\/\//i.test(target)) {
+        await shell.openExternal(target);
+        return { ok: true };
+      }
+      if (fs.existsSync(target)) {
+        await shell.openPath(target);
+        return { ok: true };
+      }
+      return { ok: false };
+    } catch {
+      return { ok: false };
+    }
+  });
+
+  ipcMain.handle(
     'cc:save-attachment',
     (
       _ev,
@@ -511,6 +634,12 @@ if (!gotLock) {
       app.setAppUserModelId('AgentCommandCenter');
     }
 
+    previewServer = new LocalPreviewServer((changedFile) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('cc:preview-files-changed', changedFile);
+      }
+    });
+
     const appRootDir = app.getAppPath();
     const bridgeResourcesDir = app.isPackaged
       ? path.join(process.resourcesPath, 'bridge')
@@ -542,6 +671,34 @@ if (!gotLock) {
       },
       onOpenTarget: async (target) => {
         try {
+          const isLocalUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(target);
+          const isLocalHtml = !/^https?:\/\//i.test(target) && /\.html?$/i.test(target);
+
+          if ((isLocalUrl || isLocalHtml) && previewServer && mainWindow && !mainWindow.isDestroyed()) {
+            let url = target;
+            let baseUrl = '';
+            let rootDir = '';
+            let htmlFiles: string[] = [];
+            if (isLocalHtml && fs.existsSync(target)) {
+              const info = await previewServer.setRootDir(
+                path.dirname(target),
+                path.basename(target)
+              );
+              url = info.entryUrl;
+              baseUrl = info.baseUrl;
+              rootDir = info.rootDir;
+              htmlFiles = info.htmlFiles;
+            }
+            mainWindow.webContents.send('cc:open-preview', {
+              url,
+              baseUrl,
+              rootDir,
+              htmlFiles,
+            });
+            showAndFocusWindow();
+            return { ok: true, message: `Opened in Agent Command Center Live Preview: ${url}` };
+          }
+
           if (/^https?:\/\//i.test(target)) {
             await shell.openExternal(target);
             return { ok: true, message: `Opened URL in browser: ${target}` };
@@ -563,6 +720,7 @@ if (!gotLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    previewServer?.stop();
     engine?.shutdown();
   });
 

@@ -29,6 +29,7 @@ import {
   type QuotaWarningInfo,
 } from './components/DirectiveComposer';
 import { LiveActivityStrip } from './components/LiveActivityStrip';
+import { PreviewPane } from './components/PreviewPane';
 import { TeamDrawer } from './components/TeamDrawer';
 import { DiffModal } from './components/DiffModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -200,6 +201,13 @@ export default function App() {
   const [lightboxAttachment, setLightboxAttachment] = useState<AttachmentItem | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [teamDrawerOpen, setTeamDrawerOpen] = useState(true);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [previewBaseUrl, setPreviewBaseUrl] = useState('');
+  const [previewHtmlFiles, setPreviewHtmlFiles] = useState<string[]>([]);
+  const [previewWidth, setPreviewWidth] = useState(500);
+  const [previewReloadTick, setPreviewReloadTick] = useState(0);
+  const [previewLastChanged, setPreviewLastChanged] = useState<string | undefined>(undefined);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
@@ -274,11 +282,28 @@ export default function App() {
       showZoomToast(z);
     });
 
+    const unsubPreviewChanged = window.commandCenter.onPreviewFilesChanged((changedFile) => {
+      setPreviewLastChanged(changedFile);
+      setPreviewReloadTick((n) => n + 1);
+    });
+
+    const unsubOpenPreview = window.commandCenter.onOpenPreview((payload) => {
+      setPreviewUrl(payload.url);
+      setPreviewBaseUrl(payload.baseUrl || '');
+      setPreviewHtmlFiles(payload.htmlFiles || []);
+      setPreviewOpen(true);
+      if (window.innerWidth < 1340) {
+        setTeamDrawerOpen(false);
+      }
+    });
+
     return () => {
       unsubSnap();
       unsubStream();
       unsubFocus();
       unsubZoom();
+      unsubPreviewChanged();
+      unsubOpenPreview();
     };
   }, []);
 
@@ -470,7 +495,37 @@ export default function App() {
     }
   };
 
+  const openPreviewFor = async (missionId?: string, filePath?: string) => {
+    const res = await window.commandCenter.preparePreview(missionId, filePath);
+    if (!res.ok || !res.url) {
+      setErrorBanner(res.error || 'Не удалось открыть Live Preview.');
+      return;
+    }
+    setPreviewUrl(res.url);
+    setPreviewBaseUrl(res.baseUrl || '');
+    setPreviewHtmlFiles(res.htmlFiles || []);
+    setPreviewOpen(true);
+    if (window.innerWidth < 1340) {
+      setTeamDrawerOpen(false);
+    }
+  };
+
+  const handleTogglePreview = () => {
+    if (previewOpen) {
+      setPreviewOpen(false);
+    } else {
+      void openPreviewFor(activeMission?.id);
+    }
+  };
+
   const handleOpenFile = async (filePath: string) => {
+    const clean = filePath.trim();
+    const isHtml = /\.html?(:\d+(?::\d+)?)?$/i.test(clean);
+    const isLocalUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(clean);
+    if (isHtml || isLocalUrl) {
+      await openPreviewFor(activeMission?.id, clean);
+      return;
+    }
     const res = await window.commandCenter.openProjectFile(activeMission?.id, filePath);
     if (!res.ok) {
       setErrorBanner(res.error || `Не удалось открыть файл: ${filePath}`);
@@ -604,6 +659,9 @@ export default function App() {
         onSelectMission={(id) => {
           setSelectedMissionId(id);
           setErrorBanner(null);
+          if (previewOpen && previewBaseUrl && previewUrl.startsWith(previewBaseUrl)) {
+            void openPreviewFor(id);
+          }
         }}
         onCreateMission={() => void handleCreateMission()}
         onUpdateMission={handleUpdateMission}
@@ -627,6 +685,7 @@ export default function App() {
           feedFilter={feedFilter}
           filterCounts={filterCounts}
           agentScopeMode={agentScopeMode}
+          previewOpen={previewOpen}
           teamDrawerOpen={teamDrawerOpen}
           onRenameMission={
             activeMission
@@ -635,6 +694,7 @@ export default function App() {
           }
           onSelectFeedFilter={handleSelectFeedFilter}
           onSelectAgentScopeMode={setAgentScopeMode}
+          onTogglePreview={handleTogglePreview}
           onToggleTeamDrawer={() => setTeamDrawerOpen((v) => !v)}
         />
 
@@ -812,6 +872,27 @@ export default function App() {
               showSuggestions={fullTimeline.length === 0}
             />
           </main>
+
+          {/* Embedded Live Preview Split Pane */}
+          {previewOpen && (
+            <PreviewPane
+              url={previewUrl}
+              baseUrl={previewBaseUrl}
+              htmlFiles={previewHtmlFiles}
+              reloadTick={previewReloadTick}
+              lastChangedFile={previewLastChanged}
+              width={previewWidth}
+              onResizeWidth={setPreviewWidth}
+              onNavigateUrl={(nextUrl) => setPreviewUrl(nextUrl)}
+              onAttachScreenshot={(att) =>
+                setPendingAttachments((prev) => [...prev, att])
+              }
+              onSendErrorsToChat={(errText) =>
+                setDirectiveText((prev) => (prev.trim() ? `${prev.trim()}\n\n${errText}` : errText))
+              }
+              onClose={() => setPreviewOpen(false)}
+            />
+          )}
 
           {/* Right Flat Inspector Panel (exact Claude Code Desktop right sidebar) */}
           {teamDrawerOpen && (

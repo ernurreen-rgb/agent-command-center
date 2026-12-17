@@ -351,6 +351,22 @@ export interface CommandCenterApi {
     missionId: string | undefined,
     filePath: string
   ) => Promise<{ ok: boolean; resolvedPath?: string; error?: string }>;
+  preparePreview: (
+    missionId?: string,
+    filePath?: string
+  ) => Promise<{
+    ok: boolean;
+    url?: string;
+    baseUrl?: string;
+    rootDir?: string;
+    htmlFiles?: string[];
+    error?: string;
+  }>;
+  captureWebview: (
+    webContentsId: number,
+    label?: string
+  ) => Promise<{ ok: boolean; attachment?: AttachmentItem; dataUrl?: string; error?: string }>;
+  openExternalUrl: (target: string) => Promise<{ ok: boolean }>;
   saveAttachment: (payload: {
     name: string;
     mimeType: string;
@@ -378,6 +394,15 @@ export interface CommandCenterApi {
   onStream: (callback: (event: StreamEvent) => void) => () => void;
   onFocusMission: (callback: (missionId: string) => void) => () => void;
   onZoomChanged: (callback: (zoom: number) => void) => () => void;
+  onPreviewFilesChanged: (callback: (changedFile: string) => void) => () => void;
+  onOpenPreview: (
+    callback: (payload: {
+      url: string;
+      baseUrl: string;
+      rootDir: string;
+      htmlFiles: string[];
+    }) => void
+  ) => () => void;
 }
 
 declare global {
