@@ -22,6 +22,22 @@ let tray: Tray | null = null;
 let engine: OrchestratorEngine | null = null;
 let isQuitting = false;
 
+const MIN_UI_ZOOM = 70;
+const MAX_UI_ZOOM = 150;
+const ZOOM_STEP = 10;
+
+function clampUiZoom(zoom: number | undefined): number {
+  const n = typeof zoom === 'number' && Number.isFinite(zoom) ? Math.round(zoom) : 100;
+  return Math.max(MIN_UI_ZOOM, Math.min(MAX_UI_ZOOM, n));
+}
+
+function applyWindowZoom(zoom: number): void {
+  const clamped = clampUiZoom(zoom);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.setZoomFactor(clamped / 100);
+  }
+}
+
 function createAppIcon(): Electron.NativeImage {
   const candidates = app.isPackaged
     ? [
@@ -109,6 +125,43 @@ function createWindow(): void {
     void mainWindow.loadFile(indexPath);
   }
 
+  const initialZoom = clampUiZoom(engine?.getSnapshot().settings.uiZoom);
+  mainWindow.webContents.on('dom-ready', () => {
+    applyWindowZoom(engine?.getSnapshot().settings.uiZoom ?? initialZoom);
+  });
+  mainWindow.webContents.on('did-finish-load', () => {
+    applyWindowZoom(engine?.getSnapshot().settings.uiZoom ?? initialZoom);
+  });
+
+  // Support Ctrl + / Ctrl - / Ctrl 0 regardless of active keyboard layout (RU/KZ/EN)
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || !(input.control || input.meta) || input.alt) return;
+    let nextZoom: number | null = null;
+    const currentZoom = clampUiZoom(engine?.getSnapshot().settings.uiZoom);
+
+    if (input.code === 'Equal' || input.code === 'NumpadAdd' || input.key === '+' || input.key === '=') {
+      nextZoom = clampUiZoom(currentZoom + ZOOM_STEP);
+    } else if (
+      input.code === 'Minus' ||
+      input.code === 'NumpadSubtract' ||
+      input.key === '-' ||
+      input.key === '_'
+    ) {
+      nextZoom = clampUiZoom(currentZoom - ZOOM_STEP);
+    } else if (input.code === 'Digit0' || input.code === 'Numpad0' || input.key === '0') {
+      nextZoom = 100;
+    }
+
+    if (nextZoom !== null) {
+      event.preventDefault();
+      engine?.updateSettings({ uiZoom: nextZoom });
+      applyWindowZoom(nextZoom);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('cc:zoom-changed', nextZoom);
+      }
+    }
+  });
+
   mainWindow.on('close', (event) => {
     const minimizeToTray = engine?.getSnapshot().settings.minimizeToTray ?? true;
     if (!isQuitting && minimizeToTray) {
@@ -136,11 +189,18 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('cc:update-settings', (_ev, patch: Partial<AppSettings>) => {
-    const updated = engine?.updateSettings(patch);
-    if (patch.theme) {
-      nativeTheme.themeSource = patch.theme;
+    const normalizedPatch: Partial<AppSettings> =
+      typeof patch.uiZoom === 'number'
+        ? { ...patch, uiZoom: clampUiZoom(patch.uiZoom) }
+        : patch;
+    const updated = engine?.updateSettings(normalizedPatch);
+    if (typeof normalizedPatch.uiZoom === 'number') {
+      applyWindowZoom(normalizedPatch.uiZoom);
+    }
+    if (normalizedPatch.theme) {
+      nativeTheme.themeSource = normalizedPatch.theme;
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.setBackgroundColor(patch.theme === 'light' ? '#ffffff' : '#1f1e1d');
+        mainWindow.setBackgroundColor(normalizedPatch.theme === 'light' ? '#ffffff' : '#1f1e1d');
       }
     }
     if (typeof patch.launchAtLogin === 'boolean') {

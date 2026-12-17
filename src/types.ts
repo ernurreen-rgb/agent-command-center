@@ -99,6 +99,7 @@ export interface AppSettings {
   minimizeToTray: boolean;
   launchAtLogin: boolean;
   theme: ThemeMode;
+  uiZoom: number;
   quotaWarningThreshold: number;
   autoQuotaFallback: boolean;
   agents: Record<AgentId, AgentRoleConfig>;
@@ -376,6 +377,7 @@ export interface CommandCenterApi {
   onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => () => void;
   onStream: (callback: (event: StreamEvent) => void) => () => void;
   onFocusMission: (callback: (missionId: string) => void) => () => void;
+  onZoomChanged: (callback: (zoom: number) => void) => () => void;
 }
 
 declare global {

@@ -90,6 +90,7 @@ export interface AppSettings {
   minimizeToTray: boolean;
   launchAtLogin: boolean;
   theme: ThemeMode;
+  uiZoom: number;
   quotaWarningThreshold: number;
   autoQuotaFallback: boolean;
   agents: Record<AgentId, AgentRoleConfig>;

@@ -29,6 +29,7 @@ export function getDefaultSettings(): AppSettings {
     minimizeToTray: true,
     launchAtLogin: false,
     theme: 'light',
+    uiZoom: 100,
     quotaWarningThreshold: 90,
     autoQuotaFallback: true,
     agents: {

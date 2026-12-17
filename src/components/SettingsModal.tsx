@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import {
   CheckCircle2,
+  Minus,
   Moon,
+  Plus,
   RefreshCw,
   Sun,
   X,
@@ -113,6 +115,56 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Moon className="w-4 h-4" />
                 <span className="text-xs font-medium">Тёмная тема</span>
               </button>
+            </div>
+
+            {/* UI Scale / Zoom control */}
+            <div className="rounded-xl border border-[#EAEAE6] dark:border-[#2E2D2A] bg-[#F7F7F5] dark:bg-[#262523] px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <div className="text-xs font-medium text-[#1F1F1E] dark:text-[#ECEBE4]">
+                  Масштаб интерфейса
+                </div>
+                <div className="text-[11px] text-[#8A8983]">
+                  Ctrl + / Ctrl − / Ctrl 0 · или Ctrl + колесо мыши
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {[80, 90, 100, 110, 125].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => onUpdateSettings({ uiZoom: preset })}
+                    className={`px-2 py-1 rounded-md font-code text-[11px] transition cursor-pointer ${
+                      (settings.uiZoom ?? 100) === preset
+                        ? 'bg-[#1F1F1E] text-white dark:bg-[#ECEBE4] dark:text-[#1F1F1E] font-medium'
+                        : 'bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[#5C5B57] dark:text-[#BDBCB4] hover:text-[#1F1F1E]'
+                    }`}
+                  >
+                    {preset}%
+                  </button>
+                ))}
+                <div className="flex items-center gap-0.5 ml-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({ uiZoom: Math.max(70, (settings.uiZoom ?? 100) - 10) })
+                    }
+                    disabled={(settings.uiZoom ?? 100) <= 70}
+                    className="w-6 h-6 rounded-md bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] flex items-center justify-center text-[#1F1F1E] dark:text-[#ECEBE4] cursor-pointer disabled:opacity-35"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({ uiZoom: Math.min(150, (settings.uiZoom ?? 100) + 10) })
+                    }
+                    disabled={(settings.uiZoom ?? 100) >= 150}
+                    className="w-6 h-6 rounded-md bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] flex items-center justify-center text-[#1F1F1E] dark:text-[#ECEBE4] cursor-pointer disabled:opacity-35"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
             </div>
           </section>
 

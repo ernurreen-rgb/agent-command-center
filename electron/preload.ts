@@ -99,6 +99,12 @@ const api = {
     ipcRenderer.on('cc:focus-mission', handler);
     return () => ipcRenderer.removeListener('cc:focus-mission', handler);
   },
+
+  onZoomChanged: (callback: (zoom: number) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, zoom: number) => callback(zoom);
+    ipcRenderer.on('cc:zoom-changed', handler);
+    return () => ipcRenderer.removeListener('cc:zoom-changed', handler);
+  },
 };
 
 contextBridge.exposeInMainWorld('commandCenter', api);

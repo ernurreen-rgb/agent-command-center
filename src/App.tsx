@@ -204,11 +204,24 @@ export default function App() {
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [projectContextTab, setProjectContextTab] = useState<ProjectContextTab | null>(null);
+  const [zoomToast, setZoomToast] = useState<number | null>(null);
+  const zoomToastTimerRef = useRef<number | null>(null);
   const [liveStreams, setLiveStreams] = useState<Record<string, string[]>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const feedEndRef = useRef<HTMLDivElement | null>(null);
 
   const theme: ThemeMode = snapshot?.settings.theme ?? 'light';
+  const uiZoom: number = snapshot?.settings.uiZoom ?? 100;
+
+  const showZoomToast = (z: number) => {
+    setZoomToast(z);
+    if (zoomToastTimerRef.current) {
+      window.clearTimeout(zoomToastTimerRef.current);
+    }
+    zoomToastTimerRef.current = window.setTimeout(() => {
+      setZoomToast(null);
+    }, 1200);
+  };
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -257,12 +270,34 @@ export default function App() {
       setSelectedMissionId(mid);
     });
 
+    const unsubZoom = window.commandCenter.onZoomChanged((z) => {
+      showZoomToast(z);
+    });
+
     return () => {
       unsubSnap();
       unsubStream();
       unsubFocus();
+      unsubZoom();
     };
   }, []);
+
+  // Ctrl + Mouse Wheel zoom support
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      if (Math.abs(e.deltaY) < 4) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 10 : -10;
+      const next = Math.max(70, Math.min(150, uiZoom + delta));
+      if (next !== uiZoom) {
+        void window.commandCenter.updateSettings({ uiZoom: next });
+        showZoomToast(next);
+      }
+    };
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => window.removeEventListener('wheel', onWheel);
+  }, [uiZoom]);
 
   const activeMission = useMemo(() => {
     if (!snapshot || !selectedMissionId) return null;
@@ -392,6 +427,12 @@ export default function App() {
     void window.commandCenter.updateSettings({
       theme: theme === 'light' ? 'dark' : 'light',
     });
+  };
+
+  const handleChangeZoom = (nextZoom: number) => {
+    const clamped = Math.max(70, Math.min(150, Math.round(nextZoom)));
+    void window.commandCenter.updateSettings({ uiZoom: clamped });
+    showZoomToast(clamped);
   };
 
   const handleSelectFeedFilter = (filter: FeedFilter) => {
@@ -559,6 +600,7 @@ export default function App() {
         cliStatuses={snapshot.cliStatuses}
         authQuotas={snapshot.authQuotas}
         theme={theme}
+        uiZoom={uiZoom}
         onSelectMission={(id) => {
           setSelectedMissionId(id);
           setErrorBanner(null);
@@ -572,6 +614,7 @@ export default function App() {
           await window.commandCenter.refreshQuotas();
         }}
         onToggleTheme={handleToggleTheme}
+        onChangeZoom={handleChangeZoom}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
@@ -805,6 +848,12 @@ export default function App() {
           )}
         </div>
       </div>
+
+      {zoomToast !== null && (
+        <div className="fixed bottom-5 right-5 z-[60] pointer-events-none px-3 py-1.5 rounded-lg bg-[#1F1F1E]/90 dark:bg-[#ECEBE4]/95 text-white dark:text-[#1F1F1E] text-xs font-medium font-code shadow-lg">
+          Масштаб {zoomToast}%
+        </div>
+      )}
 
       {lightboxAttachment && (
         <ImageLightbox

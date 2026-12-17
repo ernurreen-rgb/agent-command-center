@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Folder,
   Loader2,
+  Minus,
   Moon,
   MoreHorizontal,
   Pencil,
@@ -37,6 +38,7 @@ interface MissionsSidebarProps {
   cliStatuses: Record<AgentId, CliStatus>;
   authQuotas: Record<AgentId, AgentAuthQuota>;
   theme: ThemeMode;
+  uiZoom: number;
   onSelectMission: (id: string) => void;
   onCreateMission: () => void;
   onUpdateMission: (
@@ -48,6 +50,7 @@ interface MissionsSidebarProps {
   onOpenQuotas: () => void;
   onRefreshQuotas: () => Promise<void>;
   onToggleTheme: () => void;
+  onChangeZoom: (zoom: number) => void;
   onOpenSettings: () => void;
 }
 
@@ -111,6 +114,7 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
   cliStatuses,
   authQuotas,
   theme,
+  uiZoom,
   onSelectMission,
   onCreateMission,
   onUpdateMission,
@@ -119,6 +123,7 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
   onOpenQuotas,
   onRefreshQuotas,
   onToggleTheme,
+  onChangeZoom,
   onOpenSettings,
 }) => {
   const [quotaPopoverOpen, setQuotaPopoverOpen] = useState(false);
@@ -628,6 +633,40 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
               )}
               <span>{theme === 'light' ? 'Тёмная тема' : 'Светлая тема'}</span>
             </button>
+
+            <div className="my-1 border-t border-[#EAEAE6] dark:border-[#343330]" />
+
+            <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-[#1F1F1E] dark:text-[#ECEBE4]">
+              <span className="text-[12px] text-[#5C5B57] dark:text-[#BDBCB4]">Масштаб</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onChangeZoom(Math.max(70, uiZoom - 10))}
+                  disabled={uiZoom <= 70}
+                  title="Уменьшить (Ctrl -)"
+                  className="w-6 h-6 rounded-md bg-[#F5F4F0] hover:bg-[#E8E6DF] dark:bg-[#32312E] dark:hover:bg-[#3E3D39] flex items-center justify-center transition cursor-pointer disabled:opacity-35"
+                >
+                  <Minus className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeZoom(100)}
+                  title="Сбросить на 100% (Ctrl 0)"
+                  className="min-w-[40px] h-6 px-1 rounded-md hover:bg-[#F5F4F0] dark:hover:bg-[#32312E] font-code text-[11.5px] text-center transition cursor-pointer"
+                >
+                  {uiZoom}%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeZoom(Math.min(150, uiZoom + 10))}
+                  disabled={uiZoom >= 150}
+                  title="Увеличить (Ctrl +)"
+                  className="w-6 h-6 rounded-md bg-[#F5F4F0] hover:bg-[#E8E6DF] dark:bg-[#32312E] dark:hover:bg-[#3E3D39] flex items-center justify-center transition cursor-pointer disabled:opacity-35"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
