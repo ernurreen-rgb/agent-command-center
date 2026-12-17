@@ -9,7 +9,6 @@ import {
   HardDrive,
   Loader2,
   RefreshCw,
-  Terminal,
   Trash2,
 } from 'lucide-react';
 import {
@@ -406,11 +405,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                   onClick={() => {
                     if (mission) onOpenRunInCli(mission.id, run.id);
                   }}
-                  title={
-                    run.agent === 'antigravity'
-                      ? 'Открыть в окне Antigravity'
-                      : 'Открыть сессию в родном CLI'
-                  }
+                  title="Открыть подробности запуска"
                   className="group w-full flex items-center justify-between gap-2 px-1.5 py-1 rounded-md text-left text-[#3D3D3A] dark:text-[#BDBCB4] hover:bg-[#F7F7F5] dark:hover:bg-[#262523] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] transition cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-1.5 min-w-0">
@@ -430,11 +425,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                         {formatUsageCompact({ durationMs: run.usage.durationMs })}
                       </span>
                     )}
-                    {run.agent === 'antigravity' ? (
-                      <ExternalLink className="w-3 h-3 text-[#8A8983] opacity-0 group-hover:opacity-80 transition" />
-                    ) : (
-                      <Terminal className="w-3 h-3 text-[#8A8983] opacity-0 group-hover:opacity-80 transition" />
-                    )}
+                    <ExternalLink className="w-3 h-3 text-[#8A8983] opacity-0 group-hover:opacity-80 transition" />
                   </span>
                 </button>
               ))}

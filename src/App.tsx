@@ -34,6 +34,7 @@ import { TeamDrawer } from './components/TeamDrawer';
 import { DiffModal } from './components/DiffModal';
 import { SettingsModal } from './components/SettingsModal';
 import { QuotaModal } from './components/QuotaModal';
+import { RunViewerModal } from './components/RunViewerModal';
 import {
   ProjectContextModal,
   type ProjectContextTab,
@@ -210,6 +211,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
+  const [viewerRunId, setViewerRunId] = useState<string | null>(null);
   const [projectContextTab, setProjectContextTab] = useState<ProjectContextTab | null>(null);
   const [zoomToast, setZoomToast] = useState<number | null>(null);
   const zoomToastTimerRef = useRef<number | null>(null);
@@ -644,12 +646,7 @@ export default function App() {
   };
 
   const handleInspectRun = (runId: string) => {
-    if (!activeMission) return;
-    void window.commandCenter.openRunInCli(activeMission.id, runId).then((res) => {
-      if (!res.ok && res.message) {
-        setErrorBanner(res.message);
-      }
-    });
+    setViewerRunId(runId);
   };
 
   const liveElapsed = activeRunningStartedAt
@@ -943,12 +940,7 @@ export default function App() {
               onOpenQuotas={() => setQuotaModalOpen(true)}
               onOpenDiff={() => setDiffOpen(true)}
               onOpenFile={(f) => void handleOpenFile(f)}
-              onOpenRunInCli={async (missionId, runId) => {
-                const res = await window.commandCenter.openRunInCli(missionId, runId);
-                if (!res.ok && res.message) {
-                  setErrorBanner(res.message);
-                }
-              }}
+              onOpenRunInCli={(_missionId, runId) => setViewerRunId(runId)}
               onDiscardWorktree={() => {
                 if (activeMission) void window.commandCenter.discardWorktree(activeMission.id);
               }}
@@ -1004,6 +996,33 @@ export default function App() {
           onClose={() => setDiffOpen(false)}
         />
       )}
+
+      {viewerRunId && activeMission && (() => {
+        const activeViewedRun = activeMission.runs.find((r) => r.id === viewerRunId);
+        if (!activeViewedRun) return null;
+        return (
+          <RunViewerModal
+            run={activeViewedRun}
+            liveLines={liveStreams[activeViewedRun.id] ?? activeViewedRun.streamLines ?? []}
+            nowMs={nowMs}
+            onClose={() => setViewerRunId(null)}
+            onOpenInCli={async () => {
+              const res = await window.commandCenter.openRunInCli(
+                activeMission.id,
+                activeViewedRun.id
+              );
+              if (!res.ok && res.message) {
+                setErrorBanner(res.message);
+              }
+            }}
+            onAbortRun={() => void window.commandCenter.abortRun(activeViewedRun.id)}
+            onOpenFile={(f) => {
+              setViewerRunId(null);
+              void handleOpenFile(f);
+            }}
+          />
+        );
+      })()}
 
       {settingsOpen && (
         <SettingsModal
