@@ -392,6 +392,15 @@ export default function App() {
     return activeMission.runs.filter((r) => r.status === 'running');
   }, [activeMission]);
 
+  const filteredRunningRuns = useMemo(() => {
+    if (feedFilter === 'all') return runningRuns;
+    return runningRuns.filter((r) => r.agent === feedFilter);
+  }, [runningRuns, feedFilter]);
+
+  const runningAgentsInMission = useMemo(() => {
+    return Array.from(new Set(runningRuns.map((r) => r.agent)));
+  }, [runningRuns]);
+
   const activeRunningStartedAt = useMemo(() => {
     if (runningRuns.length === 0) return undefined;
     return runningRuns[0].startedAt;
@@ -684,6 +693,7 @@ export default function App() {
           hasMission={Boolean(activeMission)}
           feedFilter={feedFilter}
           filterCounts={filterCounts}
+          runningAgents={runningAgentsInMission}
           agentScopeMode={agentScopeMode}
           previewOpen={previewOpen}
           teamDrawerOpen={teamDrawerOpen}
@@ -731,12 +741,20 @@ export default function App() {
                     переключить Главного в правой панели или написать любой модели напрямую.
                   </p>
                 </div>
-              ) : filteredTimeline.length === 0 ? (
+              ) : filteredTimeline.length === 0 && filteredRunningRuns.length === 0 ? (
                 <div className="h-full max-w-md mx-auto flex flex-col items-center justify-center text-center space-y-2 text-[13px] text-[#8A8983]">
                   <div>
                     У {feedFilter !== 'all' ? AGENT_META[feedFilter].label : ''} пока нет
                     сообщений в этой сессии.
                   </div>
+                  {feedFilter !== 'all' && agentScopeMode === 'sent_only' && (
+                    <button
+                      onClick={() => setAgentScopeMode('involved')}
+                      className="text-xs text-[#5C5B57] dark:text-[#BDBCB4] hover:underline cursor-pointer"
+                    >
+                      Включить режим «диалог» (включая входящие поручения)
+                    </button>
+                  )}
                   <button
                     onClick={() => handleSelectFeedFilter('all')}
                     className="text-[#C66547] hover:underline cursor-pointer"
@@ -810,11 +828,13 @@ export default function App() {
                     );
                   })}
 
-                  {activeMission?.status === 'running' && (
+                  {(activeMission?.status === 'running' &&
+                    (feedFilter === 'all' || filteredRunningRuns.length > 0)) && (
                     <LiveActivityStrip
-                      runningRuns={runningRuns}
+                      runningRuns={feedFilter === 'all' ? runningRuns : filteredRunningRuns}
                       liveStreams={liveStreams}
                       nowMs={nowMs}
+                      defaultExpanded={feedFilter !== 'all' && filteredTimeline.length === 0}
                       onInspectRun={handleInspectRun}
                       onAbortRun={(runId) => void window.commandCenter.abortRun(runId)}
                     />

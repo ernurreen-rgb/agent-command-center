@@ -7,6 +7,7 @@ interface LiveActivityStripProps {
   runningRuns: AgentRunLog[];
   liveStreams: Record<string, string[]>;
   nowMs: number;
+  defaultExpanded?: boolean;
   onInspectRun: (runId: string) => void;
   onAbortRun: (runId: string) => void;
 }
@@ -35,10 +36,17 @@ export const LiveActivityStrip: React.FC<LiveActivityStripProps> = ({
   runningRuns,
   liveStreams,
   nowMs,
+  defaultExpanded = false,
   onInspectRun,
   onAbortRun,
 }) => {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
+
+  React.useEffect(() => {
+    if (defaultExpanded) {
+      setExpanded(true);
+    }
+  }, [defaultExpanded]);
 
   const summary = useMemo(() => {
     let totalSteps = 0;
@@ -122,7 +130,7 @@ export const LiveActivityStrip: React.FC<LiveActivityStripProps> = ({
             const lines = (liveStreams[run.id] ?? run.streamLines ?? []).filter(
               (l) => l.trim().length > 0
             );
-            const recent = lines.slice(-10);
+            const recent = lines.slice(-24);
             const runElapsed = formatStopwatch(run.startedAt, nowMs);
 
             return (
@@ -159,7 +167,7 @@ export const LiveActivityStrip: React.FC<LiveActivityStripProps> = ({
                   </div>
                 </div>
 
-                <div className="rounded-lg bg-[#F7F7F5] dark:bg-[#191817] border border-[#EAEAE6] dark:border-[#2E2D2A] px-2.5 py-2 font-code text-[11px] leading-relaxed max-h-36 overflow-y-auto space-y-0.5 select-text">
+                <div className="rounded-lg bg-[#F7F7F5] dark:bg-[#191817] border border-[#EAEAE6] dark:border-[#2E2D2A] px-3 py-2.5 font-code text-[11.5px] leading-relaxed max-h-72 overflow-y-auto space-y-0.5 select-text">
                   {recent.length === 0 ? (
                     <div className="text-[#9B9A93]">Инициализация…</div>
                   ) : (

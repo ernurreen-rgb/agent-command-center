@@ -11,6 +11,7 @@ interface TopBarProps {
   hasMission: boolean;
   feedFilter: FeedFilter;
   filterCounts: Record<FeedFilter, number>;
+  runningAgents?: AgentId[];
   agentScopeMode: AgentScopeMode;
   previewOpen: boolean;
   teamDrawerOpen: boolean;
@@ -29,6 +30,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   hasMission,
   feedFilter,
   filterCounts,
+  runningAgents = [],
   agentScopeMode,
   previewOpen,
   teamDrawerOpen,
@@ -111,18 +113,24 @@ export const TopBar: React.FC<TopBarProps> = ({
           {AGENTS.map((agent) => {
             const active = feedFilter === agent;
             const count = filterCounts[agent];
+            const isWorking = runningAgents.includes(agent);
             return (
               <button
                 key={agent}
                 onClick={() => onSelectFeedFilter(agent)}
-                className={`px-2.5 py-1 rounded-md transition cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md transition cursor-pointer ${
                   active
                     ? 'bg-[#F2F1ED] dark:bg-[#2E2D2A] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium'
                     : 'text-[#7A7974] hover:text-[#1F1F1E] dark:text-[#8E8D86] dark:hover:text-[#ECEBE4]'
                 }`}
               >
-                {AGENT_META[agent].label}
-                {count > 0 ? ` · ${count}` : ''}
+                {isWorking && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#C66547] animate-pulse shrink-0" />
+                )}
+                <span>
+                  {AGENT_META[agent].label}
+                  {count > 0 ? ` · ${count}` : ''}
+                </span>
               </button>
             );
           })}
