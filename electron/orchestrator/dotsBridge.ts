@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import type {
   AgentId,
@@ -151,22 +151,33 @@ function postWebhookJson(
 }
 
 function findTunnelExecutable(name: 'ngrok' | 'cloudflared'): string | null {
-  const candidates: string[] = [];
   if (process.platform === 'win32') {
+    try {
+      const res = spawnSync('where.exe', [name], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+      if (res.status === 0 && res.stdout) {
+        const first = res.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length > 0);
+        if (first) return first;
+      }
+    } catch {
+      // fall through
+    }
     const localApp = process.env.LOCALAPPDATA || '';
-    candidates.push(
+    const candidates = [
       path.join(localApp, 'Microsoft', 'WindowsApps', `${name}.exe`),
       `C:\\Program Files\\${name}\\${name}.exe`,
-      `C:\\Program Files (x86)\\${name}\\${name}.exe`
-    );
-  }
-  for (const c of candidates) {
-    if (c && fs.existsSync(c)) return c;
+      `C:\\Program Files (x86)\\${name}\\${name}.exe`,
+    ];
+    for (const c of candidates) {
+      if (c && fs.existsSync(c)) return c;
+    }
+    return null;
   }
   const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {
-    const exeName = process.platform === 'win32' ? `${name}.exe` : name;
-    const full = path.join(dir, exeName);
+    const full = path.join(dir, name);
     if (fs.existsSync(full)) return full;
   }
   return null;
