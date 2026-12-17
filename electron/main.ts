@@ -905,6 +905,17 @@ if (!gotLock) {
           clearTimeout(timer);
         }
       },
+      onLaunchAtLoginChanged: (enabled) => {
+        try {
+          app.setLoginItemSettings({
+            openAtLogin: enabled,
+            path: process.execPath,
+            args: app.isPackaged ? [] : [app.getAppPath()],
+          });
+        } catch {
+          // ignore OS policy restrictions
+        }
+      },
       onOpenTarget: async (target, opts) => {
         try {
           if (opts?.revealOnly) {
@@ -958,6 +969,17 @@ if (!gotLock) {
     }, bridgeResourcesDir);
 
     await engine.init();
+    if (engine.getSnapshot().settings.launchAtLogin) {
+      try {
+        app.setLoginItemSettings({
+          openAtLogin: true,
+          path: process.execPath,
+          args: app.isPackaged ? [] : [app.getAppPath()],
+        });
+      } catch {
+        // ignore
+      }
+    }
     powerMonitor.on('resume', () => {
       engine?.onSystemResume();
     });

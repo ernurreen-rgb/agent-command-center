@@ -67,6 +67,8 @@ export interface BridgeHandlers {
   onDotsSetup?: (payload: {
     enabled?: boolean;
     autoStartTunnel?: boolean;
+    ngrokDomain?: string;
+    launchAtLogin?: boolean;
     startTunnel?: boolean;
     preferred?: 'ngrok' | 'cloudflared' | 'ssh';
   }) => Promise<unknown>;
@@ -250,6 +252,8 @@ export class LocalBridgeServer {
             result = await this.handlers.onDotsSetup({
               enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
               autoStartTunnel: typeof body.autoStartTunnel === 'boolean' ? body.autoStartTunnel : undefined,
+              ngrokDomain: typeof body.ngrokDomain === 'string' ? body.ngrokDomain : undefined,
+              launchAtLogin: typeof body.launchAtLogin === 'boolean' ? body.launchAtLogin : undefined,
               startTunnel: typeof body.startTunnel === 'boolean' ? body.startTunnel : undefined,
               preferred:
                 body.preferred === 'ngrok' ||

@@ -67,6 +67,7 @@ export interface EngineCallbacks {
     redirectUri: string;
     scope: string;
   }) => Promise<boolean>;
+  onLaunchAtLoginChanged?: (enabled: boolean) => void;
 }
 
 const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
@@ -260,6 +261,7 @@ export class OrchestratorEngine {
           ...(typeof payload.autoStartTunnel === 'boolean'
             ? { autoStartTunnel: payload.autoStartTunnel }
             : {}),
+          ...(typeof payload.ngrokDomain === 'string' ? { ngrokDomain: payload.ngrokDomain } : {}),
         };
         const nextAgents = {
           ...curr.agents,
@@ -268,7 +270,16 @@ export class OrchestratorEngine {
             ...(typeof payload.enabled === 'boolean' ? { enabled: payload.enabled } : {}),
           },
         };
-        this.store.updateSettings({ dotsBridge: nextDots, agents: nextAgents });
+        this.store.updateSettings({
+          dotsBridge: nextDots,
+          agents: nextAgents,
+          ...(typeof payload.launchAtLogin === 'boolean'
+            ? { launchAtLogin: payload.launchAtLogin }
+            : {}),
+        });
+        if (typeof payload.launchAtLogin === 'boolean') {
+          this.callbacks.onLaunchAtLoginChanged?.(payload.launchAtLogin);
+        }
         await this.dotsBridge.applySettings(nextDots);
         let tunnelRes: { ok: boolean; publicUrl?: string; error?: string } | undefined;
         if (payload.startTunnel && nextDots.enabled) {
