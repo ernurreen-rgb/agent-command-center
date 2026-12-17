@@ -619,6 +619,92 @@ function registerIpcHandlers(): void {
     }
     return { ok: true };
   });
+
+  ipcMain.handle(
+    'cc:open-run-in-cli',
+    (_ev, missionId: string, runId: string): { ok: boolean; message?: string } => {
+      const snap = engine?.getSnapshot();
+      const mission = snap?.missions.find((m) => m.id === missionId);
+      const run = mission?.runs.find((r) => r.id === runId);
+      if (!mission || !run) {
+        return { ok: false, message: 'Запуск не найден.' };
+      }
+
+      const cli = snap?.cliStatuses[run.agent];
+      if (!cli?.installed || !cli.executablePath) {
+        return { ok: false, message: `${run.agent} CLI не установлен.` };
+      }
+
+      const sessionId = run.sessionId || mission.sessions[run.agent];
+      const cwd =
+        (run.cwd && fs.existsSync(run.cwd) ? run.cwd : undefined) ||
+        (mission.worktreePath && fs.existsSync(mission.worktreePath)
+          ? mission.worktreePath
+          : undefined) ||
+        (mission.projectPath && fs.existsSync(mission.projectPath)
+          ? mission.projectPath
+          : process.cwd());
+
+      const psEscape = (s: string) => `'${s.replace(/'/g, "''")}'`;
+      const cliArgs: string[] = [];
+      if (cli.nodeScriptPath) cliArgs.push(cli.nodeScriptPath);
+
+      if (run.agent === 'claude') {
+        if (sessionId) cliArgs.push('--resume', sessionId);
+      } else if (run.agent === 'codex') {
+        if (sessionId) cliArgs.push('resume', sessionId);
+      } else if (run.agent === 'antigravity') {
+        if (sessionId) cliArgs.push('--resume', sessionId);
+      }
+
+      if (process.platform === 'win32') {
+        const invokeLine = `& ${psEscape(cli.executablePath)}${
+          cliArgs.length > 0 ? ' ' + cliArgs.map(psEscape).join(' ') : ''
+        }`;
+        const psScript = [
+          '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+          '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+          `Set-Location -LiteralPath ${psEscape(cwd)}`,
+          `$Host.UI.RawUI.WindowTitle = ${psEscape(`${cli.name}${sessionId ? ` · ${sessionId.slice(0, 8)}` : ''}`)}`,
+          invokeLine,
+        ].join('; ');
+
+        const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+
+        // Prefer Windows Terminal (wt.exe) when installed, otherwise classic PowerShell window
+        const wtPath = path.join(
+          process.env.LOCALAPPDATA || '',
+          'Microsoft',
+          'WindowsApps',
+          'wt.exe'
+        );
+        if (fs.existsSync(wtPath)) {
+          spawn(
+            wtPath,
+            ['-d', cwd, 'powershell.exe', '-NoExit', '-EncodedCommand', encoded],
+            { detached: true, stdio: 'ignore' }
+          ).unref();
+        } else {
+          spawn(
+            'cmd.exe',
+            [
+              '/c',
+              'start',
+              `${cli.name} CLI`,
+              'powershell.exe',
+              '-NoExit',
+              '-EncodedCommand',
+              encoded,
+            ],
+            { detached: true, stdio: 'ignore' }
+          ).unref();
+        }
+        return { ok: true };
+      }
+
+      return { ok: false, message: 'Открытие терминала пока поддерживается только на Windows.' };
+    }
+  );
 }
 
 const gotLock = app.requestSingleInstanceLock();

@@ -942,6 +942,12 @@ export default function App() {
               onOpenQuotas={() => setQuotaModalOpen(true)}
               onOpenDiff={() => setDiffOpen(true)}
               onOpenFile={(f) => void handleOpenFile(f)}
+              onOpenRunInCli={async (missionId, runId) => {
+                const res = await window.commandCenter.openRunInCli(missionId, runId);
+                if (!res.ok && res.message) {
+                  setErrorBanner(res.message);
+                }
+              }}
               onDiscardWorktree={() => {
                 if (activeMission) void window.commandCenter.discardWorktree(activeMission.id);
               }}

@@ -390,6 +390,10 @@ export interface CommandCenterApi {
   toggleAgyMcp: (enable: boolean) => Promise<{ ok: boolean; message: string }>;
   openPath: (targetPath: string) => Promise<{ ok: boolean }>;
   openCliLogin: (agent: AgentId) => Promise<{ ok: boolean; message?: string }>;
+  openRunInCli: (
+    missionId: string,
+    runId: string
+  ) => Promise<{ ok: boolean; message?: string }>;
   onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => () => void;
   onStream: (callback: (event: StreamEvent) => void) => () => void;
   onFocusMission: (callback: (missionId: string) => void) => () => void;

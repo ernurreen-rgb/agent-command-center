@@ -85,6 +85,8 @@ const api = {
   toggleAgyMcp: (enable: boolean) => ipcRenderer.invoke('cc:toggle-agy-mcp', enable),
   openPath: (targetPath: string) => ipcRenderer.invoke('cc:open-path', targetPath),
   openCliLogin: (agent: AgentId) => ipcRenderer.invoke('cc:open-cli-login', agent),
+  openRunInCli: (missionId: string, runId: string) =>
+    ipcRenderer.invoke('cc:open-run-in-cli', missionId, runId),
 
   onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => {
     const handler = (_ev: Electron.IpcRendererEvent, snapshot: OrchestratorSnapshot) =>
