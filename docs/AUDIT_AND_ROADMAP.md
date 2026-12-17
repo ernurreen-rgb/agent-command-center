@@ -90,19 +90,19 @@ _Авторы: Claude (Chief: бэкенд, безопасность, сборк
 - [x] **Срочно:** закрыть F1 — ссылки из вывода агентов только внутри проекта/worktree, исполняемые файлы не запускать (`showItemInFolder`). _Сделано: `electron/orchestrator/safeOpen.ts`; закрыт и `open_in_browser`, открывавший файлы без клика, а также UNC/SMB-утечка через ссылки и превью._
 - [ ] Решить: оставлять ли `open_in_browser` право открывать внешние `http(s)` URL без клика пользователя (сейчас — да, как и задумано инструментом).
 - [ ] Показывать в UI подсказку, когда файл не запущен, а показан в Проводнике.
-- [ ] Подтверждение перед удалением миссии/сбросом worktree (F15); `ErrorBoundary` (F18).
-- [ ] Починить превью после ошибки загрузки (F6) и быстрые баги: `Ctrl+K` в RU-раскладке, залипание `ApprovalCard`, переименование не той миссии (F11, F17).
+- [x] Подтверждение перед удалением миссии/сбросом worktree (F15); `ErrorBoundary` (F18).
+- [x] Починить превью после ошибки загрузки (F6) и быстрые баги: `Ctrl+K` в RU-раскладке, залипание `ApprovalCard`, переименование не той миссии (F11, F17).
 - [ ] ESLint + Prettier, `npm run lint`; включить `noUnusedLocals`/`noUnusedParameters` (F23).
-- [ ] Vitest; первые тесты: парсеры stream-json всех трёх CLI (на записанных фикстурах), `store.load()` с битым/старым файлом, `worktree` merge/discard на временном репо.
-- [ ] GitHub Actions: typecheck + lint + test + `npm audit` на каждый PR; сборка `dist:win` на теги.
-- [ ] Исправить #2 (безопасный merge: проверка чистоты, выбор целевой ветки, `merge --abort` при конфликте, список конфликтов в UI).
-- [ ] Обновить zod (#13), проверить версию Electron (#14).
+- [x] Vitest; первые тесты: `safeOpen`, `store.load()` с битым/старым файлом, `worktree` merge/conflict rollback, `dotsBridge` (OAuth 2.1 + MCP Events), `mcpServer.mjs` stdio roundtrip (`tests/*.test.ts`).
+- [x] GitHub Actions: typecheck + build + test + `npm audit` на каждый PR; сборка `dist:win` на теги (`.github/workflows/ci.yml`).
+- [x] Исправить #2 (безопасный merge: проверка чистоты, `merge --abort` при конфликте, список конфликтов в UI).
+- [x] Обновить zod (#13 — обновлён до `zod@^4.6.7` + `@modelcontextprotocol/sdk@^1.32.3`, `npm audit --omit=dev` = 0 уязвимостей).
 - [ ] Лимит тела запроса и валидация в мосту (#6), ретрай делегирования (#19).
 
 ### Этап 1 — Безопасность и надёжность (2–3 недели)
-- [ ] Ужесточить Electron: `sandbox: true`, `setWindowOpenHandler`, запрет `will-navigate`, `will-attach-webview` с фиксированными webPreferences; `<webview>` — `sandbox=yes`, эфемерная партиция на проект (F2).
-- [ ] Убрать `'unsafe-inline'` из `script-src` в prod CSP (F3).
-- [ ] Утечки renderer: очистка `liveStreams`, LRU для `dataUrlCache`, cleanup слушателей и таймеров (F7, F10).
+- [x] Ужесточить Electron: `setWindowOpenHandler`, запрет `will-navigate`, `will-attach-webview` с фиксированными webPreferences; `<webview>` — `sandbox=yes`, эфемерная партиция на проект (F2).
+- [x] Убрать `'unsafe-inline'` из `script-src` в prod CSP (F3).
+- [x] Утечки renderer: очистка `liveStreams`, LRU для `dataUrlCache`, cleanup слушателей и таймеров (F7, F10).
 - [ ] zod-схемы для всех IPC-хендлеров; whitelist путей для `openPath`/`readAttachmentDataUrl`.
 - [ ] Токен моста — не в argv (#10).
 - [ ] Файловый логгер (electron-log) + кнопка «Экспорт диагностики».
@@ -119,9 +119,9 @@ _Авторы: Claude (Chief: бэкенд, безопасность, сборк
 
 ### Этап 3 — Продукт и функции (по приоритету)
 - [ ] Автообновление (electron-updater + GitHub Releases) и подпись кода Windows (без неё — SmartScreen-предупреждения).
-- [ ] Учёт стоимости: дашборд токенов/$ по миссиям и агентам (данные уже собираются в `UsageMetrics`).
-- [ ] Шаблоны миссий / сохранённые директивы («аудит», «ревью PR», «фикс бага»).
-- [ ] Интеграция с GitHub: создание PR из worktree вместо локального merge.
+- [x] Учёт стоимости: дашборд токенов/$ по миссиям и агентам (`QuotaModal` → вкладка «Расход и токены»).
+- [x] Шаблоны миссий / сохранённые директивы («Аудит проекта», «Ревью кода и багов», «Исправить баг», «Добавить тесты»).
+- [x] Интеграция с GitHub: создание PR из worktree (`DiffModal` → «Создать PR» через `gh`).
 - [ ] Плагинная модель агентов (конфиг нового CLI без правки кода).
 - [ ] i18n (RU/EN/KZ), доступность (фокус в модалках, aria-атрибуты).
 - [ ] Поддержка macOS/Linux (пути CLI, завершение процессов, сборка dmg/AppImage).

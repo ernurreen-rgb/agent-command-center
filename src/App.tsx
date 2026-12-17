@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import {
   AGENT_META,
@@ -74,6 +74,29 @@ type TimelineEntry =
     };
 
 const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
+
+const MISSION_TEMPLATES: Array<{ label: string; prompt: string }> = [
+  {
+    label: 'Аудит проекта',
+    prompt:
+      'Проведи комплексный аудит текущего проекта (архитектура, безопасность, производительность, UI/UX) и составь приоритизированный план улучшений.',
+  },
+  {
+    label: 'Ревью кода и багов',
+    prompt:
+      'Проверь последние изменения и ключевые модули проекта на скрытые баги, гонки, утечки памяти и краевые случаи. Оформи короткий отчёт со списком находок.',
+  },
+  {
+    label: 'Исправить баг',
+    prompt:
+      'Воспроизведи проблему, найди первопричину в коде, внеси минимальный чистый фикс и проверь сборкой/тестами: ',
+  },
+  {
+    label: 'Добавить тесты',
+    prompt:
+      'Найди самые критичные модули без покрытия и добавь для них надёжные автотесты, затем запусти их и проверь, что все проходят.',
+  },
+];
 
 function normalizeProjectKeyClient(projectPath: string): string {
   if (!projectPath) return '';
@@ -193,6 +216,7 @@ function matchesModelFilter(
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<OrchestratorSnapshot | null>(null);
+  const [initError, setInitError] = useState<string | null>(null);
   const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
   const [feedFilter, setFeedFilter] = useState<FeedFilter>('all');
   const [agentScopeMode, setAgentScopeMode] = useState<AgentScopeMode>('involved');
@@ -254,16 +278,37 @@ export default function App() {
   }, [anyAgentWorking]);
 
   useEffect(() => {
-    void window.commandCenter.getSnapshot().then((snap) => {
-      setSnapshot(snap);
-      const firstActive = snap.missions.find((m) => !m.archived) ?? snap.missions[0];
-      if (firstActive) {
-        setSelectedMissionId((prev) => prev ?? firstActive.id);
-      }
-    });
+    void window.commandCenter
+      .getSnapshot()
+      .then((snap) => {
+        setSnapshot(snap);
+        const firstActive = snap.missions.find((m) => !m.archived) ?? snap.missions[0];
+        if (firstActive) {
+          setSelectedMissionId((prev) => prev ?? firstActive.id);
+        }
+      })
+      .catch((err) => {
+        setInitError(err instanceof Error ? err.message : 'Не удалось подключиться к движку ACC.');
+      });
 
     const unsubSnap = window.commandCenter.onSnapshot((snap) => {
       setSnapshot(snap);
+      // Prune liveStreams for finished runs so long-running sessions never leak memory
+      const activeRunIds = new Set<string>();
+      for (const m of snap.missions) {
+        for (const r of m.runs) {
+          if (r.status === 'running') activeRunIds.add(r.id);
+        }
+      }
+      setLiveStreams((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.every((k) => activeRunIds.has(k))) return prev;
+        const next: Record<string, string[]> = {};
+        for (const k of keys) {
+          if (activeRunIds.has(k)) next[k] = prev[k];
+        }
+        return next;
+      });
       setSelectedMissionId((prev) => {
         if (prev && snap.missions.some((m) => m.id === prev)) return prev;
         const firstActive = snap.missions.find((m) => !m.archived) ?? snap.missions[0];
@@ -310,6 +355,9 @@ export default function App() {
       unsubZoom();
       unsubPreviewChanged();
       unsubOpenPreview();
+      if (zoomToastTimerRef.current !== null) {
+        window.clearTimeout(zoomToastTimerRef.current);
+      }
     };
   }, []);
 
@@ -449,7 +497,38 @@ export default function App() {
     activeMission?.sessions?.antigravity,
   ]);
 
+  const handleOpenDiff = useCallback(() => setDiffOpen(true), []);
+  const handleInspectRunCb = useCallback((runId: string) => setViewerRunId(runId), []);
+  const handleAbortRunCb = useCallback((runId: string) => {
+    void window.commandCenter.abortRun(runId);
+  }, []);
+  const handleResolveApprovalCb = useCallback(
+    async (approvalId: string, option: string, comment: string) => {
+      await window.commandCenter.resolveApproval(approvalId, option, comment);
+    },
+    []
+  );
+
   if (!snapshot) {
+    if (initError) {
+      return (
+        <div className="h-screen bg-white dark:bg-[#1F1E1D] flex items-center justify-center p-6">
+          <div className="max-w-sm text-center space-y-3">
+            <div className="text-sm font-semibold text-[#1F1F1E] dark:text-[#ECEBE4]">
+              Не удалось запустить Agent Command Center
+            </div>
+            <div className="text-xs text-[#B84A39] dark:text-[#E28F72] break-words">{initError}</div>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-3 py-1.5 rounded-lg bg-[#1F1F1E] text-white dark:bg-[#ECEBE4] dark:text-[#1F1F1E] text-xs font-medium cursor-pointer"
+            >
+              Повторить
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="h-screen bg-white dark:bg-[#1F1E1D] text-[#7A7974] flex items-center justify-center gap-2 text-sm">
         <Loader2 className="w-4 h-4 animate-spin" />
@@ -726,6 +805,7 @@ export default function App() {
       {/* Center + Right area */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <TopBar
+          missionId={activeMission?.id}
           missionTitle={activeMission?.title}
           missionPinned={activeMission?.pinned}
           hasMission={Boolean(activeMission)}
@@ -779,6 +859,18 @@ export default function App() {
                     . Он координирует команду и присылает отчёты сюда; при желании можно
                     переключить Главного в правой панели или написать любой модели напрямую.
                   </p>
+                  <div className="flex flex-wrap items-center justify-center gap-1.5 pt-2">
+                    {MISSION_TEMPLATES.map((tpl) => (
+                      <button
+                        key={tpl.label}
+                        type="button"
+                        onClick={() => setDirectiveText(tpl.prompt)}
+                        className="px-3 py-1.5 rounded-full bg-[#F7F7F5] hover:bg-[#EFECE6] dark:bg-[#262523] dark:hover:bg-[#32312E] border border-[#EAEAE6] dark:border-[#343330] text-[12px] text-[#4B4A46] dark:text-[#D5D4CC] transition cursor-pointer"
+                      >
+                        {tpl.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               ) : filteredTimeline.length === 0 && filteredRunningRuns.length === 0 ? (
                 <div className="h-full max-w-md mx-auto flex flex-col items-center justify-center text-center space-y-2 text-[13px] text-[#8A8983]">
@@ -853,7 +945,7 @@ export default function App() {
                         <ApprovalCard
                           key={entry.item.id}
                           approval={entry.item}
-                          onResolve={handleResolveApproval}
+                          onResolve={handleResolveApprovalCb}
                         />
                       );
                     }
@@ -862,7 +954,7 @@ export default function App() {
                       <ReportCard
                         key={entry.item.id}
                         report={entry.item}
-                        onOpenDiff={() => setDiffOpen(true)}
+                        onOpenDiff={handleOpenDiff}
                         onOpenFile={(f) => void handleOpenFile(f)}
                         onQuickDirective={(nextText) => void handleSendDirective(nextText, true)}
                       />
@@ -876,8 +968,8 @@ export default function App() {
                       liveStreams={liveStreams}
                       nowMs={nowMs}
                       defaultExpanded={feedFilter !== 'all' && filteredTimeline.length === 0}
-                      onInspectRun={handleInspectRun}
-                      onAbortRun={(runId) => void window.commandCenter.abortRun(runId)}
+                      onInspectRun={handleInspectRunCb}
+                      onAbortRun={handleAbortRunCb}
                     />
                   )}
 
@@ -957,6 +1049,7 @@ export default function App() {
             <PreviewPane
               url={previewUrl}
               baseUrl={previewBaseUrl}
+              projectKey={activeMission?.worktreePath || activeMission?.projectPath || settings.projectPath}
               htmlFiles={previewHtmlFiles}
               reloadTick={previewReloadTick}
               lastChangedFile={previewLastChanged}
@@ -1052,6 +1145,10 @@ export default function App() {
           authQuotas={snapshot.authQuotas}
           missions={snapshot.missions}
           onClose={() => setQuotaModalOpen(false)}
+          onSelectMission={(id) => {
+            setSelectedMissionId(id);
+            setErrorBanner(null);
+          }}
           onRefresh={async () => {
             await window.commandCenter.refreshQuotas();
           }}

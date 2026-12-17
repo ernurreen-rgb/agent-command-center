@@ -1,9 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { WorktreeDiffInfo } from './types';
+import type { WorktreeDiffInfo, WorktreeMergeResult, WorktreePrResult } from './types';
 
 const execFileAsync = promisify(execFile);
 
@@ -12,6 +13,15 @@ async function runGit(cwd: string, args: string[]): Promise<{ stdout: string; st
     cwd,
     timeout: 20000,
     maxBuffer: 10 * 1024 * 1024,
+    windowsHide: true,
+  });
+}
+
+async function runGh(cwd: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync('gh', args, {
+    cwd,
+    timeout: 30000,
+    maxBuffer: 4 * 1024 * 1024,
     windowsHide: true,
   });
 }
@@ -52,7 +62,22 @@ export async function createMissionWorktree(
   const shortId = missionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase();
   const branch = `cc/mission-${shortId}`;
   const repoName = path.basename(projectPath).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const worktreesRoot = path.join(os.homedir(), '.agent-command-center', 'worktrees', repoName);
+  const legacyRoot = path.join(os.homedir(), '.agent-command-center', 'worktrees', repoName);
+  const legacyPath = path.join(legacyRoot, `mission-${shortId}`);
+  if (fs.existsSync(legacyPath)) {
+    return { worktreePath: legacyPath, branch };
+  }
+  const repoHash = crypto
+    .createHash('sha1')
+    .update(path.resolve(projectPath).toLowerCase())
+    .digest('hex')
+    .slice(0, 6);
+  const worktreesRoot = path.join(
+    os.homedir(),
+    '.agent-command-center',
+    'worktrees',
+    `${repoName}-${repoHash}`
+  );
   fs.mkdirSync(worktreesRoot, { recursive: true });
 
   const worktreePath = path.join(worktreesRoot, `mission-${shortId}`);
@@ -153,6 +178,16 @@ export async function getWorktreeDiff(
   const isSeparateWorktree =
     Boolean(worktreeBranch) && path.resolve(cwd) !== path.resolve(projectPath);
 
+  let hasOriginRemote = false;
+  if (isSeparateWorktree) {
+    try {
+      const { stdout: remoteOut } = await runGit(projectPath, ['remote', 'get-url', 'origin']);
+      hasOriginRemote = remoteOut.trim().length > 0;
+    } catch {
+      hasOriginRemote = false;
+    }
+  }
+
   return {
     isGitRepo: true,
     branch,
@@ -161,6 +196,7 @@ export async function getWorktreeDiff(
     changedFiles,
     diff: diffText,
     canMerge: isSeparateWorktree && changedFiles.length > 0,
+    canCreatePr: isSeparateWorktree && changedFiles.length > 0 && hasOriginRemote,
   };
 }
 
@@ -169,37 +205,159 @@ export async function mergeWorktreeToProject(
   worktreePath: string,
   worktreeBranch: string,
   commitMessage: string
-): Promise<{ ok: boolean; message: string }> {
+): Promise<WorktreeMergeResult> {
   if (!fs.existsSync(worktreePath)) {
-    return { ok: false, message: 'Worktree folder no longer exists.' };
+    return { ok: false, message: 'Папка worktree больше не существует.' };
   }
 
   try {
+    // Safety check: refuse to merge into a dirty main working tree (protects uncommitted work)
+    const { stdout: mainStatus } = await runGit(projectPath, ['status', '--porcelain']);
+    const dirtyFiles = mainStatus
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter(Boolean)
+      .map((l) => l.slice(3).trim());
+    if (dirtyFiles.length > 0) {
+      return {
+        ok: false,
+        message: `В основной папке проекта есть незакоммиченные изменения (${dirtyFiles.length}). Закоммитьте или уберите их перед слиянием.`,
+        dirtyFiles,
+      };
+    }
+
+    const targetBranch = await getCurrentBranch(projectPath);
+    if (targetBranch === 'HEAD') {
+      return {
+        ok: false,
+        message: 'Основной репозиторий находится в состоянии detached HEAD — переключитесь на ветку перед слиянием.',
+      };
+    }
+
     // Stage & commit uncommitted changes inside the worktree first
     const { stdout: status } = await runGit(worktreePath, ['status', '--porcelain']);
     if (status.trim()) {
       await runGit(worktreePath, ['add', '-A']);
-      await runGit(worktreePath, ['commit', '-m', commitMessage || `Agent Command Center: ${worktreeBranch}`]);
+      await runGit(worktreePath, [
+        'commit',
+        '-m',
+        commitMessage || `Agent Command Center: ${worktreeBranch}`,
+      ]);
     }
 
     // Merge worktree branch into main repo's current branch
-    const { stdout: mergeOut } = await runGit(projectPath, [
-      'merge',
-      '--no-ff',
-      worktreeBranch,
-      '-m',
-      `Merge ${worktreeBranch} via Agent Command Center`,
-    ]);
+    try {
+      const { stdout: mergeOut } = await runGit(projectPath, [
+        'merge',
+        '--no-ff',
+        worktreeBranch,
+        '-m',
+        `Merge ${worktreeBranch} via Agent Command Center`,
+      ]);
 
-    return {
-      ok: true,
-      message: mergeOut.trim() || `Merged ${worktreeBranch} successfully.`,
-    };
+      return {
+        ok: true,
+        targetBranch,
+        message: mergeOut.trim() || `Ветка ${worktreeBranch} успешно влита в ${targetBranch}.`,
+      };
+    } catch (mergeErr) {
+      let conflictFiles: string[] = [];
+      try {
+        const { stdout: cfOut } = await runGit(projectPath, [
+          'diff',
+          '--name-only',
+          '--diff-filter=U',
+        ]);
+        conflictFiles = cfOut
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+      } catch {
+        // ignore
+      }
+
+      // Always abort failed merge so the main repository never stays stuck in MERGING state
+      try {
+        await runGit(projectPath, ['merge', '--abort']);
+      } catch {
+        // ignore if merge hadn't started
+      }
+
+      if (conflictFiles.length > 0) {
+        return {
+          ok: false,
+          targetBranch,
+          conflictFiles,
+          message: `Конфликт слияния с веткой ${targetBranch} (${conflictFiles.length} файл(ов)). Слияние автоматически отменено (git merge --abort), репозиторий не повреждён.`,
+        };
+      }
+
+      return {
+        ok: false,
+        targetBranch,
+        message: mergeErr instanceof Error ? mergeErr.message : String(mergeErr),
+      };
+    }
   } catch (err) {
     return {
       ok: false,
       message: err instanceof Error ? err.message : String(err),
     };
+  }
+}
+
+export async function createWorktreePullRequest(
+  projectPath: string,
+  worktreePath: string,
+  worktreeBranch: string,
+  title: string,
+  body?: string
+): Promise<WorktreePrResult> {
+  if (!fs.existsSync(worktreePath)) {
+    return { ok: false, message: 'Папка worktree больше не существует.' };
+  }
+
+  try {
+    const baseBranch = await getCurrentBranch(projectPath);
+    const { stdout: status } = await runGit(worktreePath, ['status', '--porcelain']);
+    if (status.trim()) {
+      await runGit(worktreePath, ['add', '-A']);
+      await runGit(worktreePath, ['commit', '-m', title || `Agent Command Center: ${worktreeBranch}`]);
+    }
+
+    await runGit(worktreePath, ['push', '-u', 'origin', worktreeBranch]);
+
+    const prArgs = [
+      'pr',
+      'create',
+      '--head',
+      worktreeBranch,
+      '--title',
+      title || `Command Center: ${worktreeBranch}`,
+      '--body',
+      body || `Создано автоматически из Agent Command Center (ветка \`${worktreeBranch}\`).`,
+    ];
+    if (baseBranch && baseBranch !== 'HEAD' && baseBranch !== worktreeBranch) {
+      prArgs.push('--base', baseBranch);
+    }
+
+    const { stdout: ghOut } = await runGh(worktreePath, prArgs);
+    const urlMatch = ghOut.match(/https:\/\/github\.com\/\S+/i);
+    const prUrl = urlMatch ? urlMatch[0].trim() : undefined;
+    return {
+      ok: true,
+      url: prUrl,
+      message: prUrl ? `Pull Request создан: ${prUrl}` : ghOut.trim() || 'Pull Request создан.',
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('ENOENT')) {
+      return {
+        ok: false,
+        message: 'GitHub CLI (gh) не установлен. Установите gh и выполните gh auth login.',
+      };
+    }
+    return { ok: false, message: msg };
   }
 }
 

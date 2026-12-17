@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { ExternalLink, FileCode } from 'lucide-react';
 import { AGENT_META, type ReportItem } from '../types';
 import { formatUsageCompact } from '../utils/format';
@@ -154,7 +154,7 @@ function renderInline(
   });
 }
 
-export const ReportCard: React.FC<ReportCardProps> = ({
+export const ReportCard: React.FC<ReportCardProps> = React.memo(({
   report,
   onOpenDiff,
   onOpenFile,
@@ -162,6 +162,10 @@ export const ReportCard: React.FC<ReportCardProps> = ({
 }) => {
   const authorMeta = AGENT_META[report.author];
   const usageLabel = formatUsageCompact(report.usage);
+  const renderedSummary = useMemo(
+    () => renderFormattedText(report.summary, onOpenFile),
+    [report.summary, onOpenFile]
+  );
 
   return (
     <article className="space-y-2.5">
@@ -200,7 +204,7 @@ export const ReportCard: React.FC<ReportCardProps> = ({
         <h3 className="text-[15px] font-semibold text-[#1F1F1E] dark:text-[#F2F1EC]">
           {report.title}
         </h3>
-        <div>{renderFormattedText(report.summary, onOpenFile)}</div>
+        <div>{renderedSummary}</div>
       </div>
 
       {/* Clickable changed file chips (open HTML in browser, code in default editor) */}
@@ -262,4 +266,4 @@ export const ReportCard: React.FC<ReportCardProps> = ({
       )}
     </article>
   );
-};
+});

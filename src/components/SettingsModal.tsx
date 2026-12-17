@@ -24,6 +24,7 @@ import {
   type PermissionPreset,
 } from '../types';
 import { CleanSelect } from './CleanSelect';
+import { useModalEscape } from '../hooks/useModalEscape';
 
 interface SettingsModalProps {
   settings: AppSettings;
@@ -99,6 +100,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showNgrokToken, setShowNgrokToken] = useState(false);
   const [showDotsPrompt, setShowDotsPrompt] = useState(false);
   const [copiedKey, setCopiedKey] = useState<'url' | 'prompt' | null>(null);
+  const [roleDrafts, setRoleDrafts] = useState<Partial<Record<AgentId, string>>>({});
+
+  useModalEscape(onClose);
 
   const dotsCfg = settings.dotsBridge ?? {
     enabled: false,
@@ -207,8 +211,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/30 dark:bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-6">
-      <div className="w-full max-w-2xl max-h-[86vh] rounded-2xl border border-[#EAEAE6] dark:border-[#343330] bg-white dark:bg-[#1F1E1D] shadow-2xl flex flex-col overflow-hidden">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Настройки"
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-black/30 dark:bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-6"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl max-h-[86vh] rounded-2xl border border-[#EAEAE6] dark:border-[#343330] bg-white dark:bg-[#1F1E1D] shadow-2xl flex flex-col overflow-hidden"
+      >
         <div className="px-5 py-3.5 border-b border-[#EAEAE6] dark:border-[#2E2D2A] flex items-center justify-between">
           <div>
             <h3 className="text-sm font-semibold text-[#1F1F1E] dark:text-[#ECEBE4]">Настройки</h3>
@@ -375,15 +388,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
                       <input
                         type="text"
-                        value={cfg.role}
+                        value={roleDrafts[id] ?? cfg.role}
                         onChange={(e) =>
-                          onUpdateSettings({
-                            agents: {
-                              ...settings.agents,
-                              [id]: { ...cfg, role: e.target.value },
-                            },
-                          })
+                          setRoleDrafts((prev) => ({ ...prev, [id]: e.target.value }))
                         }
+                        onBlur={() => {
+                          const draft = roleDrafts[id];
+                          if (draft !== undefined && draft !== cfg.role) {
+                            onUpdateSettings({
+                              agents: {
+                                ...settings.agents,
+                                [id]: { ...cfg, role: draft },
+                              },
+                            });
+                          }
+                          setRoleDrafts((prev) => {
+                            const next = { ...prev };
+                            delete next[id];
+                            return next;
+                          });
+                        }}
                         placeholder="Роль в команде"
                         className="md:col-span-2 px-2.5 py-1.5 rounded-lg bg-[#F7F7F5] dark:bg-[#282725] border border-[#EAEAE6] dark:border-[#343330] text-xs text-[#1F1F1E] dark:text-[#ECEBE4] focus:outline-none focus:border-[#C66547]"
                       />

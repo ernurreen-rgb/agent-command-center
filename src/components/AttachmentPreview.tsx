@@ -2,10 +2,23 @@ import React, { useEffect, useState } from 'react';
 import { Image as ImageIcon, X } from 'lucide-react';
 import type { AttachmentItem } from '../types';
 
+const MAX_DATA_URL_CACHE = 60;
 const dataUrlCache = new Map<string, string>();
 
-export function primeAttachmentPreview(filePath: string, dataUrl: string): void {
+function setCachedDataUrl(filePath: string, dataUrl: string): void {
+  if (dataUrlCache.has(filePath)) {
+    dataUrlCache.delete(filePath);
+  }
   dataUrlCache.set(filePath, dataUrl);
+  while (dataUrlCache.size > MAX_DATA_URL_CACHE) {
+    const oldest = dataUrlCache.keys().next().value;
+    if (oldest !== undefined) dataUrlCache.delete(oldest);
+    else break;
+  }
+}
+
+export function primeAttachmentPreview(filePath: string, dataUrl: string): void {
+  setCachedDataUrl(filePath, dataUrl);
 }
 
 export function useAttachmentDataUrl(filePath: string): string | null {
@@ -15,12 +28,13 @@ export function useAttachmentDataUrl(filePath: string): string | null {
     let active = true;
     const cached = dataUrlCache.get(filePath);
     if (cached) {
+      setCachedDataUrl(filePath, cached);
       setUrl(cached);
       return;
     }
     void window.commandCenter.readAttachmentDataUrl(filePath).then((res) => {
       if (active && res) {
-        dataUrlCache.set(filePath, res);
+        setCachedDataUrl(filePath, res);
         setUrl(res);
       }
     });

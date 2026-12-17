@@ -81,6 +81,8 @@ const api = {
   getDiff: (missionId: string) => ipcRenderer.invoke('cc:get-diff', missionId),
   mergeWorktree: (missionId: string, commitMessage?: string) =>
     ipcRenderer.invoke('cc:merge-worktree', missionId, commitMessage),
+  createPullRequest: (missionId: string, title?: string, body?: string) =>
+    ipcRenderer.invoke('cc:create-pr', missionId, title, body),
   discardWorktree: (missionId: string) => ipcRenderer.invoke('cc:discard-worktree', missionId),
   toggleAgyMcp: (enable: boolean) => ipcRenderer.invoke('cc:toggle-agy-mcp', enable),
   openPath: (targetPath: string) => ipcRenderer.invoke('cc:open-path', targetPath),

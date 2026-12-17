@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Brain, Download, FileText, X } from 'lucide-react';
 import type { ProjectContext } from '../types';
+import { useModalEscape } from '../hooks/useModalEscape';
 
 export type ProjectContextTab = 'instructions' | 'memory';
 
@@ -26,6 +27,8 @@ export const ProjectContextModal: React.FC<ProjectContextModalProps> = ({
   const [memory, setMemory] = useState(context?.memory ?? '');
   const [saving, setSaving] = useState(false);
   const [importNote, setImportNote] = useState<string | null>(null);
+
+  useModalEscape(onClose);
 
   const folderName = projectPath
     ? projectPath.split(/[/\\]/).filter(Boolean).pop() || projectPath
@@ -56,8 +59,17 @@ export const ProjectContextModal: React.FC<ProjectContextModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/30 dark:bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-6">
-      <div className="w-full max-w-2xl max-h-[84vh] rounded-2xl border border-[#EAEAE6] dark:border-[#343330] bg-white dark:bg-[#1F1E1D] shadow-2xl flex flex-col overflow-hidden">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Контекст проекта · ${folderName}`}
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-black/30 dark:bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-6"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl max-h-[84vh] rounded-2xl border border-[#EAEAE6] dark:border-[#343330] bg-white dark:bg-[#1F1E1D] shadow-2xl flex flex-col overflow-hidden"
+      >
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-[#EAEAE6] dark:border-[#2E2D2A] flex items-center justify-between gap-3">
           <div className="min-w-0">

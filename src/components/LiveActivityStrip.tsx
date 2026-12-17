@@ -32,7 +32,7 @@ function isStepLine(line: string): boolean {
   );
 }
 
-export const LiveActivityStrip: React.FC<LiveActivityStripProps> = ({
+export const LiveActivityStrip: React.FC<LiveActivityStripProps> = React.memo(({
   runningRuns,
   liveStreams,
   nowMs,
@@ -194,4 +194,4 @@ export const LiveActivityStrip: React.FC<LiveActivityStripProps> = ({
       )}
     </div>
   );
-};
+});

@@ -268,6 +268,22 @@ export interface WorktreeDiffInfo {
   changedFiles: string[];
   diff: string;
   canMerge: boolean;
+  canCreatePr?: boolean;
+  error?: string;
+}
+
+export interface WorktreeMergeResult {
+  ok: boolean;
+  message: string;
+  targetBranch?: string;
+  conflictFiles?: string[];
+  dirtyFiles?: string[];
+}
+
+export interface WorktreePrResult {
+  ok: boolean;
+  message: string;
+  url?: string;
 }
 
 export interface OrchestratorSnapshot {

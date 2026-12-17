@@ -277,6 +277,22 @@ export interface WorktreeDiffInfo {
   changedFiles: string[];
   diff: string;
   canMerge: boolean;
+  canCreatePr?: boolean;
+  error?: string;
+}
+
+export interface WorktreeMergeResult {
+  ok: boolean;
+  message: string;
+  targetBranch?: string;
+  conflictFiles?: string[];
+  dirtyFiles?: string[];
+}
+
+export interface WorktreePrResult {
+  ok: boolean;
+  message: string;
+  url?: string;
 }
 
 export interface OrchestratorSnapshot {
@@ -473,7 +489,12 @@ export interface CommandCenterApi {
   mergeWorktree: (
     missionId: string,
     commitMessage?: string
-  ) => Promise<{ ok: boolean; message: string }>;
+  ) => Promise<WorktreeMergeResult>;
+  createPullRequest: (
+    missionId: string,
+    title?: string,
+    body?: string
+  ) => Promise<WorktreePrResult>;
   discardWorktree: (missionId: string) => Promise<{ ok: boolean; message: string }>;
   toggleAgyMcp: (enable: boolean) => Promise<{ ok: boolean; message: string }>;
   openPath: (targetPath: string) => Promise<{ ok: boolean }>;

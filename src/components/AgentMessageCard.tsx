@@ -46,7 +46,7 @@ function renderMessageBody(
   });
 }
 
-export const AgentMessageCard: React.FC<AgentMessageCardProps> = ({
+export const AgentMessageCard: React.FC<AgentMessageCardProps> = React.memo(({
   message,
   onInspectRun,
   onOpenFile,
@@ -140,4 +140,4 @@ export const AgentMessageCard: React.FC<AgentMessageCardProps> = ({
       )}
     </div>
   );
-};
+});

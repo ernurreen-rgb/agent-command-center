@@ -1,6 +1,6 @@
 {
   "name": "agent-command-center",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "author": "Yera All",
   "homepage": "https://github.com/ernurreen-rgb/agent-command-center",
@@ -14,6 +14,7 @@
     "build": "npm run build:electron && npm run build:bridge && npm run build:renderer",
     "dist:win": "npm run build && electron-builder --win",
     "start": "npm run build && electron .",
+    "test": "vitest run",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit"
   },
   "build": {
@@ -73,12 +74,12 @@
     }
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "lucide-react": "^0.511.0",
     "markdown-it": "^15.1.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "zod": "^3.25.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.6",
@@ -90,6 +91,7 @@
     "electron-builder": "^26.18.0",
     "tailwindcss": "^4.1.6",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^5.1.2"
   }
 }

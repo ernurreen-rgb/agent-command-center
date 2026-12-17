@@ -6,6 +6,7 @@ export type FeedFilter = 'all' | AgentId;
 export type AgentScopeMode = 'involved' | 'sent_only';
 
 interface TopBarProps {
+  missionId?: string;
   missionTitle?: string;
   missionPinned?: boolean;
   hasMission: boolean;
@@ -26,6 +27,7 @@ interface TopBarProps {
 const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
 
 export const TopBar: React.FC<TopBarProps> = ({
+  missionId,
   missionTitle,
   missionPinned,
   hasMission,
@@ -43,8 +45,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleTeamDrawer,
 }) => {
   const [editing, setEditing] = useState(false);
+  const [editingMissionId, setEditingMissionId] = useState<string | undefined>(undefined);
   const [draft, setDraft] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setEditing(false);
+    setEditingMissionId(undefined);
+  }, [missionId]);
 
   useEffect(() => {
     if (editing) {
@@ -55,10 +63,17 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const commit = () => {
     const trimmed = draft.trim();
-    if (trimmed && trimmed !== missionTitle && onRenameMission) {
+    if (
+      editing &&
+      editingMissionId === missionId &&
+      trimmed &&
+      trimmed !== missionTitle &&
+      onRenameMission
+    ) {
       onRenameMission(trimmed);
     }
     setEditing(false);
+    setEditingMissionId(undefined);
   };
 
   return (
@@ -87,6 +102,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onDoubleClick={() => {
               if (hasMission && onRenameMission) {
                 setDraft(missionTitle || '');
+                setEditingMissionId(missionId);
                 setEditing(true);
               }
             }}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -135,6 +135,7 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [openMenuMissionId, setOpenMenuMissionId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -149,10 +150,10 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
     setPopoverAgent(activeChief);
   }, [activeChief]);
 
-  // Ctrl+K / Cmd+K opens mission search
+  // Ctrl+K / Cmd+K opens mission search (uses e.code so RU/KZ keyboard layouts work too)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyK' || e.key.toLowerCase() === 'k')) {
         e.preventDefault();
         setSearchOpen(true);
         setTimeout(() => searchInputRef.current?.focus(), 0);
@@ -189,19 +190,31 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
       const target = e.target as HTMLElement | null;
       if (target?.closest('[data-mission-menu]')) return;
       setOpenMenuMissionId(null);
+      setConfirmDeleteId(null);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenMenuMissionId(null);
+        setConfirmDeleteId(null);
+      }
     };
     document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
   }, [openMenuMissionId]);
 
-  const isSearching = searchQuery.trim().length > 0;
+  const deferredQuery = useDeferredValue(searchQuery);
+  const isSearching = deferredQuery.trim().length > 0;
 
   const { pinnedMissions, groupedFolders, archivedMissions, searchResults } = useMemo(() => {
     if (isSearching) {
-      const matched = missions.filter((m) => missionMatchesQuery(m, searchQuery));
+      const matched = missions.filter((m) => missionMatchesQuery(m, deferredQuery));
       return {
         pinnedMissions: [] as Mission[],
-        groupedFolders: [] as Array<[string, Mission[]]>,
+        groupedFolders: [] as Array<{ key: string; label: string; fullPath: string; items: Mission[] }>,
         archivedMissions: [] as Mission[],
         searchResults: matched,
       };
@@ -209,7 +222,7 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
 
     const pinned: Mission[] = [];
     const archived: Mission[] = [];
-    const map = new Map<string, Mission[]>();
+    const map = new Map<string, { key: string; label: string; fullPath: string; items: Mission[] }>();
 
     for (const m of missions) {
       if (m.archived) {
@@ -220,21 +233,47 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
         pinned.push(m);
         continue;
       }
-      const folder = m.projectPath
+      const normKey = m.projectPath
+        ? m.projectPath.replace(/[\\/]+$/, '').toLowerCase()
+        : '__none__';
+      const baseLabel = m.projectPath
         ? m.projectPath.split(/[/\\]/).filter(Boolean).pop() || m.projectPath
         : 'Без проекта';
-      const arr = map.get(folder) ?? [];
-      arr.push(m);
-      map.set(folder, arr);
+      const existing = map.get(normKey);
+      if (existing) {
+        existing.items.push(m);
+      } else {
+        map.set(normKey, {
+          key: normKey,
+          label: baseLabel,
+          fullPath: m.projectPath || '',
+          items: [m],
+        });
+      }
+    }
+
+    // Disambiguate folders that share the same basename from different parent directories
+    const groups = Array.from(map.values());
+    const labelCounts = new Map<string, number>();
+    for (const g of groups) {
+      labelCounts.set(g.label, (labelCounts.get(g.label) ?? 0) + 1);
+    }
+    for (const g of groups) {
+      if ((labelCounts.get(g.label) ?? 0) > 1 && g.fullPath) {
+        const parts = g.fullPath.split(/[/\\]/).filter(Boolean);
+        if (parts.length >= 2) {
+          g.label = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+        }
+      }
     }
 
     return {
       pinnedMissions: pinned,
-      groupedFolders: Array.from(map.entries()),
+      groupedFolders: groups,
       archivedMissions: archived,
       searchResults: [] as Mission[],
     };
-  }, [missions, searchQuery, isSearching]);
+  }, [missions, deferredQuery, isSearching]);
 
   const startRename = (mission: Mission) => {
     setOpenMenuMissionId(null);
@@ -431,16 +470,44 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
 
             <div className="my-1 border-t border-[#EAEAE6] dark:border-[#343330]" />
 
-            <button
-              onClick={() => {
-                setOpenMenuMissionId(null);
-                onDeleteMission(mission.id);
-              }}
-              className="w-full px-3 py-1.5 flex items-center gap-2 text-[#B84A39] dark:text-[#E28F72] hover:bg-[#FDF6F3] dark:hover:bg-[#332420] cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Удалить</span>
-            </button>
+            {confirmDeleteId === mission.id ? (
+              <div className="px-2.5 py-1.5 space-y-1.5 bg-[#FDF6F3] dark:bg-[#332420] rounded-b-lg">
+                <div className="text-[11px] text-[#7A3E2A] dark:text-[#E5B8A8] leading-snug">
+                  {mission.worktreePath
+                    ? 'Удалить миссию и её worktree?'
+                    : 'Удалить миссию навсегда?'}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteId(null);
+                      setOpenMenuMissionId(null);
+                      onDeleteMission(mission.id);
+                    }}
+                    className="flex-1 px-2 py-1 rounded bg-[#B84A39] hover:bg-[#9E3D2E] text-white text-[11px] font-medium cursor-pointer"
+                  >
+                    Удалить
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteId(null)}
+                    className="px-2 py-1 rounded bg-white dark:bg-[#262523] border border-[#E2E1DC] dark:border-[#3A3935] text-[11px] text-[#5C5B57] dark:text-[#C5C4BC] cursor-pointer"
+                  >
+                    Отмена
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteId(mission.id)}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-[#B84A39] dark:text-[#E28F72] hover:bg-[#FDF6F3] dark:hover:bg-[#332420] cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Удалить</span>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -552,15 +619,16 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
             )}
 
             {/* Project Folder Groups */}
-            {groupedFolders.map(([folder, items]) => {
-              const collapsed = Boolean(collapsedGroups[folder]);
+            {groupedFolders.map((group) => {
+              const collapsed = Boolean(collapsedGroups[group.key]);
               return (
-                <div key={folder} className="space-y-0.5">
+                <div key={group.key} className="space-y-0.5">
                   <button
-                    onClick={() => toggleGroup(folder)}
+                    onClick={() => toggleGroup(group.key)}
+                    title={group.fullPath || undefined}
                     className="w-full px-2 pb-1 flex items-center gap-1 text-[11.5px] font-medium text-[#8A8983] dark:text-[#7D7C75] hover:text-[#4B4A46] dark:hover:text-[#BDBCB4] cursor-pointer"
                   >
-                    <span className="truncate">{folder}</span>
+                    <span className="truncate">{group.label}</span>
                     {collapsed ? (
                       <ChevronRight className="w-3 h-3 shrink-0 opacity-70" />
                     ) : (
@@ -568,7 +636,7 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
                     )}
                   </button>
 
-                  {!collapsed && items.map((m) => renderMissionRow(m, false))}
+                  {!collapsed && group.items.map((m) => renderMissionRow(m, false))}
                 </div>
               );
             })}

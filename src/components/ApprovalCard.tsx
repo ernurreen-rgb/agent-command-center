@@ -4,17 +4,21 @@ import { AGENT_META, type ApprovalRequest } from '../types';
 
 interface ApprovalCardProps {
   approval: ApprovalRequest;
-  onResolve: (approvalId: string, option: string, comment: string) => void;
+  onResolve: (approvalId: string, option: string, comment: string) => void | Promise<void>;
 }
 
-export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve }) => {
+export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(({ approval, onResolve }) => {
   const [comment, setComment] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const authorMeta = AGENT_META[approval.author];
 
-  const handleChoose = (opt: string) => {
+  const handleChoose = async (opt: string) => {
     setSubmitting(true);
-    onResolve(approval.id, opt, comment);
+    try {
+      await onResolve(approval.id, opt, comment);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   if (approval.status !== 'pending') {
@@ -87,4 +91,4 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onResolve 
       </div>
     </div>
   );
-};
+});

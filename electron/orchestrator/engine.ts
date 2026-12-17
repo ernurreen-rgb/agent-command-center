@@ -41,6 +41,7 @@ import { DotsBridgeServer } from './dotsBridge';
 import { runCliAgent, type RunAgentResult } from './runners';
 import {
   createMissionWorktree,
+  createWorktreePullRequest,
   getWorktreeDiff,
   mergeWorktreeToProject,
   removeMissionWorktree,
@@ -2072,7 +2073,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
   async mergeWorktree(
     missionId: string,
     commitMessage?: string
-  ): Promise<{ ok: boolean; message: string }> {
+  ) {
     const mission = this.store.getMission(missionId);
     if (!mission || !mission.worktreePath || !mission.worktreeBranch) {
       return { ok: false, message: 'У этой миссии нет отдельного git worktree.' };
@@ -2090,6 +2091,43 @@ Be thorough, verify your changes when possible, and return a clear technical sum
         createdAt: new Date().toISOString(),
         author: mission.chiefAgent,
         title: `Изменения влиты из ${mission.worktreeBranch}`,
+        summary: res.message,
+        status: 'info',
+        filesChanged: [],
+        workersUsed: [],
+        risks: [],
+        nextSteps: [],
+      });
+      mission.updatedAt = new Date().toISOString();
+      this.store.upsertMission(mission);
+      this.emitSnapshot();
+    }
+    return res;
+  }
+
+  async createPullRequest(
+    missionId: string,
+    title?: string,
+    body?: string
+  ) {
+    const mission = this.store.getMission(missionId);
+    if (!mission || !mission.worktreePath || !mission.worktreeBranch) {
+      return { ok: false, message: 'У этой миссии нет отдельного git worktree.' };
+    }
+    const res = await createWorktreePullRequest(
+      mission.projectPath,
+      mission.worktreePath,
+      mission.worktreeBranch,
+      title || `Command Center: ${mission.title}`,
+      body
+    );
+    if (res.ok) {
+      mission.reports.push({
+        id: `rep_${crypto.randomBytes(5).toString('hex')}`,
+        missionId: mission.id,
+        createdAt: new Date().toISOString(),
+        author: mission.chiefAgent,
+        title: `Создан Pull Request из ${mission.worktreeBranch}`,
         summary: res.message,
         status: 'info',
         filesChanged: [],

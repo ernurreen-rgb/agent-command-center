@@ -168,6 +168,33 @@ function createWindow(): void {
     void mainWindow.loadFile(indexPath);
   }
 
+  // Electron window & webview security hardening: block popups, external main-window navigation,
+  // and enforce sandboxed, preload-free webviews limited to http(s) / about:blank.
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowedDev = devUrl && targetUrl.startsWith(devUrl);
+    const allowedFile = !devUrl && targetUrl.startsWith('file://');
+    if (!allowedDev && !allowedFile) {
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    delete webPreferences.preload;
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
+    const src = String(params.src || '');
+    const allowedSrc =
+      !src ||
+      src === 'about:blank' ||
+      /^https?:\/\//i.test(src);
+    if (!allowedSrc) {
+      event.preventDefault();
+    }
+  });
+
   const initialZoom = clampUiZoom(engine?.getSnapshot().settings.uiZoom);
   mainWindow.webContents.on('dom-ready', () => {
     applyWindowZoom(engine?.getSnapshot().settings.uiZoom ?? initialZoom);
@@ -634,6 +661,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle('cc:merge-worktree', (_ev, missionId: string, commitMessage?: string) => {
     return engine?.mergeWorktree(missionId, commitMessage);
   });
+
+  ipcMain.handle(
+    'cc:create-pr',
+    (_ev, missionId: string, title?: string, body?: string) => {
+      return engine?.createPullRequest(missionId, title, body);
+    }
+  );
 
   ipcMain.handle('cc:discard-worktree', (_ev, missionId: string) => {
     return engine?.discardWorktree(missionId);

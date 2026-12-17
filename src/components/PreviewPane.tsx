@@ -57,6 +57,7 @@ export interface PreviewConsoleError {
 interface PreviewPaneProps {
   url: string;
   baseUrl: string;
+  projectKey?: string;
   htmlFiles: string[];
   reloadTick: number;
   lastChangedFile?: string;
@@ -84,6 +85,7 @@ function normalizeUserUrl(raw: string): string {
 export const PreviewPane: React.FC<PreviewPaneProps> = ({
   url,
   baseUrl,
+  projectKey,
   htmlFiles,
   reloadTick,
   lastChangedFile,
@@ -109,6 +111,24 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const lastReloadTickRef = useRef(reloadTick);
   const webviewReadyRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const previewPartition = React.useMemo(() => {
+    const raw = (projectKey || baseUrl || 'default').toLowerCase();
+    let hash = 0;
+    for (let i = 0; i < raw.length; i += 1) {
+      hash = (hash * 31 + raw.charCodeAt(i)) | 0;
+    }
+    // Ephemeral non-persist partition per project so cookies/storage stay isolated
+    return `acc-preview-${Math.abs(hash).toString(36)}`;
+  }, [projectKey, baseUrl]);
 
   useEffect(() => {
     setUrlInput(url);
@@ -214,9 +234,10 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     }
   }, [reloadTick, autoReload]);
 
-  // Drag resize splitter
+  // Drag resize splitter (with unmount cleanup)
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
+    dragCleanupRef.current?.();
     setIsDragging(true);
     const startX = e.clientX;
     const startW = width;
@@ -227,24 +248,36 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
       const next = Math.max(360, Math.min(maxW, startW + delta));
       onResizeWidth(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
       setIsDragging(false);
       window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('mouseup', cleanup);
+      dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    window.addEventListener('mouseup', cleanup);
   };
 
   const handleReload = () => {
     const wv = webviewRef.current;
-    if (!wv) return;
     setLoadError(null);
     setConsoleErrors([]);
+    if (!wv) return;
     try {
-      wv.reloadIgnoringCache();
+      if (webviewReadyRef.current) {
+        wv.reloadIgnoringCache();
+      } else if (url) {
+        void wv.loadURL(url);
+      }
     } catch {
-      onNavigateUrl(url);
+      if (url) {
+        try {
+          void wv.loadURL(url);
+        } catch {
+          onNavigateUrl(url);
+        }
+      }
     }
   };
 
@@ -494,25 +527,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
         {/* Transparent drag shield so webview never steals mouse events during split resize */}
         {isDragging && <div className="absolute inset-0 z-30 cursor-col-resize" />}
 
-        {loadError ? (
-          <div className="max-w-sm text-center space-y-3 p-6">
-            <div className="text-[13px] font-medium text-[#1F1F1E] dark:text-[#ECEBE4]">
-              Страница не загрузилась
-            </div>
-            <div className="text-[12px] text-[#7A7974] dark:text-[#96958D] break-words">
-              {loadError}
-            </div>
-            <div className="flex items-center justify-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={handleReload}
-                className="px-3 py-1.5 rounded-lg bg-[#1F1F1E] text-white dark:bg-[#ECEBE4] dark:text-[#1F1F1E] text-xs font-medium cursor-pointer"
-              >
-                Повторить
-              </button>
-            </div>
-          </div>
-        ) : url ? (
+        {url ? (
           <div
             className={
               viewport === 'mobile'
@@ -523,13 +538,36 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
             <webview
               ref={webviewRef}
               src={url}
-              partition="persist:acc-preview"
-              webpreferences="contextIsolation=yes,nodeIntegration=no"
+              partition={previewPartition}
+              webpreferences="contextIsolation=yes,nodeIntegration=no,sandbox=yes"
               className="w-full h-full bg-white"
             />
           </div>
         ) : (
           <div className="text-xs text-[#8A8983]">Выберите проект или введите URL…</div>
+        )}
+
+        {/* Render load errors as an overlay without unmounting <webview> so Retry always works */}
+        {loadError && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-white/96 dark:bg-[#1F1E1D]/96 p-6">
+            <div className="max-w-sm text-center space-y-3">
+              <div className="text-[13px] font-medium text-[#1F1F1E] dark:text-[#ECEBE4]">
+                Страница не загрузилась
+              </div>
+              <div className="text-[12px] text-[#7A7974] dark:text-[#96958D] break-words">
+                {loadError}
+              </div>
+              <div className="flex items-center justify-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleReload}
+                  className="px-3 py-1.5 rounded-lg bg-[#1F1F1E] text-white dark:bg-[#ECEBE4] dark:text-[#1F1F1E] text-xs font-medium cursor-pointer"
+                >
+                  Повторить
+                </button>
+              </div>
+            </div>
+          </div>
         )}
       </div>
 
