@@ -29,6 +29,7 @@ import {
 } from '../types';
 import { formatStopwatch, formatUsageCompact } from '../utils/format';
 import { CleanSelect } from './CleanSelect';
+import { isPreviewableFile } from './ReportCard';
 import type { ProjectContextTab } from './ProjectContextModal';
 
 interface TeamDrawerProps {
@@ -519,12 +520,12 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
             ) : (
               <div className="space-y-1">
                 {changedFiles.slice(0, 8).map((file) => {
-                  const isHtml = /\.html?$/i.test(file);
+                  const isHtml = isPreviewableFile(file);
                   return (
                     <button
                       key={file}
                       onClick={() => onOpenFile(file)}
-                      title={isHtml ? `Открыть в браузере: ${file}` : `Открыть файл: ${file}`}
+                      title={isHtml ? `Открыть в превью: ${file}` : `Открыть файл: ${file}`}
                       className="w-full flex items-center gap-2 text-left text-[12px] text-[#3D3D3A] dark:text-[#C5C4BC] hover:text-[#2C5B8F] dark:hover:text-[#89A8E0] truncate cursor-pointer transition"
                     >
                       {isHtml ? (
