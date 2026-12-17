@@ -87,6 +87,10 @@ const api = {
   openCliLogin: (agent: AgentId) => ipcRenderer.invoke('cc:open-cli-login', agent),
   openRunInCli: (missionId: string, runId: string) =>
     ipcRenderer.invoke('cc:open-run-in-cli', missionId, runId),
+  getMissionContext: (missionId: string) =>
+    ipcRenderer.invoke('cc:get-mission-context', missionId),
+  resetAgentContext: (missionId: string, agent: AgentId) =>
+    ipcRenderer.invoke('cc:reset-agent-context', missionId, agent),
 
   onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => {
     const handler = (_ev: Electron.IpcRendererEvent, snapshot: OrchestratorSnapshot) =>

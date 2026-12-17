@@ -261,6 +261,47 @@ export interface StreamEvent {
   timestamp: string;
 }
 
+export interface ContextSegment {
+  id: string;
+  label: string;
+  tokens: number;
+  percent: number;
+  color: string;
+  muted?: boolean;
+}
+
+export interface ContextDetailItem {
+  name: string;
+  tokens?: number;
+  detail?: string;
+}
+
+export interface ContextDetailGroup {
+  id: string;
+  label: string;
+  count: number;
+  items: ContextDetailItem[];
+}
+
+export interface AgentContextBreakdown {
+  agent: AgentId;
+  model?: string;
+  sessionId?: string;
+  hasSession: boolean;
+  source: 'claude_jsonl' | 'codex_jsonl' | 'agy_runs' | 'empty';
+  contextWindow: number;
+  usedTokens: number;
+  usedPercent: number;
+  autocompactBuffer: number;
+  freeTokens: number;
+  freePercent: number;
+  segments: ContextSegment[];
+  details: ContextDetailGroup[];
+  lastCompactedAt?: string;
+  compactionCount?: number;
+  updatedAt: string;
+}
+
 export const AGENT_META: Record<
   AgentId,
   {
@@ -394,6 +435,8 @@ export interface CommandCenterApi {
     missionId: string,
     runId: string
   ) => Promise<{ ok: boolean; message?: string }>;
+  getMissionContext: (missionId: string) => Promise<Record<AgentId, AgentContextBreakdown>>;
+  resetAgentContext: (missionId: string, agent: AgentId) => Promise<{ ok: boolean }>;
   onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => () => void;
   onStream: (callback: (event: StreamEvent) => void) => () => void;
   onFocusMission: (callback: (missionId: string) => void) => () => void;

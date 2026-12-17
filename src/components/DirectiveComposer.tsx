@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
@@ -16,6 +16,7 @@ import {
 import {
   AGENT_META,
   EFFORT_OPTIONS,
+  type AgentContextBreakdown,
   type AgentId,
   type AttachmentItem,
   type CliStatus,
@@ -26,6 +27,7 @@ import {
 } from '../types';
 import { AttachmentThumb, primeAttachmentPreview } from './AttachmentPreview';
 import { CleanSelect, type CleanSelectOption } from './CleanSelect';
+import { ContextPopover, formatTokensRu } from './ContextPopover';
 
 export type ComposerTarget = 'chief' | AgentId;
 
@@ -68,6 +70,14 @@ interface DirectiveComposerProps {
   workspaceMode: WorkspaceMode;
   targetInstalled: boolean;
   showSuggestions: boolean;
+  contextMap: Record<AgentId, AgentContextBreakdown> | null;
+  contextPopoverOpen: boolean;
+  contextPopoverAgent: AgentId;
+  contextLoading: boolean;
+  onToggleContextPopover: (open: boolean, agent?: AgentId) => void;
+  onSelectContextAgent: (agent: AgentId) => void;
+  onRefreshContext: () => Promise<void>;
+  onResetAgentContext: (agent: AgentId) => Promise<void>;
 }
 
 const SUGGESTIONS = [
@@ -125,9 +135,29 @@ export const DirectiveComposer: React.FC<DirectiveComposerProps> = ({
   workspaceMode,
   targetInstalled,
   showSuggestions,
+  contextMap,
+  contextPopoverOpen,
+  contextPopoverAgent,
+  contextLoading,
+  onToggleContextPopover,
+  onSelectContextAgent,
+  onRefreshContext,
+  onResetAgentContext,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const contextAnchorRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    if (!contextPopoverOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (contextAnchorRef.current && !contextAnchorRef.current.contains(e.target as Node)) {
+        onToggleContextPopover(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [contextPopoverOpen, onToggleContextPopover]);
 
   const effectiveAgent: AgentId = composerTarget === 'chief' ? chiefAgent : composerTarget;
   const isDirectMode = composerTarget !== 'chief';
@@ -506,6 +536,84 @@ export const DirectiveComposer: React.FC<DirectiveComposerProps> = ({
               triggerClassName="text-[#7A7974] dark:text-[#96958D] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]"
               title="Уровень мышления (Reasoning Effort)"
             />
+
+            {/* Subtle Claude-style Context Ring Button + Popover */}
+            <div ref={contextAnchorRef} className="relative">
+              {(() => {
+                const ctx = contextMap?.[effectiveAgent];
+                const pct = ctx?.usedPercent ?? 0;
+                const radius = 5.5;
+                const circ = 2 * Math.PI * radius;
+                const offset = circ * (1 - Math.max(pct, pct > 0 ? 3 : 0) / 100);
+                const stroke =
+                  pct >= 75 ? '#D97757' : pct > 0 ? '#2563EB' : '#9B9A93';
+                const tooltip = ctx?.hasSession
+                  ? `Контекст ${meta.label}: ${pct}% (${formatTokensRu(ctx.usedTokens)} / ${formatTokensRu(ctx.contextWindow)})`
+                  : `Контекст ${meta.label}: 0%`;
+
+                return (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onToggleContextPopover(!contextPopoverOpen, effectiveAgent)
+                    }
+                    title={tooltip}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md transition cursor-pointer ${
+                      contextPopoverOpen
+                        ? 'bg-[#EAE9E4] dark:bg-[#32312E] text-[#1F1F1E] dark:text-[#ECEBE4]'
+                        : 'text-[#7A7974] dark:text-[#8E8D86] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] hover:bg-[#F2F1ED] dark:hover:bg-[#2C2B29]'
+                    }`}
+                  >
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 16 16"
+                      className="-rotate-90 shrink-0"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        cx="8"
+                        cy="8"
+                        r={radius}
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        className="text-[#D4D3CC] dark:text-[#45443F]"
+                      />
+                      {pct > 0 && (
+                        <circle
+                          cx="8"
+                          cy="8"
+                          r={radius}
+                          fill="none"
+                          stroke={stroke}
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeDasharray={circ}
+                          strokeDashoffset={offset}
+                        />
+                      )}
+                    </svg>
+                    <span className="font-code text-[11px] tabular-nums">{pct}%</span>
+                  </button>
+                );
+              })()}
+
+              {contextPopoverOpen && (
+                <div className="absolute bottom-8 right-0 z-50">
+                  <ContextPopover
+                    activeAgent={contextPopoverAgent}
+                    onSelectAgent={onSelectContextAgent}
+                    contextMap={contextMap}
+                    cliStatuses={cliStatuses}
+                    loading={contextLoading}
+                    onRefresh={onRefreshContext}
+                    onResetContext={onResetAgentContext}
+                    onClose={() => onToggleContextPopover(false)}
+                  />
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>

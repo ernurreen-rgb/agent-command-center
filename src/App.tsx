@@ -3,6 +3,7 @@ import { Loader2 } from 'lucide-react';
 import {
   AGENT_META,
   type AgentAuthQuota,
+  type AgentContextBreakdown,
   type AgentId,
   type AgentMessage,
   type AppSettings,
@@ -212,6 +213,10 @@ export default function App() {
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [viewerRunId, setViewerRunId] = useState<string | null>(null);
+  const [missionContext, setMissionContext] = useState<Record<AgentId, AgentContextBreakdown> | null>(null);
+  const [contextPopoverOpen, setContextPopoverOpen] = useState(false);
+  const [contextPopoverAgent, setContextPopoverAgent] = useState<AgentId>('claude');
+  const [contextLoading, setContextLoading] = useState(false);
   const [projectContextTab, setProjectContextTab] = useState<ProjectContextTab | null>(null);
   const [zoomToast, setZoomToast] = useState<number | null>(null);
   const zoomToastTimerRef = useRef<number | null>(null);
@@ -410,6 +415,38 @@ export default function App() {
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [filteredTimeline.length, activeMission?.status, feedFilter]);
+
+  const refreshMissionContext = async (missionId?: string) => {
+    const id = missionId ?? activeMission?.id;
+    if (!id) {
+      setMissionContext(null);
+      return;
+    }
+    setContextLoading(true);
+    try {
+      const ctx = await window.commandCenter.getMissionContext(id);
+      setMissionContext(ctx);
+    } finally {
+      setContextLoading(false);
+    }
+  };
+
+  // Refresh context breakdown whenever active mission changes or completes turns
+  useEffect(() => {
+    if (!activeMission?.id) {
+      setMissionContext(null);
+      return;
+    }
+    void refreshMissionContext(activeMission.id);
+  }, [
+    activeMission?.id,
+    activeMission?.status,
+    activeMission?.runs.length,
+    activeMission?.reports.length,
+    activeMission?.sessions?.claude,
+    activeMission?.sessions?.codex,
+    activeMission?.sessions?.antigravity,
+  ]);
 
   if (!snapshot) {
     return (
@@ -890,6 +927,24 @@ export default function App() {
               workspaceMode={activeMode}
               targetInstalled={Boolean(snapshot.cliStatuses[effectiveTargetAgent]?.installed)}
               showSuggestions={fullTimeline.length === 0}
+              contextMap={missionContext}
+              contextPopoverOpen={contextPopoverOpen}
+              contextPopoverAgent={contextPopoverAgent}
+              contextLoading={contextLoading}
+              onToggleContextPopover={(open, agent) => {
+                if (agent) setContextPopoverAgent(agent);
+                setContextPopoverOpen(open);
+                if (open && activeMission?.id) {
+                  void refreshMissionContext(activeMission.id);
+                }
+              }}
+              onSelectContextAgent={(a) => setContextPopoverAgent(a)}
+              onRefreshContext={() => refreshMissionContext()}
+              onResetAgentContext={async (agent) => {
+                if (!activeMission) return;
+                await window.commandCenter.resetAgentContext(activeMission.id, agent);
+                await refreshMissionContext(activeMission.id);
+              }}
             />
           </main>
 
@@ -925,6 +980,7 @@ export default function App() {
                 snapshot.availableModels ?? { claude: [], codex: [], antigravity: [] }
               }
               authQuotas={snapshot.authQuotas}
+              contextMap={missionContext}
               liveAgents={snapshot.liveAgents}
               nowMs={nowMs}
               onPickFolder={() => void window.commandCenter.pickFolder()}
@@ -938,6 +994,13 @@ export default function App() {
                 await window.commandCenter.refreshQuotas();
               }}
               onOpenQuotas={() => setQuotaModalOpen(true)}
+              onOpenAgentContext={(agent) => {
+                setContextPopoverAgent(agent);
+                setContextPopoverOpen(true);
+                if (activeMission?.id) {
+                  void refreshMissionContext(activeMission.id);
+                }
+              }}
               onOpenDiff={() => setDiffOpen(true)}
               onOpenFile={(f) => void handleOpenFile(f)}
               onOpenRunInCli={(_missionId, runId) => setViewerRunId(runId)}

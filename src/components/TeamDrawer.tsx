@@ -15,6 +15,7 @@ import {
   AGENT_META,
   EFFORT_OPTIONS,
   type AgentAuthQuota,
+  type AgentContextBreakdown,
   type AgentId,
   type AppSettings,
   type CliStatus,
@@ -36,6 +37,7 @@ interface TeamDrawerProps {
   cliStatuses: Record<AgentId, CliStatus>;
   availableModels: Record<AgentId, ModelOption[]>;
   authQuotas: Record<AgentId, AgentAuthQuota>;
+  contextMap: Record<AgentId, AgentContextBreakdown> | null;
   liveAgents: Record<AgentId, LiveAgentState>;
   nowMs: number;
   onPickFolder: () => void;
@@ -47,6 +49,7 @@ interface TeamDrawerProps {
   onToggleEnabled: (agent: AgentId, enabled: boolean) => void;
   onRefreshQuotas: () => Promise<void>;
   onOpenQuotas: () => void;
+  onOpenAgentContext: (agent: AgentId) => void;
   onOpenDiff: () => void;
   onOpenFile: (filePath: string) => void;
   onOpenRunInCli: (missionId: string, runId: string) => void;
@@ -62,6 +65,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   cliStatuses,
   availableModels,
   authQuotas,
+  contextMap,
   liveAgents,
   nowMs,
   onPickFolder,
@@ -73,6 +77,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   onToggleEnabled,
   onRefreshQuotas,
   onOpenQuotas,
+  onOpenAgentContext,
   onOpenDiff,
   onOpenFile,
   onOpenRunInCli,
@@ -233,6 +238,12 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
             </span>
             <div className="flex items-center gap-2">
               <button
+                onClick={() => onOpenAgentContext(activeChief)}
+                className="text-[11px] text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] cursor-pointer"
+              >
+                Контекст
+              </button>
+              <button
                 onClick={onOpenQuotas}
                 className="text-[11px] text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] cursor-pointer"
               >
@@ -367,22 +378,43 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     </div>
                   )}
 
-                  {/* Minimal quota summary for ALL harnesses that report limits */}
-                  {(auth?.quotas ?? []).length > 0 && (
-                    <div
-                      onClick={onOpenQuotas}
-                      className="pl-4 pt-0.5 flex items-center gap-3 text-[10.5px] text-[#8A8983] dark:text-[#7D7C75] cursor-pointer hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]"
-                    >
-                      {(agent === 'antigravity' ? agyQuotas : auth!.quotas)
+                  {/* Minimal quota & context summary for ALL harnesses */}
+                  {((auth?.quotas ?? []).length > 0 || contextMap?.[agent]?.hasSession) && (
+                    <div className="pl-4 pt-0.5 flex items-center flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-[#8A8983] dark:text-[#7D7C75]">
+                      {(agent === 'antigravity' ? agyQuotas : auth?.quotas ?? [])
                         .slice(0, 2)
                         .map((q) => (
-                          <span key={`${q.group}-${q.label}`} className="font-code">
+                          <button
+                            key={`${q.group}-${q.label}`}
+                            type="button"
+                            onClick={onOpenQuotas}
+                            className="font-code hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] cursor-pointer"
+                          >
                             {q.label}:{' '}
                             <strong className="font-medium text-[#4B4A46] dark:text-[#C5C4BC]">
                               {q.percentRemaining}%
                             </strong>
-                          </span>
+                          </button>
                         ))}
+                      {contextMap?.[agent]?.hasSession && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenAgentContext(agent)}
+                          title="Показать детальный состав контекста"
+                          className="font-code hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] cursor-pointer"
+                        >
+                          Контекст:{' '}
+                          <strong
+                            className={`font-medium ${
+                              contextMap[agent].usedPercent >= 75
+                                ? 'text-[#C66547] dark:text-[#E28F72]'
+                                : 'text-[#4B4A46] dark:text-[#C5C4BC]'
+                            }`}
+                          >
+                            {contextMap[agent].usedPercent}%
+                          </strong>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

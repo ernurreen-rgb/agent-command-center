@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AgentAuthQuota,
+  AgentContextBreakdown,
   AgentId,
   AgentMessage,
   AgentRunLog,
@@ -35,6 +36,7 @@ import {
   resolveNodeExe,
 } from './cliDetect';
 import { LocalBridgeServer } from './bridgeServer';
+import { inspectMissionContext } from './contextInspector';
 import { runCliAgent } from './runners';
 import {
   createMissionWorktree,
@@ -308,6 +310,50 @@ export class OrchestratorEngine {
     const updated = this.store.updateProjectContext(projectPath, patch);
     this.emitSnapshot();
     return updated;
+  }
+
+  getMissionContext(missionId: string): Record<AgentId, AgentContextBreakdown> {
+    const settings = this.store.getSettings();
+    const mission = this.store.getMission(missionId);
+    if (!mission) {
+      const dummyMission: Mission = {
+        id: 'empty',
+        title: '',
+        projectPath: settings.projectPath,
+        chiefAgent: settings.chiefAgent,
+        workspaceMode: settings.workspaceMode,
+        status: 'idle',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        sessions: {},
+        directives: [],
+        reports: [],
+        approvals: [],
+        runs: [],
+      };
+      return inspectMissionContext(
+        dummyMission,
+        settings,
+        this.store.getProjectContext(settings.projectPath)
+      );
+    }
+    return inspectMissionContext(
+      mission,
+      settings,
+      this.store.getProjectContext(mission.projectPath)
+    );
+  }
+
+  resetAgentContext(missionId: string, agent: AgentId): { ok: boolean } {
+    const mission = this.store.getMission(missionId);
+    if (!mission) return { ok: false };
+    if (mission.sessions[agent]) {
+      delete mission.sessions[agent];
+      mission.updatedAt = new Date().toISOString();
+      this.store.upsertMission(mission);
+      this.emitSnapshot();
+    }
+    return { ok: true };
   }
 
   importProjectInstructions(

@@ -734,6 +734,14 @@ function registerIpcHandlers(): void {
       return { ok: false, message: 'Открытие терминала пока поддерживается только на Windows.' };
     }
   );
+
+  ipcMain.handle('cc:get-mission-context', (_ev, missionId: string) => {
+    return engine?.getMissionContext(missionId);
+  });
+
+  ipcMain.handle('cc:reset-agent-context', (_ev, missionId: string, agent: AgentId) => {
+    return engine?.resetAgentContext(missionId, agent);
+  });
 }
 
 const gotLock = app.requestSingleInstanceLock();

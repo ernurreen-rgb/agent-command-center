@@ -251,3 +251,44 @@ export interface StreamEvent {
   line: string;
   timestamp: string;
 }
+
+export interface ContextSegment {
+  id: string;
+  label: string;
+  tokens: number;
+  percent: number;
+  color: string;
+  muted?: boolean;
+}
+
+export interface ContextDetailItem {
+  name: string;
+  tokens?: number;
+  detail?: string;
+}
+
+export interface ContextDetailGroup {
+  id: string;
+  label: string;
+  count: number;
+  items: ContextDetailItem[];
+}
+
+export interface AgentContextBreakdown {
+  agent: AgentId;
+  model?: string;
+  sessionId?: string;
+  hasSession: boolean;
+  source: 'claude_jsonl' | 'codex_jsonl' | 'agy_runs' | 'empty';
+  contextWindow: number;
+  usedTokens: number;
+  usedPercent: number;
+  autocompactBuffer: number;
+  freeTokens: number;
+  freePercent: number;
+  segments: ContextSegment[];
+  details: ContextDetailGroup[];
+  lastCompactedAt?: string;
+  compactionCount?: number;
+  updatedAt: string;
+}
