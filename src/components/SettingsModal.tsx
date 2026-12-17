@@ -73,7 +73,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     requireOAuth: true,
     publicUrl: '',
     ngrokDomain: '',
+    autoStartTunnel: true,
   };
+  const isPermanent247 = Boolean(
+    dotsStatus?.tunnelActive &&
+      dotsStatus.tunnelProvider === 'ngrok' &&
+      dotsStatus.ngrokConfigured &&
+      dotsCfg.ngrokDomain?.trim()
+  );
 
   const copyText = (key: 'url' | 'prompt', text: string) => {
     void navigator.clipboard.writeText(text);
@@ -97,6 +104,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ) {
             setShowNgrokToken(true);
           }
+        }
+      }
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleApplyNgrokDomain = async () => {
+    if (!dotsCfg.ngrokDomain?.trim()) return;
+    setTunnelBusy(true);
+    setDotsNote(null);
+    try {
+      const startRes = await window.commandCenter.startDotsTunnel('ngrok');
+      if (startRes.ok) {
+        setDotsNote('Постоянный домен ngrok активен (24/7).');
+      } else {
+        setDotsNote(startRes.error || 'Не удалось подключить домен ngrok.');
+        if (startRes.error?.toLowerCase().includes('authtoken')) {
+          setShowNgrokToken(true);
         }
       }
     } finally {
@@ -392,12 +418,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <section className="rounded-xl border border-[#EAEAE6] dark:border-[#2E2D2A] bg-[#F7F7F5] dark:bg-[#262523] p-4 space-y-3 text-xs">
             <div className="flex items-start justify-between gap-3">
               <div className="space-y-0.5">
-                <div className="flex items-center gap-2 font-semibold text-[#1F1F1E] dark:text-[#ECEBE4]">
+                <div className="flex items-center gap-2 font-semibold text-[#1F1F1E] dark:text-[#ECEBE4] flex-wrap">
                   <Globe className="w-3.5 h-3.5 text-[#6F5FD6]" />
                   <span>OpenAI Dots (встроенный MCP-мост)</span>
                   {dotsStatus?.running && (
                     <span className="text-[10.5px] font-normal px-1.5 py-0.5 rounded bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[#3D8B68]">
                       :{dotsStatus.port}
+                    </span>
+                  )}
+                  {isPermanent247 && (
+                    <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-[#EAF6F0] dark:bg-[#1D3228] text-[#2F7A57] dark:text-[#7CD3A8]">
+                      24/7 · постоянный URL
+                    </span>
+                  )}
+                  {!isPermanent247 && dotsStatus?.reconnecting && (
+                    <span className="text-[10.5px] font-normal px-1.5 py-0.5 rounded bg-[#FDF3E7] dark:bg-[#352A1D] text-[#A46624] dark:text-[#E5B073]">
+                      Переподключение…
+                    </span>
+                  )}
+                  {!isPermanent247 && !dotsStatus?.reconnecting && dotsStatus?.tunnelProvider === 'ssh' && (
+                    <span className="text-[10.5px] font-normal px-1.5 py-0.5 rounded bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[#8A8983]">
+                      временный ~60 мин
                     </span>
                   )}
                 </div>
@@ -457,58 +498,118 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onClick={() => setShowNgrokToken((v) => !v)}
                       className="text-[11px] text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] underline cursor-pointer"
                     >
-                      ngrok token
+                      {dotsStatus?.ngrokConfigured ? 'ngrok token ✓' : 'ngrok token'}
                     </button>
                   </div>
 
-                  <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[#4B4A46] dark:text-[#C5C4BC] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={dotsCfg.requireOAuth}
-                      onChange={(e) =>
-                        onUpdateSettings({
-                          dotsBridge: { ...dotsCfg, requireOAuth: e.target.checked },
-                        })
-                      }
-                      className="accent-[#6F5FD6]"
-                    />
-                    <span>OAuth 2.1 (для ChatGPT)</span>
-                  </label>
+                  <div className="flex items-center gap-3 flex-wrap">
+                    <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[#4B4A46] dark:text-[#C5C4BC] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(dotsCfg.autoStartTunnel)}
+                        onChange={(e) =>
+                          onUpdateSettings({
+                            dotsBridge: { ...dotsCfg, autoStartTunnel: e.target.checked },
+                          })
+                        }
+                        className="accent-[#6F5FD6]"
+                      />
+                      <span>24/7 автоподнятие</span>
+                    </label>
+
+                    <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[#4B4A46] dark:text-[#C5C4BC] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={dotsCfg.requireOAuth}
+                        onChange={(e) =>
+                          onUpdateSettings({
+                            dotsBridge: { ...dotsCfg, requireOAuth: e.target.checked },
+                          })
+                        }
+                        className="accent-[#6F5FD6]"
+                      />
+                      <span>OAuth 2.1</span>
+                    </label>
+                  </div>
                 </div>
 
                 {showNgrokToken && (
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="password"
-                      value={ngrokTokenInput}
-                      onChange={(e) => setNgrokTokenInput(e.target.value)}
-                      placeholder="Вставь authtoken с dashboard.ngrok.com"
-                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-xs font-code focus:outline-none focus:border-[#6F5FD6]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void handleSaveNgrokToken()}
-                      disabled={tunnelBusy || !ngrokTokenInput.trim()}
-                      className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-xs font-medium cursor-pointer disabled:opacity-40"
-                    >
-                      Сохранить
-                    </button>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="password"
+                        value={ngrokTokenInput}
+                        onChange={(e) => setNgrokTokenInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void handleSaveNgrokToken();
+                        }}
+                        placeholder="Вставь authtoken с dashboard.ngrok.com"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-xs font-code focus:outline-none focus:border-[#6F5FD6]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveNgrokToken()}
+                        disabled={tunnelBusy || !ngrokTokenInput.trim()}
+                        className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-xs font-medium cursor-pointer disabled:opacity-40"
+                      >
+                        Сохранить
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-3 text-[11px] text-[#7A7974]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void window.commandCenter.openExternalUrl(
+                            'https://dashboard.ngrok.com/get-started/your-authtoken'
+                          )
+                        }
+                        className="underline hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] cursor-pointer"
+                      >
+                        Получить бесплатный authtoken ↗
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void window.commandCenter.openExternalUrl('https://dashboard.ngrok.com/domains')
+                        }
+                        className="underline hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] cursor-pointer"
+                      >
+                        Забрать постоянный домен ↗
+                      </button>
+                    </div>
                   </div>
                 )}
 
                 {/* Optional static domain or custom public HTTPS URL */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    value={dotsCfg.ngrokDomain || ''}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        dotsBridge: { ...dotsCfg, ngrokDomain: e.target.value },
-                      })
-                    }
-                    placeholder="Статический домен ngrok (опционально)"
-                    className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[11.5px] font-code focus:outline-none focus:border-[#6F5FD6]"
-                  />
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={dotsCfg.ngrokDomain || ''}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          dotsBridge: { ...dotsCfg, ngrokDomain: e.target.value },
+                        })
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && dotsCfg.ngrokDomain?.trim()) {
+                          void handleApplyNgrokDomain();
+                        }
+                      }}
+                      placeholder="Постоянный домен ngrok (для 24/7)"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[11.5px] font-code focus:outline-none focus:border-[#6F5FD6]"
+                    />
+                    {dotsCfg.ngrokDomain?.trim() && (
+                      <button
+                        type="button"
+                        disabled={tunnelBusy}
+                        onClick={() => void handleApplyNgrokDomain()}
+                        className="px-2 py-1.5 rounded-lg bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-[11px] font-medium shrink-0 cursor-pointer disabled:opacity-40"
+                      >
+                        Применить
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
                     value={dotsCfg.publicUrl || ''}

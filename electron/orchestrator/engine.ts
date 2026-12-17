@@ -449,10 +449,14 @@ export class OrchestratorEngine {
   }
 
   stopDotsTunnel(): { ok: boolean } {
-    this.dotsBridge.stopTunnel();
+    this.dotsBridge.stopTunnel(true);
     this.syncDotsStatusIntoAgentMaps();
     this.emitSnapshot();
     return { ok: true };
+  }
+
+  onSystemResume(): void {
+    this.dotsBridge.handleSystemResume();
   }
 
   async configureNgrokToken(token: string): Promise<{ ok: boolean; error?: string }> {

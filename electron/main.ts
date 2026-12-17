@@ -11,6 +11,7 @@ import {
   nativeImage,
   nativeTheme,
   Notification,
+  powerMonitor,
   shell,
   Tray,
   webContents,
@@ -957,6 +958,9 @@ if (!gotLock) {
     }, bridgeResourcesDir);
 
     await engine.init();
+    powerMonitor.on('resume', () => {
+      engine?.onSystemResume();
+    });
     registerIpcHandlers();
     setupTray();
     createWindow();

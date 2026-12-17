@@ -190,6 +190,17 @@ function postWebhookJson(
   });
 }
 
+function normalizeNgrokDomain(raw: string | undefined): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  try {
+    const withProto = /^https?:\/\//i.test(s) ? s : `https://${s}`;
+    return new URL(withProto).hostname.toLowerCase();
+  } catch {
+    return s.replace(/^https?:\/\//i, '').split('/')[0].trim().toLowerCase();
+  }
+}
+
 function hasNgrokAuthtoken(): boolean {
   const candidates = [
     path.join(process.env.LOCALAPPDATA || '', 'ngrok', 'ngrok.yml'),
@@ -385,6 +396,12 @@ export class DotsBridgeServer {
   private tunnelUrl = '';
   private tunnelError?: string;
   private lastActivityAt?: string;
+  private manualTunnelStop = false;
+  private isShuttingDown = false;
+  private tunnelStarting = false;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
+  private lastPreferredProvider?: 'ngrok' | 'cloudflared' | 'ssh';
 
   /** Only one desktop consent dialog at a time; short cooldown after a denial/timeout. */
   private consentPending = false;
@@ -506,12 +523,87 @@ export class DotsBridgeServer {
   }
 
   shutdown(): void {
+    this.isShuttingDown = true;
+    this.clearReconnectTimer();
     for (const [taskId, waiter] of Array.from(this.waiters.entries())) {
       waiter.resolve({ ok: false, outputText: '', errorText: 'App closed', aborted: true });
       this.waiters.delete(taskId);
     }
-    this.stopTunnel();
+    this.stopTunnel(false);
     this.stopServer();
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleTunnelReconnect(): void {
+    if (
+      this.isShuttingDown ||
+      this.manualTunnelStop ||
+      this.tunnelStarting ||
+      !this.settings.enabled ||
+      !this.settings.autoStartTunnel ||
+      Boolean(this.settings.publicUrl?.trim())
+    ) {
+      return;
+    }
+    if (this.reconnectTimer) return;
+    const delays = [5_000, 10_000, 20_000, 30_000];
+    const delayMs = delays[Math.min(this.reconnectAttempts, delays.length - 1)];
+    this.reconnectAttempts += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (
+        this.isShuttingDown ||
+        this.manualTunnelStop ||
+        !this.settings.enabled ||
+        !this.settings.autoStartTunnel ||
+        this.tunnelUrl
+      ) {
+        return;
+      }
+      void this.startTunnel(this.lastPreferredProvider);
+    }, delayMs);
+    this.callbacks.onStatusChanged();
+  }
+
+  /** Called on OS wake-from-sleep: verifies active tunnel and restarts if dropped. */
+  handleSystemResume(): void {
+    if (
+      this.isShuttingDown ||
+      this.manualTunnelStop ||
+      !this.settings.enabled ||
+      !this.settings.autoStartTunnel ||
+      Boolean(this.settings.publicUrl?.trim())
+    ) {
+      return;
+    }
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null;
+      if (this.isShuttingDown || this.manualTunnelStop || !this.settings.enabled) return;
+      // SSH sockets go stale across OS sleep; check ngrok 4040 API or restart cleanly
+      if (!this.tunnelProc || this.tunnelProc.exitCode !== null || this.tunnelProvider === 'ssh') {
+        await this.startTunnel(this.lastPreferredProvider);
+        return;
+      }
+      if (this.tunnelProvider === 'ngrok') {
+        try {
+          const resp = await fetch('http://127.0.0.1:4040/api/tunnels');
+          if (resp.ok) {
+            const data = (await resp.json()) as { tunnels?: Array<{ public_url?: string }> };
+            if (data.tunnels && data.tunnels.length > 0) return;
+          }
+        } catch {
+          // ngrok API down after sleep -> restart
+        }
+        await this.startTunnel('ngrok');
+      }
+    }, 4_000);
   }
 
   getEffectivePublicUrl(req?: http.IncomingMessage): string {
@@ -554,6 +646,8 @@ export class DotsBridgeServer {
         cloudflared: Boolean(cfExe),
         ssh: Boolean(sshExe),
       },
+      ngrokConfigured: hasNgrokAuthtoken(),
+      reconnecting: Boolean(this.reconnectTimer),
       tunnelError: this.tunnelError,
       oauthClientsCount: this.state.clients.length,
       activeTokensCount: this.state.tokens.length,
@@ -594,10 +688,23 @@ export class DotsBridgeServer {
   async startTunnel(
     preferred?: 'ngrok' | 'cloudflared' | 'ssh'
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
+    this.clearReconnectTimer();
+    this.manualTunnelStop = false;
+    this.tunnelStarting = true;
+    try {
+      return await this.startTunnelInternal(preferred);
+    } finally {
+      this.tunnelStarting = false;
+    }
+  }
+
+  private async startTunnelInternal(
+    preferred?: 'ngrok' | 'cloudflared' | 'ssh'
+  ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
     if (!this.server || !this.runningPort) {
       await this.startServer(this.settings.port || 47821);
     }
-    this.stopTunnel();
+    this.stopTunnel(false);
     this.tunnelError = undefined;
 
     const ngrokExe = findTunnelExecutable('ngrok');
@@ -647,8 +754,9 @@ export class DotsBridgeServer {
 
     if (choice === 'ngrok' && ngrokExe) {
       const args = ['http', `127.0.0.1:${this.runningPort}`, '--log=stdout'];
-      if (this.settings.ngrokDomain?.trim()) {
-        args.push(`--domain=${this.settings.ngrokDomain.trim()}`);
+      const cleanDomain = normalizeNgrokDomain(this.settings.ngrokDomain);
+      if (cleanDomain) {
+        args.push(`--domain=${cleanDomain}`);
       }
       const proc = spawn(ngrokExe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       this.tunnelProc = proc;
@@ -668,10 +776,11 @@ export class DotsBridgeServer {
           this.tunnelProc = null;
           this.tunnelUrl = '';
           this.callbacks.onStatusChanged();
+          this.scheduleTunnelReconnect();
         }
       });
 
-      const deadline = Date.now() + 12_000;
+      const deadline = Date.now() + 14_000;
       while (Date.now() < deadline) {
         if (proc.exitCode !== null) break;
         try {
@@ -685,6 +794,8 @@ export class DotsBridgeServer {
             if (httpsTunnel?.public_url) {
               this.tunnelUrl = httpsTunnel.public_url.replace(/\/+$/, '');
               this.tunnelError = undefined;
+              this.reconnectAttempts = 0;
+              this.lastPreferredProvider = 'ngrok';
               this.callbacks.onStatusChanged();
               return { ok: true, publicUrl: this.tunnelUrl };
             }
@@ -698,9 +809,9 @@ export class DotsBridgeServer {
       const hint = stderrBuf.includes('authtoken') || stderrBuf.includes('ERR_NGROK_4018')
         ? 'Нужен бесплатный authtoken ngrok (dashboard.ngrok.com) — вставь его ниже.'
         : stderrBuf.trim().slice(0, 220) || 'Не удалось поднять туннель ngrok.';
-      this.stopTunnel();
+      this.stopTunnel(false);
       if (!preferred && cfExe) {
-        return this.startTunnel('cloudflared');
+        return this.startTunnelInternal('cloudflared');
       }
       this.tunnelError = hint;
       this.callbacks.onStatusChanged();
@@ -729,6 +840,7 @@ export class DotsBridgeServer {
           this.tunnelProc = null;
           this.tunnelUrl = '';
           this.callbacks.onStatusChanged();
+          this.scheduleTunnelReconnect();
         }
       });
 
@@ -739,15 +851,17 @@ export class DotsBridgeServer {
       if (foundUrl) {
         this.tunnelUrl = foundUrl;
         this.tunnelError = undefined;
+        this.reconnectAttempts = 0;
+        this.lastPreferredProvider = 'cloudflared';
         this.callbacks.onStatusChanged();
         return { ok: true, publicUrl: this.tunnelUrl };
       }
-      this.stopTunnel();
+      this.stopTunnel(false);
       if (!preferred && ngrokReady) {
-        return this.startTunnel('ngrok');
+        return this.startTunnelInternal('ngrok');
       }
       if (!preferred && sshExe) {
-        return this.startTunnel('ssh');
+        return this.startTunnelInternal('ssh');
       }
       this.tunnelError = cfLog.includes('429')
         ? 'Cloudflare временно ограничил бесплатные туннели (429). Вставь бесплатный ngrok token ниже — он работает стабильно.'
@@ -801,6 +915,7 @@ export class DotsBridgeServer {
           this.tunnelProc = null;
           this.tunnelUrl = '';
           this.callbacks.onStatusChanged();
+          this.scheduleTunnelReconnect();
         }
       });
 
@@ -811,14 +926,16 @@ export class DotsBridgeServer {
       if (foundUrl) {
         this.tunnelUrl = foundUrl.replace(/\/+$/, '');
         this.tunnelError = undefined;
+        this.reconnectAttempts = 0;
+        this.lastPreferredProvider = 'ssh';
         this.callbacks.onStatusChanged();
         return { ok: true, publicUrl: this.tunnelUrl };
       }
-      this.stopTunnel();
+      this.stopTunnel(false);
       if (!preferred && cfExe) {
-        return this.startTunnel('cloudflared');
+        return this.startTunnelInternal('cloudflared');
       }
-      this.tunnelError = sshLog.trim().slice(-200) || 'Не удалось поднять SSH-туннель localhost.run.';
+      this.tunnelError = sshLog.trim().slice(-200) || 'Не удалось поднять SSH-туннель pinggy.io.';
       this.callbacks.onStatusChanged();
       return { ok: false, error: this.tunnelError };
     }
@@ -826,7 +943,11 @@ export class DotsBridgeServer {
     return { ok: false, error: 'Туннель недоступен.' };
   }
 
-  stopTunnel(): void {
+  stopTunnel(byUser = false): void {
+    this.clearReconnectTimer();
+    if (byUser) {
+      this.manualTunnelStop = true;
+    }
     if (this.tunnelProc && this.tunnelProc.exitCode === null) {
       try {
         this.tunnelProc.kill();
