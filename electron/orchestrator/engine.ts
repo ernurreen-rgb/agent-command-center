@@ -42,13 +42,21 @@ import {
   mergeWorktreeToProject,
   removeMissionWorktree,
 } from './worktree';
+import { decideLocalOpen, isNetworkPath } from './safeOpen';
 
 export interface EngineCallbacks {
   onSnapshotChanged: (snapshot: OrchestratorSnapshot) => void;
   onStreamEvent: (event: StreamEvent) => void;
   onNotify: (title: string, body: string, missionId?: string) => void;
   onFocusMission?: (missionId: string) => void;
-  onOpenTarget?: (target: string) => Promise<{ ok: boolean; message: string }>;
+  /**
+   * Opens an http(s) URL or a local path. With `revealOnly`, a local path must only be
+   * shown in the file manager and never launched.
+   */
+  onOpenTarget?: (
+    target: string,
+    opts?: { revealOnly?: boolean }
+  ) => Promise<{ ok: boolean; message: string }>;
 }
 
 const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
@@ -144,18 +152,19 @@ export class OrchestratorEngine {
             }
           );
         }
+        if (isNetworkPath(clean)) {
+          return { ok: false, message: 'Network paths cannot be opened.' };
+        }
         const m = this.store.getMission(missionId);
         const baseDir = m ? this.getMissionCwd(m) : this.store.getSettings().projectPath;
         const resolvedPath = path.isAbsolute(clean) ? clean : path.resolve(baseDir, clean);
+        if (isNetworkPath(resolvedPath)) {
+          return { ok: false, message: 'Network paths cannot be opened.' };
+        }
         if (!fs.existsSync(resolvedPath)) {
           return { ok: false, message: `File not found: ${resolvedPath}` };
         }
-        return (
-          (await this.callbacks.onOpenTarget?.(resolvedPath)) ?? {
-            ok: false,
-            message: 'Open handler unavailable.',
-          }
-        );
+        return this.openLocalPathFromAgent(resolvedPath, m);
       },
       onGetSnapshot: () => this.getSnapshot(),
       onSendDirective: async (payload) => {
@@ -353,6 +362,10 @@ export class OrchestratorEngine {
 
     // Strip optional :line or :line:col suffix (preserving Windows drive letter like C:\)
     const clean = trimmed.replace(/:\d+(?::\d+)?$/, '');
+    // Reject UNC/device paths before any fs access (existsSync on \\host\share triggers SMB auth)
+    if (isNetworkPath(clean)) {
+      return { ok: false, error: 'Сетевые пути из ссылок агентов не открываются.' };
+    }
     const mission = missionId ? this.store.getMission(missionId) : undefined;
     const cwd = mission ? this.getMissionCwd(mission) : this.store.getSettings().projectPath;
 
@@ -367,14 +380,40 @@ export class OrchestratorEngine {
     }
 
     for (const candidate of candidates) {
+      if (isNetworkPath(candidate)) {
+        return { ok: false, error: 'Сетевые пути из ссылок агентов не открываются.' };
+      }
       if (fs.existsSync(candidate)) {
-        const res = await this.callbacks.onOpenTarget?.(candidate);
-        return res?.ok
+        const res = await this.openLocalPathFromAgent(candidate, mission);
+        return res.ok
           ? { ok: true, resolvedPath: candidate }
-          : { ok: false, resolvedPath: candidate, error: res?.message };
+          : { ok: false, resolvedPath: candidate, error: res.message };
       }
     }
     return { ok: false, error: `Файл не найден: ${clean}` };
+  }
+
+  /**
+   * Single entry point for opening local paths that come from agent output
+   * (clickable links, open_in_browser). Files outside the mission workspace or of
+   * executable/unknown type are only revealed in the file manager, never launched.
+   */
+  private async openLocalPathFromAgent(
+    target: string,
+    mission?: Mission
+  ): Promise<{ ok: boolean; message: string }> {
+    const roots = mission
+      ? [this.getMissionCwd(mission), mission.projectPath, mission.worktreePath]
+      : [this.store.getSettings().projectPath];
+    const decision = decideLocalOpen(target, roots);
+    if (decision.action === 'deny') {
+      return { ok: false, message: decision.reason };
+    }
+    const handler = this.callbacks.onOpenTarget;
+    if (!handler) {
+      return { ok: false, message: 'Open handler unavailable.' };
+    }
+    return handler(decision.path, { revealOnly: decision.action === 'reveal' });
   }
 
   async enqueueMessage(params: {

@@ -17,6 +17,9 @@ export function looksLikeClickablePath(token: string): boolean {
   const clean = token.trim();
   if (!clean || clean.length > 220 || /\s/.test(clean)) return false;
   if (/^https?:\/\//i.test(clean)) return true;
+  // UNC / device paths (\\host\share, //host/share): never make them clickable — opening them
+  // leaks Windows credentials via SMB. The main process rejects them as well.
+  if (/^[\\/]{2}/.test(clean)) return false;
   if (/^[a-zA-Z]:[\\/]/.test(clean)) return true;
   if (FILE_EXT_RE.test(clean)) return true;
   return false;

@@ -17,6 +17,7 @@ import {
 } from 'electron';
 import { OrchestratorEngine } from './orchestrator/engine';
 import { LocalPreviewServer } from './orchestrator/previewServer';
+import { isNetworkPath, isPathInside, isSafeToOpenDirectly } from './orchestrator/safeOpen';
 import type { AgentId, AppSettings, AttachmentItem, WorkspaceMode } from './orchestrator/types';
 
 let mainWindow: BrowserWindow | null = null;
@@ -39,6 +40,31 @@ function applyWindowZoom(zoom: number): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.setZoomFactor(clamped / 100);
   }
+}
+
+/** Show a local path in the file manager without launching it. */
+function revealLocalPath(target: string): { ok: boolean; message: string } {
+  if (isNetworkPath(target)) return { ok: false, message: 'Network paths are not opened.' };
+  if (!fs.existsSync(target)) return { ok: false, message: `Not found: ${target}` };
+  shell.showItemInFolder(target);
+  return {
+    ok: true,
+    message: `Shown in the file manager (not executed for safety): ${target}`,
+  };
+}
+
+/**
+ * The only place that hands local paths to `shell.openPath`. Directories and
+ * allowlisted document/media/source types are opened; executables, scripts,
+ * shortcuts and unknown types are only revealed (see orchestrator/safeOpen.ts).
+ */
+async function openLocalPathSafely(target: string): Promise<{ ok: boolean; message: string }> {
+  if (isNetworkPath(target)) return { ok: false, message: 'Network paths are not opened.' };
+  if (!fs.existsSync(target)) return { ok: false, message: `Not found: ${target}` };
+  if (!isSafeToOpenDirectly(target)) return revealLocalPath(target);
+  const err = await shell.openPath(target);
+  if (err) return { ok: false, message: err };
+  return { ok: true, message: `Opened in default app/browser: ${target}` };
 }
 
 function createAppIcon(): Electron.NativeImage {
@@ -363,17 +389,36 @@ function registerIpcHandlers(): void {
         let preferredRel: string | undefined;
         if (cleanFile) {
           const stripped = cleanFile.replace(/:\d+(?::\d+)?$/, '');
+          // Paths here come from clickable agent output: reject UNC/device paths before any
+          // fs access (existsSync on \\host\share triggers outbound SMB/NTLM authentication).
+          if (isNetworkPath(stripped)) {
+            return { ok: false, error: 'Сетевые пути не открываются в превью.' };
+          }
           if (path.isAbsolute(stripped) && fs.existsSync(stripped)) {
-            const normRoot = rootDir ? path.resolve(rootDir).toLowerCase() : '';
-            const normTarget = path.resolve(stripped).toLowerCase();
-            if (normRoot && normTarget.startsWith(normRoot + path.sep)) {
+            if (rootDir && isPathInside(stripped, rootDir)) {
               preferredRel = path.relative(rootDir, stripped);
-            } else {
+            } else if (
+              [mission?.projectPath, mission?.worktreePath].some(
+                (root) => typeof root === 'string' && root !== '' && isPathInside(stripped, root)
+              )
+            ) {
               rootDir = path.dirname(stripped);
               preferredRel = path.basename(stripped);
+            } else {
+              // Never re-root the preview HTTP server onto an arbitrary folder outside the project
+              return {
+                ok: false,
+                error: 'Превью открывается только для файлов внутри папки проекта.',
+              };
             }
           } else {
             preferredRel = stripped;
+            const relCandidates = [rootDir, mission?.projectPath]
+              .filter((r): r is string => typeof r === 'string' && r !== '')
+              .map((r) => path.resolve(r, stripped));
+            if (relCandidates.some((c) => isNetworkPath(c))) {
+              return { ok: false, error: 'Сетевые пути не открываются в превью.' };
+            }
             if (
               mission?.projectPath &&
               rootDir !== mission.projectPath &&
@@ -448,11 +493,8 @@ function registerIpcHandlers(): void {
         await shell.openExternal(target);
         return { ok: true };
       }
-      if (fs.existsSync(target)) {
-        await shell.openPath(target);
-        return { ok: true };
-      }
-      return { ok: false };
+      const res = await openLocalPathSafely(target);
+      return { ok: res.ok };
     } catch {
       return { ok: false };
     }
@@ -588,11 +630,10 @@ function registerIpcHandlers(): void {
     return engine?.toggleAgyMcp(enable);
   });
 
-  ipcMain.handle('cc:open-path', (_ev, targetPath: string) => {
-    if (targetPath && fs.existsSync(targetPath)) {
-      void shell.openPath(targetPath);
-    }
-    return { ok: true };
+  ipcMain.handle('cc:open-path', async (_ev, targetPath: string) => {
+    if (!targetPath) return { ok: false };
+    const res = await openLocalPathSafely(targetPath);
+    return { ok: res.ok };
   });
 
   ipcMain.handle('cc:open-cli-login', (_ev, agent: AgentId) => {
@@ -669,8 +710,11 @@ if (!gotLock) {
       onFocusMission: (missionId) => {
         showAndFocusWindow(missionId);
       },
-      onOpenTarget: async (target) => {
+      onOpenTarget: async (target, opts) => {
         try {
+          if (opts?.revealOnly) {
+            return revealLocalPath(target);
+          }
           const isLocalUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(target);
           const isLocalHtml = !/^https?:\/\//i.test(target) && /\.html?$/i.test(target);
 
@@ -703,9 +747,7 @@ if (!gotLock) {
             await shell.openExternal(target);
             return { ok: true, message: `Opened URL in browser: ${target}` };
           }
-          const err = await shell.openPath(target);
-          if (err) return { ok: false, message: err };
-          return { ok: true, message: `Opened in default app/browser: ${target}` };
+          return await openLocalPathSafely(target);
         } catch (e) {
           return { ok: false, message: e instanceof Error ? e.message : String(e) };
         }
