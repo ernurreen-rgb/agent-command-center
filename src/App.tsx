@@ -20,7 +20,7 @@ import {
 } from './types';
 import { TopBar, type AgentScopeMode, type FeedFilter } from './components/TopBar';
 import { MissionsSidebar } from './components/MissionsSidebar';
-import { ReportCard } from './components/ReportCard';
+import { ReportCard, isPreviewableFile } from './components/ReportCard';
 import { ApprovalCard } from './components/ApprovalCard';
 import { AgentMessageCard } from './components/AgentMessageCard';
 import {
@@ -520,9 +520,9 @@ export default function App() {
 
   const handleOpenFile = async (filePath: string) => {
     const clean = filePath.trim();
-    const isHtml = /\.html?(:\d+(?::\d+)?)?$/i.test(clean);
     const isLocalUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(clean);
-    if (isHtml || isLocalUrl) {
+    // HTML pages and Markdown docs open in the embedded Live Preview pane
+    if (isPreviewableFile(clean) || isLocalUrl) {
       await openPreviewFor(activeMission?.id, clean);
       return;
     }

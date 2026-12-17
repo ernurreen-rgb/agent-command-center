@@ -25,8 +25,20 @@ export function looksLikeClickablePath(token: string): boolean {
   return false;
 }
 
+/** Local files rendered inside the Live Preview pane (HTML pages and Markdown documents). */
+export function isPreviewableFile(filePath: string): boolean {
+  const clean = filePath.trim();
+  return !/^https?:\/\//i.test(clean) && /\.(html?|md|markdown)(:\d+(?::\d+)?)?$/i.test(clean);
+}
+
 function isBrowserFile(filePath: string): boolean {
-  return /\.html?$/i.test(filePath) || /^https?:\/\//i.test(filePath);
+  return isPreviewableFile(filePath) || /^https?:\/\//i.test(filePath);
+}
+
+function openFileTitle(filePath: string): string {
+  if (isPreviewableFile(filePath)) return `Открыть в превью: ${filePath}`;
+  if (/^https?:\/\//i.test(filePath)) return `Открыть в браузере: ${filePath}`;
+  return `Открыть файл: ${filePath}`;
 }
 
 function renderFormattedText(
@@ -115,7 +127,7 @@ function renderInline(
             key={idx}
             type="button"
             onClick={() => onOpenFile(inner)}
-            title={isBrowserFile(inner) ? `Открыть в браузере: ${inner}` : `Открыть файл: ${inner}`}
+            title={openFileTitle(inner)}
             className="inline px-1 py-0.5 rounded bg-[#F2F1ED] hover:bg-[#E7E5DE] dark:bg-[#2C2B29] dark:hover:bg-[#383734] text-[#2C5B8F] dark:text-[#89A8E0] font-code text-[12.5px] underline decoration-transparent hover:decoration-current underline-offset-2 transition cursor-pointer"
           >
             {inner}
@@ -201,7 +213,7 @@ export const ReportCard: React.FC<ReportCardProps> = ({
                 key={file}
                 type="button"
                 onClick={() => onOpenFile(file)}
-                title={browser ? `Открыть в браузере: ${file}` : `Открыть файл: ${file}`}
+                title={openFileTitle(file)}
                 className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#F7F7F5] hover:bg-[#ECEBE5] dark:bg-[#262523] dark:hover:bg-[#32312E] border border-[#EAEAE6] dark:border-[#343330] text-[11.5px] font-code text-[#3D3D3A] dark:text-[#D5D4CC] transition cursor-pointer"
               >
                 {browser ? (

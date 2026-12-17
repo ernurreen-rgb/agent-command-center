@@ -2,6 +2,129 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
+import MarkdownIt from 'markdown-it';
+import { isPathInside } from './safeOpen';
+
+const MARKDOWN_EXTENSIONS = new Set(['.md', '.markdown']);
+const MAX_RENDERED_MARKDOWN_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Rendered Markdown pages contain no scripts at all. `html: false` already escapes raw HTML
+ * in the source and markdown-it drops javascript:/vbscript:/file: links; the CSP is a second
+ * layer in case a future option change lets HTML through.
+ */
+const MARKDOWN_PAGE_CSP = [
+  "default-src 'none'",
+  "img-src 'self' data: https: http:",
+  "media-src 'self' https: http:",
+  "style-src 'unsafe-inline'",
+  "base-uri 'none'",
+  "form-action 'none'",
+].join('; ');
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** GitHub-style heading slug: keeps letters/digits of any script, spaces → hyphens. */
+function slugifyHeading(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+    .replace(/\s+/g, '-');
+}
+
+let markdownRenderer: MarkdownIt.MarkdownIt | null = null;
+
+function getMarkdownRenderer(): MarkdownIt.MarkdownIt {
+  if (markdownRenderer) return markdownRenderer;
+  const md = new MarkdownIt({ html: false, linkify: true, typographer: false });
+  // Allowlist link/image schemes. The default only blocks javascript:/vbscript:/file:/data:,
+  // which would still let OS protocol handlers (ms-msdt:, search-ms:, vscode:, ...) through.
+  md.validateLink = (url: string): boolean => {
+    const trimmed = url.trim();
+    const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed)?.[1]?.toLowerCase();
+    if (!scheme) return true; // relative path, #anchor, ?query
+    if (scheme === 'http' || scheme === 'https' || scheme === 'mailto') return true;
+    return scheme === 'data' && /^data:image\/(gif|png|jpeg|webp);/i.test(trimmed);
+  };
+  // Add id="" to headings so in-document links like [Roadmap](#3-дорожная-карта) work.
+  md.core.ruler.push('heading_ids', (state) => {
+    const used = new Map<string, number>();
+    const tokens = state.tokens;
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].type !== 'heading_open') continue;
+      const base = slugifyHeading(tokens[i + 1]?.content ?? '') || 'section';
+      const seen = used.get(base) ?? 0;
+      used.set(base, seen + 1);
+      tokens[i].attrSet('id', seen ? `${base}-${seen}` : base);
+    }
+  });
+  markdownRenderer = md;
+  return md;
+}
+
+/** Show YAML front matter (--- ... ---) as a code block instead of a stray <hr> + paragraph. */
+function wrapFrontMatter(source: string): string {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(source);
+  if (!match) return source;
+  // Fence must be longer than any run of "~" inside the YAML so it can't be closed early
+  const longestTildeRun = Math.max(0, ...(match[1].match(/~+/g) ?? []).map((run) => run.length));
+  const fence = '~'.repeat(Math.max(4, longestTildeRun + 1));
+  return `${fence}yaml\n${match[1]}\n${fence}\n\n${source.slice(match[0].length)}`;
+}
+
+function renderMarkdownPage(source: string, relPath: string): string {
+  const body = getMarkdownRenderer().render(wrapFrontMatter(source.replace(/^﻿/, '')));
+  const title = escapeHtml(path.basename(relPath));
+  const rawHref = `?raw=1`;
+  return `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${title}</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1f1f1e; --muted:#7a7974; --bg:#ffffff; --soft:#f7f7f5; --border:#eaeae6; --link:#2c5b8f; --code-bg:#f2f1ed; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#ecebe4; --muted:#9b9a93; --bg:#1f1e1d; --soft:#262523; --border:#343330; --link:#89a8e0; --code-bg:#2c2b29; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  .bar { position:sticky; top:0; display:flex; justify-content:space-between; gap:12px; padding:8px 20px; background:var(--soft); border-bottom:1px solid var(--border); font:12px ui-monospace,Consolas,monospace; color:var(--muted); }
+  .bar a { color:var(--muted); }
+  main { max-width:860px; margin:0 auto; padding:28px 24px 64px; overflow-wrap:break-word; }
+  h1,h2,h3,h4,h5,h6 { line-height:1.3; margin:1.6em 0 .6em; scroll-margin-top:48px; }
+  h1 { font-size:1.85em; padding-bottom:.3em; border-bottom:1px solid var(--border); }
+  h2 { font-size:1.45em; padding-bottom:.25em; border-bottom:1px solid var(--border); }
+  h1:first-child, h2:first-child { margin-top:0; }
+  a { color:var(--link); text-decoration:none; } a:hover { text-decoration:underline; }
+  code { font:0.88em ui-monospace,SFMono-Regular,Consolas,monospace; background:var(--code-bg); padding:.15em .4em; border-radius:5px; }
+  pre { background:var(--soft); border:1px solid var(--border); border-radius:8px; padding:14px 16px; overflow:auto; line-height:1.5; }
+  pre code { background:none; padding:0; font-size:.86em; }
+  blockquote { margin:1em 0; padding:.2em 1em; color:var(--muted); border-left:4px solid var(--border); }
+  table { border-collapse:collapse; display:block; overflow:auto; margin:1em 0; }
+  th, td { border:1px solid var(--border); padding:6px 12px; text-align:left; vertical-align:top; }
+  th { background:var(--soft); font-weight:600; }
+  img { max-width:100%; }
+  hr { border:0; border-top:1px solid var(--border); margin:2em 0; }
+  ul, ol { padding-left:1.6em; } li + li { margin-top:.25em; }
+</style>
+</head>
+<body>
+<div class="bar"><span>${escapeHtml(relPath)}</span><a href="${rawHref}">Исходный текст</a></div>
+<main>
+${body}
+</main>
+</body>
+</html>`;
+}
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -29,6 +152,8 @@ const MIME_TYPES: Record<string, string> = {
   '.webm': 'video/webm',
   '.wasm': 'application/wasm',
   '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8',
+  '.markdown': 'text/plain; charset=utf-8',
   '.xml': 'application/xml; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
 };
@@ -262,10 +387,69 @@ export class LocalPreviewServer {
       return;
     }
 
+    // The lexical check above can't see symlinks/junctions: a link inside the project that
+    // points elsewhere must not expose outside files over HTTP.
+    if (!isPathInside(targetPath, normalizedRoot)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
+
     const ext = path.extname(targetPath).toLowerCase();
+    if (MARKDOWN_EXTENSIONS.has(ext) && reqUrl.searchParams.get('raw') !== '1') {
+      this.serveRenderedMarkdown(targetPath, relPath, res);
+      return;
+    }
+
+    this.serveStaticFile(targetPath, ext, res);
+  }
+
+  /** Markdown → styled HTML page (falls back to plain text for huge files). */
+  private serveRenderedMarkdown(
+    targetPath: string,
+    relPath: string,
+    res: http.ServerResponse
+  ): void {
+    fs.stat(targetPath, (statErr, stat) => {
+      if (statErr || !stat.isFile()) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+      if (stat.size > MAX_RENDERED_MARKDOWN_BYTES) {
+        this.serveStaticFile(targetPath, '.md', res);
+        return;
+      }
+      fs.readFile(targetPath, 'utf8', (readErr, source) => {
+        if (readErr) {
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Failed to read file');
+          return;
+        }
+        let html: string;
+        try {
+          html = renderMarkdownPage(source, relPath.replace(/\\/g, '/'));
+        } catch {
+          this.serveStaticFile(targetPath, '.md', res);
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': MARKDOWN_PAGE_CSP,
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          Pragma: 'no-cache',
+        });
+        res.end(html);
+      });
+    });
+  }
+
+  private serveStaticFile(targetPath: string, ext: string, res: http.ServerResponse): void {
     const mime = MIME_TYPES[ext] || 'application/octet-stream';
     res.writeHead(200, {
       'Content-Type': mime,
+      'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store, no-cache, must-revalidate',
       Pragma: 'no-cache',
     });
@@ -280,11 +464,11 @@ export class LocalPreviewServer {
   }
 
   private renderDirectoryLanding(htmlFiles: string[]): string {
-    const folderName = path.basename(this.rootDir);
+    const folderName = escapeHtml(path.basename(this.rootDir));
     const links = htmlFiles
       .map(
         (f) =>
-          `<li><a href="/${f.split('/').map(encodeURIComponent).join('/')}">${f}</a></li>`
+          `<li><a href="/${f.split('/').map(encodeURIComponent).join('/')}">${escapeHtml(f)}</a></li>`
       )
       .join('');
     return `<!doctype html>

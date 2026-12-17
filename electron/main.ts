@@ -67,6 +67,18 @@ async function openLocalPathSafely(target: string): Promise<{ ok: boolean; messa
   return { ok: true, message: `Opened in default app/browser: ${target}` };
 }
 
+/** Nearest ancestor containing `.git` (a directory in a checkout, a file in a worktree). */
+function findRepositoryRoot(startDir: string): string | null {
+  let dir = path.resolve(startDir);
+  for (let depth = 0; depth < 40; depth++) {
+    if (fs.existsSync(path.join(dir, '.git'))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return null;
+}
+
 function createAppIcon(): Electron.NativeImage {
   const candidates = app.isPackaged
     ? [
@@ -716,7 +728,9 @@ if (!gotLock) {
             return revealLocalPath(target);
           }
           const isLocalUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(target);
-          const isLocalHtml = !/^https?:\/\//i.test(target) && /\.html?$/i.test(target);
+          // HTML pages and Markdown docs are shown in the embedded Live Preview pane
+          const isLocalHtml =
+            !/^https?:\/\//i.test(target) && /\.(html?|md|markdown)$/i.test(target);
 
           if ((isLocalUrl || isLocalHtml) && previewServer && mainWindow && !mainWindow.isDestroyed()) {
             let url = target;
@@ -724,9 +738,15 @@ if (!gotLock) {
             let rootDir = '';
             let htmlFiles: string[] = [];
             if (isLocalHtml && fs.existsSync(target)) {
+              // Markdown: serve from the repository root so ../README.md and ../img.png links
+              // work. HTML keeps its own folder as root so root-relative URLs (/assets/app.js)
+              // in built pages such as dist/index.html still resolve.
+              const previewRoot = /\.(md|markdown)$/i.test(target)
+                ? findRepositoryRoot(path.dirname(target)) ?? path.dirname(target)
+                : path.dirname(target);
               const info = await previewServer.setRootDir(
-                path.dirname(target),
-                path.basename(target)
+                previewRoot,
+                path.relative(previewRoot, target).replace(/\\/g, '/')
               );
               url = info.entryUrl;
               baseUrl = info.baseUrl;
