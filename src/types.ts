@@ -114,8 +114,8 @@ export interface DotsBridgeStatus {
   publicUrl: string;
   mcpEndpointUrl: string;
   tunnelActive: boolean;
-  tunnelProvider?: 'ngrok' | 'cloudflared' | 'custom';
-  tunnelAvailable: { ngrok: boolean; cloudflared: boolean };
+  tunnelProvider?: 'ngrok' | 'cloudflared' | 'ssh' | 'custom';
+  tunnelAvailable: { ngrok: boolean; cloudflared: boolean; ssh?: boolean };
   tunnelError?: string;
   oauthClientsCount: number;
   activeTokensCount: number;
@@ -481,7 +481,7 @@ export interface CommandCenterApi {
   ) => Promise<{ ok: boolean; message?: string }>;
   getMissionContext: (missionId: string) => Promise<Record<AgentId, AgentContextBreakdown>>;
   resetAgentContext: (missionId: string, agent: AgentId) => Promise<{ ok: boolean }>;
-  startDotsTunnel: (provider?: 'ngrok' | 'cloudflared') => Promise<{ ok: boolean; publicUrl?: string; error?: string }>;
+  startDotsTunnel: (provider?: 'ngrok' | 'cloudflared' | 'ssh') => Promise<{ ok: boolean; publicUrl?: string; error?: string }>;
   stopDotsTunnel: () => Promise<{ ok: boolean }>;
   configureNgrokToken: (token: string) => Promise<{ ok: boolean; error?: string }>;
   revokeDotsConnections: () => Promise<{ ok: boolean }>;

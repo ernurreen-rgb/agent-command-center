@@ -440,14 +440,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {tunnelBusy
                         ? 'Запуск…'
                         : dotsStatus?.tunnelActive && dotsStatus.tunnelProvider !== 'custom'
-                          ? `Остановить ${dotsStatus.tunnelProvider}`
-                          : dotsStatus?.tunnelAvailable.cloudflared && !dotsCfg.ngrokDomain?.trim()
-                            ? 'Запустить туннель (cloudflared)'
-                            : dotsStatus?.tunnelAvailable.ngrok
-                              ? 'Запустить туннель (ngrok)'
+                          ? `Остановить (${dotsStatus.tunnelProvider === 'ssh' ? 'localhost.run' : dotsStatus.tunnelProvider})`
+                          : dotsCfg.ngrokDomain?.trim() && dotsStatus?.tunnelAvailable.ngrok
+                            ? 'Запустить туннель (ngrok)'
+                            : dotsStatus?.tunnelAvailable.ssh
+                              ? 'Запустить туннель (мгновенно)'
                               : dotsStatus?.tunnelAvailable.cloudflared
                                 ? 'Запустить туннель (cloudflared)'
-                                : 'Запустить туннель'}
+                                : dotsStatus?.tunnelAvailable.ngrok
+                                  ? 'Запустить туннель (ngrok)'
+                                  : 'Запустить туннель'}
                     </button>
 
                     <button

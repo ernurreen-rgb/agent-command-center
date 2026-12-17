@@ -105,8 +105,8 @@ export interface DotsBridgeStatus {
   publicUrl: string;
   mcpEndpointUrl: string;
   tunnelActive: boolean;
-  tunnelProvider?: 'ngrok' | 'cloudflared' | 'custom';
-  tunnelAvailable: { ngrok: boolean; cloudflared: boolean };
+  tunnelProvider?: 'ngrok' | 'cloudflared' | 'ssh' | 'custom';
+  tunnelAvailable: { ngrok: boolean; cloudflared: boolean; ssh?: boolean };
   tunnelError?: string;
   oauthClientsCount: number;
   activeTokensCount: number;

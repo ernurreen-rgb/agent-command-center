@@ -170,8 +170,12 @@ function hasNgrokAuthtoken(): boolean {
   return false;
 }
 
-function findTunnelExecutable(name: 'ngrok' | 'cloudflared'): string | null {
+function findTunnelExecutable(name: 'ngrok' | 'cloudflared' | 'ssh'): string | null {
   if (process.platform === 'win32') {
+    if (name === 'ssh') {
+      const sysSsh = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe');
+      if (fs.existsSync(sysSsh)) return sysSsh;
+    }
     try {
       const res = spawnSync('where.exe', [name], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
       if (res.status === 0 && res.stdout) {
@@ -338,7 +342,7 @@ export class DotsBridgeServer {
   private settings: DotsBridgeSettings;
 
   private tunnelProc: ChildProcess | null = null;
-  private tunnelProvider?: 'ngrok' | 'cloudflared' | 'custom';
+  private tunnelProvider?: 'ngrok' | 'cloudflared' | 'ssh' | 'custom';
   private tunnelUrl = '';
   private tunnelError?: string;
   private lastActivityAt?: string;
@@ -484,6 +488,7 @@ export class DotsBridgeServer {
     const pub = this.getEffectivePublicUrl();
     const ngrokExe = findTunnelExecutable('ngrok');
     const cfExe = findTunnelExecutable('cloudflared');
+    const sshExe = findTunnelExecutable('ssh');
     const activeProvider = this.tunnelUrl
       ? this.tunnelProvider
       : this.settings.publicUrl?.trim()
@@ -501,6 +506,7 @@ export class DotsBridgeServer {
       tunnelAvailable: {
         ngrok: Boolean(ngrokExe),
         cloudflared: Boolean(cfExe),
+        ssh: Boolean(sshExe),
       },
       tunnelError: this.tunnelError,
       oauthClientsCount: this.state.clients.length,
@@ -540,7 +546,7 @@ export class DotsBridgeServer {
   }
 
   async startTunnel(
-    preferred?: 'ngrok' | 'cloudflared'
+    preferred?: 'ngrok' | 'cloudflared' | 'ssh'
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
     if (!this.server || !this.runningPort) {
       await this.startServer(this.settings.port || 47821);
@@ -550,30 +556,45 @@ export class DotsBridgeServer {
 
     const ngrokExe = findTunnelExecutable('ngrok');
     const cfExe = findTunnelExecutable('cloudflared');
+    const sshExe = findTunnelExecutable('ssh');
     const ngrokReady = Boolean(ngrokExe && hasNgrokAuthtoken());
-    const choice: 'ngrok' | 'cloudflared' | null =
-      preferred === 'cloudflared'
-        ? cfExe
-          ? 'cloudflared'
-          : ngrokExe
-            ? 'ngrok'
-            : null
-        : preferred === 'ngrok'
-          ? ngrokExe
-            ? 'ngrok'
-            : cfExe
-              ? 'cloudflared'
+    const choice: 'ngrok' | 'cloudflared' | 'ssh' | null =
+      preferred === 'ssh'
+        ? sshExe
+          ? 'ssh'
+          : cfExe
+            ? 'cloudflared'
+            : ngrokExe
+              ? 'ngrok'
               : null
-          : ngrokReady
-            ? 'ngrok'
-            : cfExe
-              ? 'cloudflared'
+        : preferred === 'cloudflared'
+          ? cfExe
+            ? 'cloudflared'
+            : sshExe
+              ? 'ssh'
               : ngrokExe
                 ? 'ngrok'
-                : null;
+                : null
+          : preferred === 'ngrok'
+            ? ngrokExe
+              ? 'ngrok'
+              : sshExe
+                ? 'ssh'
+                : cfExe
+                  ? 'cloudflared'
+                  : null
+            : ngrokReady
+              ? 'ngrok'
+              : sshExe
+                ? 'ssh'
+                : cfExe
+                  ? 'cloudflared'
+                  : ngrokExe
+                    ? 'ngrok'
+                    : null;
 
     if (!choice) {
-      this.tunnelError = 'Не найден ngrok или cloudflared. Установи ngrok или вставь свой HTTPS URL.';
+      this.tunnelError = 'Не найден ngrok, ssh или cloudflared. Установи ngrok или вставь свой HTTPS URL.';
       this.callbacks.onStatusChanged();
       return { ok: false, error: this.tunnelError };
     }
@@ -679,9 +700,100 @@ export class DotsBridgeServer {
       if (!preferred && ngrokReady) {
         return this.startTunnel('ngrok');
       }
+      if (!preferred && sshExe) {
+        return this.startTunnel('ssh');
+      }
       this.tunnelError = cfLog.includes('429')
         ? 'Cloudflare временно ограничил бесплатные туннели (429). Вставь бесплатный ngrok token ниже — он работает стабильно.'
         : cfLog.trim().slice(-200) || 'Не удалось получить URL от cloudflared.';
+      this.callbacks.onStatusChanged();
+      return { ok: false, error: this.tunnelError };
+    }
+
+    if (choice === 'ssh' && sshExe) {
+      const knownHosts = process.platform === 'win32' ? 'NUL' : '/dev/null';
+      const proc = spawn(
+        sshExe,
+        [
+          '-o',
+          'StrictHostKeyChecking=no',
+          '-o',
+          `UserKnownHostsFile=${knownHosts}`,
+          '-o',
+          'ConnectTimeout=10',
+          '-o',
+          'ServerAliveInterval=30',
+          '-o',
+          'ServerAliveCountMax=3',
+          '-R',
+          `80:127.0.0.1:${this.runningPort}`,
+          'nokey@localhost.run',
+          '--',
+          '--output',
+          'json',
+        ],
+        {
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+      this.tunnelProc = proc;
+      this.tunnelProvider = 'ssh';
+      let foundUrl = '';
+      let sshLog = '';
+      const onOut = (d: Buffer) => {
+        const txt = d.toString('utf8');
+        sshLog = (sshLog + txt).slice(-1200);
+        for (const line of txt.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          if (trimmed.startsWith('{')) {
+            try {
+              const parsed = JSON.parse(trimmed) as {
+                subject?: string;
+                data?: { address?: string };
+              };
+              const addr = parsed.data?.address || parsed.subject;
+              if (addr && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(addr)) {
+                foundUrl = `https://${addr}`;
+                return;
+              }
+            } catch {
+              // not complete json
+            }
+          }
+          const m = trimmed.match(/https:\/\/[a-z0-9.-]+\.lhr\.life/i);
+          if (m) {
+            foundUrl = m[0];
+            return;
+          }
+        }
+      };
+      proc.stdout?.on('data', onOut);
+      proc.stderr?.on('data', onOut);
+      proc.on('exit', () => {
+        if (this.tunnelProc === proc) {
+          this.tunnelProc = null;
+          this.tunnelUrl = '';
+          this.callbacks.onStatusChanged();
+        }
+      });
+
+      const deadline = Date.now() + 18_000;
+      while (Date.now() < deadline && !foundUrl && proc.exitCode === null) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (foundUrl) {
+        this.tunnelUrl = foundUrl.replace(/\/+$/, '');
+        this.tunnelError = undefined;
+        this.callbacks.onStatusChanged();
+        return { ok: true, publicUrl: this.tunnelUrl };
+      }
+      this.stopTunnel();
+      if (!preferred && cfExe) {
+        return this.startTunnel('cloudflared');
+      }
+      this.tunnelError = sshLog.trim().slice(-200) || 'Не удалось поднять SSH-туннель localhost.run.';
       this.callbacks.onStatusChanged();
       return { ok: false, error: this.tunnelError };
     }

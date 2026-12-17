@@ -68,7 +68,7 @@ export interface BridgeHandlers {
     enabled?: boolean;
     autoStartTunnel?: boolean;
     startTunnel?: boolean;
-    preferred?: 'ngrok' | 'cloudflared';
+    preferred?: 'ngrok' | 'cloudflared' | 'ssh';
   }) => Promise<unknown>;
   onGetSnapshot?: () => unknown;
 }
@@ -252,7 +252,9 @@ export class LocalBridgeServer {
               autoStartTunnel: typeof body.autoStartTunnel === 'boolean' ? body.autoStartTunnel : undefined,
               startTunnel: typeof body.startTunnel === 'boolean' ? body.startTunnel : undefined,
               preferred:
-                body.preferred === 'ngrok' || body.preferred === 'cloudflared'
+                body.preferred === 'ngrok' ||
+                body.preferred === 'cloudflared' ||
+                body.preferred === 'ssh'
                   ? body.preferred
                   : undefined,
             });

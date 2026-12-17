@@ -410,7 +410,7 @@ export class OrchestratorEngine {
   }
 
   async startDotsTunnel(
-    provider?: 'ngrok' | 'cloudflared'
+    provider?: 'ngrok' | 'cloudflared' | 'ssh'
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
     const cfg = this.store.getSettings().dotsBridge;
     if (!cfg.enabled) {

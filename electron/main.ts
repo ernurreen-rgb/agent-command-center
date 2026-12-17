@@ -748,7 +748,7 @@ function registerIpcHandlers(): void {
     return engine?.resetAgentContext(missionId, agent);
   });
 
-  ipcMain.handle('cc:start-dots-tunnel', (_ev, provider?: 'ngrok' | 'cloudflared') => {
+  ipcMain.handle('cc:start-dots-tunnel', (_ev, provider?: 'ngrok' | 'cloudflared' | 'ssh') => {
     return engine?.startDotsTunnel(provider);
   });
 
