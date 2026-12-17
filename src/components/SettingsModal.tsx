@@ -91,7 +91,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const res = await window.commandCenter.startDotsTunnel();
         if (!res.ok) {
           setDotsNote(res.error || 'Не удалось запустить туннель.');
-          if (res.error?.toLowerCase().includes('authtoken')) {
+          if (
+            res.error?.toLowerCase().includes('authtoken') ||
+            res.error?.toLowerCase().includes('ngrok token')
+          ) {
             setShowNgrokToken(true);
           }
         }
@@ -110,7 +113,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (res.ok) {
         setNgrokTokenInput('');
         setShowNgrokToken(false);
-        setDotsNote('Токен ngrok сохранён — теперь можно запустить туннель.');
+        const startRes = await window.commandCenter.startDotsTunnel('ngrok');
+        if (startRes.ok) {
+          setDotsNote('Токен ngrok сохранён, туннель запущен.');
+        } else {
+          setDotsNote(startRes.error || 'Токен сохранён — нажми «Запустить туннель».');
+        }
       } else {
         setDotsNote(res.error || 'Не удалось сохранить токен ngrok.');
       }

@@ -550,7 +550,7 @@ export class DotsBridgeServer {
 
     const ngrokExe = findTunnelExecutable('ngrok');
     const cfExe = findTunnelExecutable('cloudflared');
-    const preferNgrok = Boolean(ngrokExe && hasNgrokAuthtoken() && this.settings.ngrokDomain?.trim());
+    const ngrokReady = Boolean(ngrokExe && hasNgrokAuthtoken());
     const choice: 'ngrok' | 'cloudflared' | null =
       preferred === 'cloudflared'
         ? cfExe
@@ -564,7 +564,7 @@ export class DotsBridgeServer {
             : cfExe
               ? 'cloudflared'
               : null
-          : preferNgrok
+          : ngrokReady
             ? 'ngrok'
             : cfExe
               ? 'cloudflared'
@@ -676,7 +676,12 @@ export class DotsBridgeServer {
         return { ok: true, publicUrl: this.tunnelUrl };
       }
       this.stopTunnel();
-      this.tunnelError = cfLog.trim().slice(-200) || 'Не удалось получить URL от cloudflared.';
+      if (!preferred && ngrokReady) {
+        return this.startTunnel('ngrok');
+      }
+      this.tunnelError = cfLog.includes('429')
+        ? 'Cloudflare временно ограничил бесплатные туннели (429). Вставь бесплатный ngrok token ниже — он работает стабильно.'
+        : cfLog.trim().slice(-200) || 'Не удалось получить URL от cloudflared.';
       this.callbacks.onStatusChanged();
       return { ok: false, error: this.tunnelError };
     }
