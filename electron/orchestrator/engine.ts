@@ -37,7 +37,8 @@ import {
 } from './cliDetect';
 import { LocalBridgeServer } from './bridgeServer';
 import { inspectMissionContext } from './contextInspector';
-import { runCliAgent } from './runners';
+import { DotsBridgeServer } from './dotsBridge';
+import { runCliAgent, type RunAgentResult } from './runners';
 import {
   createMissionWorktree,
   getWorktreeDiff,
@@ -53,11 +54,12 @@ export interface EngineCallbacks {
   onOpenTarget?: (target: string) => Promise<{ ok: boolean; message: string }>;
 }
 
-const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
 
 export class OrchestratorEngine {
   private readonly store: StateStore;
   private readonly bridge: LocalBridgeServer;
+  private readonly dotsBridge: DotsBridgeServer;
   private readonly mcpScriptPath: string;
   private readonly ccToolScriptPath: string;
   private cliStatuses: Record<AgentId, CliStatus>;
@@ -107,12 +109,14 @@ export class OrchestratorEngine {
       claude: { id: 'claude', name: 'Claude Code', installed: false },
       codex: { id: 'codex', name: 'Codex CLI', installed: false },
       antigravity: { id: 'antigravity', name: 'Antigravity', installed: false },
+      dots: { id: 'dots', name: 'OpenAI Dots', installed: false, detail: 'Cloud MCP Bridge' },
     };
 
     this.availableModels = {
       claude: [],
       codex: [],
       antigravity: [],
+      dots: [{ id: 'dots-cloud', label: 'OpenAI Dots (облачный агент)' }],
     };
 
     const initTs = new Date().toISOString();
@@ -120,13 +124,61 @@ export class OrchestratorEngine {
       claude: { agent: 'claude', checkedAt: initTs, loggedIn: null, quotas: [] },
       codex: { agent: 'codex', checkedAt: initTs, loggedIn: null, quotas: [] },
       antigravity: { agent: 'antigravity', checkedAt: initTs, loggedIn: null, quotas: [] },
+      dots: { agent: 'dots', checkedAt: initTs, loggedIn: null, plan: 'Cloud MCP', quotas: [] },
     };
 
     this.liveAgents = {
       claude: { agent: 'claude', state: 'idle' },
       codex: { agent: 'codex', state: 'idle' },
       antigravity: { agent: 'antigravity', state: 'idle' },
+      dots: { agent: 'dots', state: 'idle' },
     };
+
+    this.dotsBridge = new DotsBridgeServer(dataDir, this.store.getSettings().dotsBridge, {
+      onStatusChanged: () => {
+        this.syncDotsStatusIntoAgentMaps();
+        this.emitSnapshot();
+      },
+      onGetTeamStatus: async () => {
+        const active = this.store.getMissions()[0];
+        return this.handleGetTeamStatus(active?.id || '');
+      },
+      onGetProjectDiff: async () => {
+        const active = this.store.getMissions()[0];
+        return active ? this.getMissionDiff(active.id) : { isGitRepo: false, worktreePath: '', changedFiles: [], diff: '', canMerge: false };
+      },
+      onDelegateLocal: async ({ targetAgent, taskTitle, prompt }) => {
+        let mission = this.store.getMissions().find((m) => !m.archived);
+        if (!mission) {
+          mission = this.createMission({
+            title: `OpenAI Dots: ${taskTitle.slice(0, 40)}`,
+            chiefAgent: 'dots',
+          });
+        }
+        this.callbacks.onFocusMission?.(mission.id);
+        return this.handleDelegate({
+          missionId: mission.id,
+          targetAgent,
+          taskTitle,
+          prompt,
+          reuseSession: true,
+        });
+      },
+      onSendReport: async (payload) => {
+        let mission = this.store.getMissions().find((m) => !m.archived);
+        if (!mission) {
+          mission = this.createMission({
+            title: payload.title.slice(0, 50),
+            chiefAgent: 'dots',
+          });
+        }
+        return this.handleReport({
+          missionId: mission.id,
+          author: 'dots',
+          ...payload,
+        });
+      },
+    });
 
     this.bridge = new LocalBridgeServer({
       onDelegate: (payload) => this.handleDelegate(payload),
@@ -186,6 +238,10 @@ export class OrchestratorEngine {
 
   async init(): Promise<void> {
     await this.bridge.start();
+    const dotsCfg = this.store.getSettings().dotsBridge;
+    if (dotsCfg?.enabled) {
+      await this.dotsBridge.applySettings(dotsCfg);
+    }
     await this.refreshCliStatuses();
   }
 
@@ -193,11 +249,45 @@ export class OrchestratorEngine {
     for (const missionId of Array.from(this.activeKillers.keys())) {
       this.abortMission(missionId);
     }
+    this.dotsBridge.shutdown();
     this.bridge.stop();
     this.store.flushSync();
   }
 
+  private syncDotsStatusIntoAgentMaps(): void {
+    const st = this.dotsBridge.getStatus();
+    const subCount = st.subscriptions.length;
+    this.cliStatuses.dots = {
+      id: 'dots',
+      name: 'OpenAI Dots',
+      installed: st.running,
+      version:
+        subCount > 0
+          ? `MCP · ${subCount} подп.`
+          : st.running
+            ? `MCP :${st.port}`
+            : undefined,
+      detail: st.running
+        ? st.mcpEndpointUrl || st.localUrl
+        : 'Включи встроенный MCP-мост Dots в Настройках',
+    };
+    this.authQuotas.dots = {
+      agent: 'dots',
+      checkedAt: new Date().toISOString(),
+      loggedIn:
+        subCount > 0 || st.activeTokensCount > 0
+          ? true
+          : st.running
+            ? null
+            : false,
+      account: subCount > 0 ? `${subCount} подписок` : st.tunnelActive ? 'Туннель активен' : undefined,
+      plan: 'Cloud MCP',
+      quotas: [],
+    };
+  }
+
   getSnapshot(): OrchestratorSnapshot {
+    this.syncDotsStatusIntoAgentMaps();
     return {
       settings: this.store.getSettings(),
       cliStatuses: this.cliStatuses,
@@ -206,6 +296,7 @@ export class OrchestratorEngine {
       missions: this.store.getMissions(),
       liveAgents: this.liveAgents,
       projectContexts: this.store.getProjectContexts(),
+      dotsStatus: this.dotsBridge.getStatus(),
       bridgePort: this.bridge.port,
       agyMcpConnected: this.agyMcpConnected,
     };
@@ -226,6 +317,7 @@ export class OrchestratorEngine {
     this.agyMcpConnected = agyMcp;
     this.availableModels = models;
     this.authQuotas = authQuotas;
+    this.syncDotsStatusIntoAgentMaps();
     if (authQuotas.claude.quotas.length > 0) {
       this.store.setCachedQuotas('claude', authQuotas.claude.quotas);
     }
@@ -248,6 +340,7 @@ export class OrchestratorEngine {
       this.store.getCachedQuotas(),
       activeClaudeProbe
     );
+    this.syncDotsStatusIntoAgentMaps();
     if (this.authQuotas.claude.quotas.length > 0) {
       this.store.setCachedQuotas('claude', this.authQuotas.claude.quotas);
     }
@@ -276,8 +369,87 @@ export class OrchestratorEngine {
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
     const updated = this.store.updateSettings(patch);
+    if (patch.dotsBridge) {
+      void this.dotsBridge.applySettings(updated.dotsBridge);
+    }
     this.emitSnapshot();
     return updated;
+  }
+
+  async startDotsTunnel(
+    provider?: 'ngrok' | 'cloudflared'
+  ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
+    const cfg = this.store.getSettings().dotsBridge;
+    if (!cfg.enabled) {
+      this.store.updateSettings({
+        dotsBridge: { ...cfg, enabled: true },
+        agents: {
+          ...this.store.getSettings().agents,
+          dots: { ...this.store.getSettings().agents.dots, enabled: true },
+        },
+      });
+      await this.dotsBridge.applySettings({ ...cfg, enabled: true });
+    }
+    const res = await this.dotsBridge.startTunnel(provider);
+    this.syncDotsStatusIntoAgentMaps();
+    this.emitSnapshot();
+    return res;
+  }
+
+  stopDotsTunnel(): { ok: boolean } {
+    this.dotsBridge.stopTunnel();
+    this.syncDotsStatusIntoAgentMaps();
+    this.emitSnapshot();
+    return { ok: true };
+  }
+
+  async configureNgrokToken(token: string): Promise<{ ok: boolean; error?: string }> {
+    return this.dotsBridge.configureNgrokToken(token);
+  }
+
+  revokeDotsConnections(): { ok: boolean } {
+    this.dotsBridge.revokeAllConnections();
+    this.syncDotsStatusIntoAgentMaps();
+    this.emitSnapshot();
+    return { ok: true };
+  }
+
+  private async runDotsAgentTurn(params: {
+    missionId: string;
+    runId: string;
+    from: AgentId | 'user';
+    title: string;
+    prompt: string;
+    projectPath: string;
+    runLog: AgentRunLog;
+  }): Promise<RunAgentResult> {
+    const startMs = Date.now();
+    const { taskId, promise, abort } = this.dotsBridge.dispatchTask({
+      missionId: params.missionId,
+      from: params.from,
+      title: params.title,
+      prompt: params.prompt,
+      projectPath: params.projectPath,
+      onProgress: (line) => {
+        this.pushStreamLine(params.missionId, params.runLog, line);
+      },
+    });
+    params.runLog.sessionId = taskId;
+    this.registerKiller(params.missionId, params.runId, abort);
+    try {
+      const res = await promise;
+      return {
+        ok: res.ok,
+        exitCode: res.ok ? 0 : 1,
+        outputText: res.outputText,
+        errorText: res.errorText,
+        sessionId: taskId,
+        aborted: Boolean(res.aborted),
+        usage: { durationMs: Date.now() - startMs },
+      };
+    } finally {
+      this.unregisterKiller(params.missionId, params.runId, abort);
+    }
   }
 
   updateMission(
@@ -970,40 +1142,51 @@ export class OrchestratorEngine {
       settings.agents[target].effort
     );
 
-    const result = await runCliAgent({
-      agent: target,
-      cliStatus: this.cliStatuses[target],
-      prompt,
-      cwd,
-      isChief: false,
-      permissionPreset: settings.permissionPreset,
-      model: resolved.model,
-      effort: resolved.effort,
-      sessionId: existingSession,
-      missionId,
-      bridgeUrl: this.bridge.url,
-      bridgeToken: this.bridge.token,
-      mcpScriptPath: this.mcpScriptPath,
-      attachments: directive.attachments,
-      onSpawned: (_proc, killFn) => {
-        killHandle = killFn;
-        this.registerKiller(missionId, runId, killFn);
-      },
-      onSessionId: (sid) => {
-        const m = this.store.getMission(missionId);
-        if (m) {
-          m.sessions[target] = sid;
-          runLog.sessionId = sid;
-          this.store.upsertMission(m);
-        }
-      },
-      onQuotaUpdate: (quotas) => {
-        this.applyLiveQuotaUpdate(target, quotas);
-      },
-      onStreamLine: (line) => {
-        this.pushStreamLine(missionId, runLog, line);
-      },
-    });
+    const result =
+      target === 'dots'
+        ? await this.runDotsAgentTurn({
+            missionId,
+            runId,
+            from: 'user',
+            title: runLog.taskTitle,
+            prompt,
+            projectPath: cwd,
+            runLog,
+          })
+        : await runCliAgent({
+            agent: target,
+            cliStatus: this.cliStatuses[target],
+            prompt,
+            cwd,
+            isChief: false,
+            permissionPreset: settings.permissionPreset,
+            model: resolved.model,
+            effort: resolved.effort,
+            sessionId: existingSession,
+            missionId,
+            bridgeUrl: this.bridge.url,
+            bridgeToken: this.bridge.token,
+            mcpScriptPath: this.mcpScriptPath,
+            attachments: directive.attachments,
+            onSpawned: (_proc, killFn) => {
+              killHandle = killFn;
+              this.registerKiller(missionId, runId, killFn);
+            },
+            onSessionId: (sid) => {
+              const m = this.store.getMission(missionId);
+              if (m) {
+                m.sessions[target] = sid;
+                runLog.sessionId = sid;
+                this.store.upsertMission(m);
+              }
+            },
+            onQuotaUpdate: (quotas) => {
+              this.applyLiveQuotaUpdate(target, quotas);
+            },
+            onStreamLine: (line) => {
+              this.pushStreamLine(missionId, runLog, line);
+            },
+          });
 
     if (killHandle) {
       this.unregisterKiller(missionId, runId, killHandle);
@@ -1250,40 +1433,51 @@ ${directive.text}${attachmentBlock}`;
       settings.agents[chief].effort
     );
 
-    const result = await runCliAgent({
-      agent: chief,
-      cliStatus: this.cliStatuses[chief],
-      prompt,
-      cwd,
-      isChief: true,
-      permissionPreset: settings.permissionPreset,
-      model: resolved.model,
-      effort: resolved.effort,
-      sessionId: existingSession,
-      missionId,
-      bridgeUrl: this.bridge.url,
-      bridgeToken: this.bridge.token,
-      mcpScriptPath: this.mcpScriptPath,
-      attachments: directive.attachments,
-      onSpawned: (_proc, killFn) => {
-        killHandle = killFn;
-        this.registerKiller(missionId, runId, killFn);
-      },
-      onSessionId: (sid) => {
-        const m = this.store.getMission(missionId);
-        if (m) {
-          m.sessions[chief] = sid;
-          runLog.sessionId = sid;
-          this.store.upsertMission(m);
-        }
-      },
-      onQuotaUpdate: (quotas) => {
-        this.applyLiveQuotaUpdate(chief, quotas);
-      },
-      onStreamLine: (line) => {
-        this.pushStreamLine(missionId, runLog, line);
-      },
-    });
+    const result =
+      chief === 'dots'
+        ? await this.runDotsAgentTurn({
+            missionId,
+            runId,
+            from: 'user',
+            title: runLog.taskTitle,
+            prompt,
+            projectPath: cwd,
+            runLog,
+          })
+        : await runCliAgent({
+            agent: chief,
+            cliStatus: this.cliStatuses[chief],
+            prompt,
+            cwd,
+            isChief: true,
+            permissionPreset: settings.permissionPreset,
+            model: resolved.model,
+            effort: resolved.effort,
+            sessionId: existingSession,
+            missionId,
+            bridgeUrl: this.bridge.url,
+            bridgeToken: this.bridge.token,
+            mcpScriptPath: this.mcpScriptPath,
+            attachments: directive.attachments,
+            onSpawned: (_proc, killFn) => {
+              killHandle = killFn;
+              this.registerKiller(missionId, runId, killFn);
+            },
+            onSessionId: (sid) => {
+              const m = this.store.getMission(missionId);
+              if (m) {
+                m.sessions[chief] = sid;
+                runLog.sessionId = sid;
+                this.store.upsertMission(m);
+              }
+            },
+            onQuotaUpdate: (quotas) => {
+              this.applyLiveQuotaUpdate(chief, quotas);
+            },
+            onStreamLine: (line) => {
+              this.pushStreamLine(missionId, runLog, line);
+            },
+          });
 
     if (killHandle) {
       this.unregisterKiller(missionId, runId, killHandle);
@@ -1513,40 +1707,51 @@ Be thorough, verify your changes when possible, and return a clear technical sum
       settings.agents[target].effort
     );
 
-    const result = await runCliAgent({
-      agent: target,
-      cliStatus: this.cliStatuses[target],
-      prompt: workerPrompt,
-      cwd,
-      isChief: false,
-      permissionPreset: settings.permissionPreset,
-      model: resolved.model,
-      effort: resolved.effort,
-      sessionId: existingSession,
-      missionId: mission.id,
-      bridgeUrl: this.bridge.url,
-      bridgeToken: this.bridge.token,
-      mcpScriptPath: this.mcpScriptPath,
-      attachments: mission.directives[mission.directives.length - 1]?.attachments,
-      onSpawned: (_proc, killFn) => {
-        killHandle = killFn;
-        this.registerKiller(mission.id, runId, killFn);
-      },
-      onSessionId: (sid) => {
-        const m = this.store.getMission(mission.id);
-        if (m) {
-          m.sessions[target] = sid;
-          runLog.sessionId = sid;
-          this.store.upsertMission(m);
-        }
-      },
-      onQuotaUpdate: (quotas) => {
-        this.applyLiveQuotaUpdate(target, quotas);
-      },
-      onStreamLine: (line) => {
-        this.pushStreamLine(mission.id, runLog, line);
-      },
-    });
+    const result =
+      target === 'dots'
+        ? await this.runDotsAgentTurn({
+            missionId: mission.id,
+            runId,
+            from: mission.chiefAgent,
+            title: effectiveTaskTitle,
+            prompt: workerPrompt,
+            projectPath: cwd,
+            runLog,
+          })
+        : await runCliAgent({
+            agent: target,
+            cliStatus: this.cliStatuses[target],
+            prompt: workerPrompt,
+            cwd,
+            isChief: false,
+            permissionPreset: settings.permissionPreset,
+            model: resolved.model,
+            effort: resolved.effort,
+            sessionId: existingSession,
+            missionId: mission.id,
+            bridgeUrl: this.bridge.url,
+            bridgeToken: this.bridge.token,
+            mcpScriptPath: this.mcpScriptPath,
+            attachments: mission.directives[mission.directives.length - 1]?.attachments,
+            onSpawned: (_proc, killFn) => {
+              killHandle = killFn;
+              this.registerKiller(mission.id, runId, killFn);
+            },
+            onSessionId: (sid) => {
+              const m = this.store.getMission(mission.id);
+              if (m) {
+                m.sessions[target] = sid;
+                runLog.sessionId = sid;
+                this.store.upsertMission(m);
+              }
+            },
+            onQuotaUpdate: (quotas) => {
+              this.applyLiveQuotaUpdate(target, quotas);
+            },
+            onStreamLine: (line) => {
+              this.pushStreamLine(mission.id, runLog, line);
+            },
+          });
 
     if (killHandle) {
       this.unregisterKiller(mission.id, runId, killHandle);

@@ -91,6 +91,11 @@ const api = {
     ipcRenderer.invoke('cc:get-mission-context', missionId),
   resetAgentContext: (missionId: string, agent: AgentId) =>
     ipcRenderer.invoke('cc:reset-agent-context', missionId, agent),
+  startDotsTunnel: (provider?: 'ngrok' | 'cloudflared') =>
+    ipcRenderer.invoke('cc:start-dots-tunnel', provider),
+  stopDotsTunnel: () => ipcRenderer.invoke('cc:stop-dots-tunnel'),
+  configureNgrokToken: (token: string) => ipcRenderer.invoke('cc:configure-ngrok-token', token),
+  revokeDotsConnections: () => ipcRenderer.invoke('cc:revoke-dots-connections'),
 
   onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => {
     const handler = (_ev: Electron.IpcRendererEvent, snapshot: OrchestratorSnapshot) =>

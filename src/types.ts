@@ -1,4 +1,4 @@
-export type AgentId = 'claude' | 'codex' | 'antigravity';
+export type AgentId = 'claude' | 'codex' | 'antigravity' | 'dots';
 
 export type WorkspaceMode = 'worktree' | 'direct';
 
@@ -90,6 +90,39 @@ export interface QueuedMessage {
   attachments?: AttachmentItem[];
 }
 
+export interface DotsBridgeSettings {
+  enabled: boolean;
+  port: number;
+  requireOAuth: boolean;
+  publicUrl: string;
+  ngrokDomain?: string;
+}
+
+export interface DotsSubscriptionSummary {
+  id: string;
+  eventName: string;
+  channel: string;
+  createdAt: string;
+  refreshBefore?: string;
+}
+
+export interface DotsBridgeStatus {
+  running: boolean;
+  port: number;
+  localUrl: string;
+  publicUrl: string;
+  mcpEndpointUrl: string;
+  tunnelActive: boolean;
+  tunnelProvider?: 'ngrok' | 'cloudflared' | 'custom';
+  tunnelAvailable: { ngrok: boolean; cloudflared: boolean };
+  tunnelError?: string;
+  oauthClientsCount: number;
+  activeTokensCount: number;
+  subscriptions: DotsSubscriptionSummary[];
+  pendingTasksCount: number;
+  lastActivityAt?: string;
+}
+
 export interface AppSettings {
   projectPath: string;
   chiefAgent: AgentId;
@@ -102,6 +135,7 @@ export interface AppSettings {
   uiZoom: number;
   quotaWarningThreshold: number;
   autoQuotaFallback: boolean;
+  dotsBridge: DotsBridgeSettings;
   agents: Record<AgentId, AgentRoleConfig>;
   customPaths: Partial<Record<AgentId, string>>;
 }
@@ -249,6 +283,7 @@ export interface OrchestratorSnapshot {
   missions: Mission[];
   liveAgents: Record<AgentId, LiveAgentState>;
   projectContexts: Record<string, ProjectContext>;
+  dotsStatus: DotsBridgeStatus;
   bridgePort: number;
   agyMcpConnected: boolean;
 }
@@ -336,6 +371,14 @@ export const AGENT_META: Record<
     accentBg: 'bg-[#3B5998]/8 dark:bg-[#89A8E0]/12',
     accentBorder: 'border-[#3B5998]/20 dark:border-[#89A8E0]/25',
     dotColor: 'bg-[#5B7EC2]',
+  },
+  dots: {
+    label: 'Dots',
+    short: 'DT',
+    accentText: 'text-[#5B4BB7] dark:text-[#A598F2]',
+    accentBg: 'bg-[#5B4BB7]/8 dark:bg-[#A598F2]/12',
+    accentBorder: 'border-[#5B4BB7]/20 dark:border-[#A598F2]/25',
+    dotColor: 'bg-[#6F5FD6]',
   },
 };
 
@@ -437,6 +480,10 @@ export interface CommandCenterApi {
   ) => Promise<{ ok: boolean; message?: string }>;
   getMissionContext: (missionId: string) => Promise<Record<AgentId, AgentContextBreakdown>>;
   resetAgentContext: (missionId: string, agent: AgentId) => Promise<{ ok: boolean }>;
+  startDotsTunnel: (provider?: 'ngrok' | 'cloudflared') => Promise<{ ok: boolean; publicUrl?: string; error?: string }>;
+  stopDotsTunnel: () => Promise<{ ok: boolean }>;
+  configureNgrokToken: (token: string) => Promise<{ ok: boolean; error?: string }>;
+  revokeDotsConnections: () => Promise<{ ok: boolean }>;
   onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => () => void;
   onStream: (callback: (event: StreamEvent) => void) => () => void;
   onFocusMission: (callback: (missionId: string) => void) => () => void;

@@ -86,7 +86,7 @@ const SUGGESTIONS = [
   'Реализуй фичу в worktree и пришли отчёт',
 ];
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -513,29 +513,33 @@ export const DirectiveComposer: React.FC<DirectiveComposerProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
-            <CleanSelect
-              value={selectedModel}
-              options={modelOptions}
-              onChange={onChangeTargetModel}
-              disabled={isRunning}
-              direction="up"
-              align="right"
-              menuWidthClass="min-w-[215px]"
-              triggerClassName="max-w-[180px] text-[#575651] dark:text-[#BDBCB4] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]"
-              title={`Модель для ${meta.label}`}
-            />
+            {effectiveAgent !== 'dots' && (
+              <>
+                <CleanSelect
+                  value={selectedModel}
+                  options={modelOptions}
+                  onChange={onChangeTargetModel}
+                  disabled={isRunning}
+                  direction="up"
+                  align="right"
+                  menuWidthClass="min-w-[215px]"
+                  triggerClassName="max-w-[180px] text-[#575651] dark:text-[#BDBCB4] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]"
+                  title={`Модель для ${meta.label}`}
+                />
 
-            <CleanSelect
-              value={selectedEffort}
-              options={effortOptions}
-              onChange={(val) => onChangeTargetEffort(val as EffortLevel)}
-              disabled={isRunning}
-              direction="up"
-              align="right"
-              menuWidthClass="min-w-[155px]"
-              triggerClassName="text-[#7A7974] dark:text-[#96958D] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]"
-              title="Уровень мышления (Reasoning Effort)"
-            />
+                <CleanSelect
+                  value={selectedEffort}
+                  options={effortOptions}
+                  onChange={(val) => onChangeTargetEffort(val as EffortLevel)}
+                  disabled={isRunning}
+                  direction="up"
+                  align="right"
+                  menuWidthClass="min-w-[155px]"
+                  triggerClassName="text-[#7A7974] dark:text-[#96958D] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]"
+                  title="Уровень мышления (Reasoning Effort)"
+                />
+              </>
+            )}
 
             {/* Subtle Claude-style Context Ring Button + Popover */}
             <div ref={contextAnchorRef} className="relative">

@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
+  Globe,
   Minus,
   Moon,
   Plus,
@@ -15,6 +18,7 @@ import {
   type AgentId,
   type AppSettings,
   type CliStatus,
+  type DotsBridgeStatus,
   type EffortLevel,
   type ModelOption,
   type PermissionPreset,
@@ -25,6 +29,7 @@ interface SettingsModalProps {
   settings: AppSettings;
   cliStatuses: Record<AgentId, CliStatus>;
   availableModels: Record<AgentId, ModelOption[]>;
+  dotsStatus?: DotsBridgeStatus;
   bridgePort: number;
   agyMcpConnected: boolean;
   onClose: () => void;
@@ -33,12 +38,19 @@ interface SettingsModalProps {
   onToggleAgyMcp: (enable: boolean) => Promise<{ ok: boolean; message: string }>;
 }
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
+
+const DOT_SETUP_PROMPT = `Проверь подключение к MCP-серверу agent-command-center через get_connection_status, затем подпишись на событие app.message.created с channel="default".
+Когда приходит событие app.message.created:
+1. При необходимости отправляй промежуточный статус через report_task_progress(task_id, message).
+2. После выполнения обязательно верни финальный ответ через reply_to_task(task_id, response).
+Также ты можешь делегировать локальные задачи на ПК через delegate_to_local_agent(target_agent, task_title, prompt).`;
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   cliStatuses,
   availableModels,
+  dotsStatus,
   bridgePort,
   agyMcpConnected,
   onClose,
@@ -49,6 +61,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [refreshing, setRefreshing] = useState(false);
   const [mcpMsg, setMcpMsg] = useState<string | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [dotsNote, setDotsNote] = useState<string | null>(null);
+  const [ngrokTokenInput, setNgrokTokenInput] = useState('');
+  const [showNgrokToken, setShowNgrokToken] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<'url' | 'prompt' | null>(null);
+
+  const dotsCfg = settings.dotsBridge ?? {
+    enabled: false,
+    port: 47821,
+    requireOAuth: true,
+    publicUrl: '',
+    ngrokDomain: '',
+  };
+
+  const copyText = (key: 'url' | 'prompt', text: string) => {
+    void navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const handleToggleTunnel = async () => {
+    setTunnelBusy(true);
+    setDotsNote(null);
+    try {
+      if (dotsStatus?.tunnelActive && dotsStatus.tunnelProvider !== 'custom') {
+        await window.commandCenter.stopDotsTunnel();
+      } else {
+        const res = await window.commandCenter.startDotsTunnel();
+        if (!res.ok) {
+          setDotsNote(res.error || 'Не удалось запустить туннель.');
+          if (res.error?.toLowerCase().includes('authtoken')) {
+            setShowNgrokToken(true);
+          }
+        }
+      }
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleSaveNgrokToken = async () => {
+    if (!ngrokTokenInput.trim()) return;
+    setTunnelBusy(true);
+    setDotsNote(null);
+    try {
+      const res = await window.commandCenter.configureNgrokToken(ngrokTokenInput.trim());
+      if (res.ok) {
+        setNgrokTokenInput('');
+        setShowNgrokToken(false);
+        setDotsNote('Токен ngrok сохранён — теперь можно запустить туннель.');
+      } else {
+        setDotsNote(res.error || 'Не удалось сохранить токен ngrok.');
+      }
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -209,7 +278,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
 
                       <div className="flex items-center gap-3">
-                        {cli.installed && (
+                        {cli.installed && id !== 'dots' && (
                           <button
                             onClick={() => void window.commandCenter.openCliLogin(id)}
                             className="text-xs text-[#C66547] dark:text-[#E28F72] hover:underline cursor-pointer"
@@ -309,6 +378,215 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 );
               })}
             </div>
+          </section>
+
+          {/* OpenAI Dots (Built-in Streamable HTTP MCP + OAuth 2.1 + MCP Events Bridge) */}
+          <section className="rounded-xl border border-[#EAEAE6] dark:border-[#2E2D2A] bg-[#F7F7F5] dark:bg-[#262523] p-4 space-y-3 text-xs">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 font-semibold text-[#1F1F1E] dark:text-[#ECEBE4]">
+                  <Globe className="w-3.5 h-3.5 text-[#6F5FD6]" />
+                  <span>OpenAI Dots (встроенный MCP-мост)</span>
+                  {dotsStatus?.running && (
+                    <span className="text-[10.5px] font-normal px-1.5 py-0.5 rounded bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[#3D8B68]">
+                      :{dotsStatus.port}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11.5px] text-[#7A7974]">
+                  Streamable HTTP MCP + OAuth 2.1 + MCP Events (`app.message.created`) для двусторонней связи с облачными агентами ChatGPT Dots.
+                </p>
+              </div>
+
+              <label className="inline-flex items-center gap-1.5 shrink-0 text-[#1F1F1E] dark:text-[#ECEBE4] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={dotsCfg.enabled}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    onUpdateSettings({
+                      dotsBridge: { ...dotsCfg, enabled },
+                      agents: {
+                        ...settings.agents,
+                        dots: { ...settings.agents.dots, enabled },
+                      },
+                    });
+                  }}
+                  className="accent-[#6F5FD6]"
+                />
+                <span>Вкл</span>
+              </label>
+            </div>
+
+            {dotsCfg.enabled && (
+              <div className="space-y-3 pt-1 border-t border-[#EAEAE6] dark:border-[#343330]">
+                {/* Endpoint + Tunnel controls */}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={() => void handleToggleTunnel()}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#1F1F1E] hover:bg-[#3A3A37] dark:bg-[#ECEBE4] dark:hover:bg-white text-white dark:text-[#1F1F1E] text-[11.5px] font-medium transition cursor-pointer disabled:opacity-50"
+                    >
+                      {tunnelBusy
+                        ? 'Запуск…'
+                        : dotsStatus?.tunnelActive && dotsStatus.tunnelProvider !== 'custom'
+                          ? `Остановить ${dotsStatus.tunnelProvider}`
+                          : dotsStatus?.tunnelAvailable.ngrok
+                            ? 'Запустить туннель (ngrok)'
+                            : dotsStatus?.tunnelAvailable.cloudflared
+                              ? 'Запустить туннель (cloudflared)'
+                              : 'Запустить туннель'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowNgrokToken((v) => !v)}
+                      className="text-[11px] text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] underline cursor-pointer"
+                    >
+                      ngrok token
+                    </button>
+                  </div>
+
+                  <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[#4B4A46] dark:text-[#C5C4BC] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={dotsCfg.requireOAuth}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          dotsBridge: { ...dotsCfg, requireOAuth: e.target.checked },
+                        })
+                      }
+                      className="accent-[#6F5FD6]"
+                    />
+                    <span>OAuth 2.1 (для ChatGPT)</span>
+                  </label>
+                </div>
+
+                {showNgrokToken && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={ngrokTokenInput}
+                      onChange={(e) => setNgrokTokenInput(e.target.value)}
+                      placeholder="Вставь authtoken с dashboard.ngrok.com"
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-xs font-code focus:outline-none focus:border-[#6F5FD6]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveNgrokToken()}
+                      disabled={tunnelBusy || !ngrokTokenInput.trim()}
+                      className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-xs font-medium cursor-pointer disabled:opacity-40"
+                    >
+                      Сохранить
+                    </button>
+                  </div>
+                )}
+
+                {/* Optional static domain or custom public HTTPS URL */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={dotsCfg.ngrokDomain || ''}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        dotsBridge: { ...dotsCfg, ngrokDomain: e.target.value },
+                      })
+                    }
+                    placeholder="Статический домен ngrok (опционально)"
+                    className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[11.5px] font-code focus:outline-none focus:border-[#6F5FD6]"
+                  />
+                  <input
+                    type="text"
+                    value={dotsCfg.publicUrl || ''}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        dotsBridge: { ...dotsCfg, publicUrl: e.target.value },
+                      })
+                    }
+                    placeholder="Или свой публичный HTTPS URL"
+                    className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[11.5px] font-code focus:outline-none focus:border-[#6F5FD6]"
+                  />
+                </div>
+
+                {/* Ready MCP URL to paste into ChatGPT */}
+                {dotsStatus?.mcpEndpointUrl && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] px-2.5 py-1.5">
+                    <span className="font-code text-[11.5px] text-[#1F1F1E] dark:text-[#ECEBE4] truncate select-all">
+                      {dotsStatus.mcpEndpointUrl}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyText('url', dotsStatus.mcpEndpointUrl)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F2F1ED] hover:bg-[#E6E5DF] dark:bg-[#2E2D2A] text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] shrink-0 cursor-pointer"
+                    >
+                      {copiedKey === 'url' ? (
+                        <>
+                          <Check className="w-3 h-3 text-[#3D8B68]" />
+                          <span>Скопировано</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>MCP URL</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                {(dotsNote || dotsStatus?.tunnelError) && (
+                  <div className="text-[11.5px] text-[#B84A39] dark:text-[#E28F72]">
+                    {dotsNote || dotsStatus?.tunnelError}
+                  </div>
+                )}
+
+                {/* Status metrics + Setup prompt copy + Revoke */}
+                <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-[#7A7974]">
+                  <span>
+                    Токены OAuth: <strong className="text-[#1F1F1E] dark:text-[#ECEBE4]">{dotsStatus?.activeTokensCount ?? 0}</strong>
+                    {' · '}
+                    Подписки Dot: <strong className="text-[#1F1F1E] dark:text-[#ECEBE4]">{dotsStatus?.subscriptions.length ?? 0}</strong>
+                  </span>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => copyText('prompt', DOT_SETUP_PROMPT)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-[#1F1F1E] dark:text-[#ECEBE4] cursor-pointer"
+                    >
+                      {copiedKey === 'prompt' ? (
+                        <>
+                          <Check className="w-3 h-3 text-[#3D8B68]" />
+                          <span>Промпт скопирован</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Промпт для Dot</span>
+                        </>
+                      )}
+                    </button>
+
+                    {((dotsStatus?.activeTokensCount ?? 0) > 0 ||
+                      (dotsStatus?.subscriptions.length ?? 0) > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => void window.commandCenter.revokeDotsConnections()}
+                        className="text-[#B84A39] dark:text-[#E28F72] hover:underline cursor-pointer"
+                      >
+                        Сбросить
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-[#8A8983] leading-relaxed">
+                  1) Запусти туннель (или вставь HTTPS URL). 2) В ChatGPT → Коннекторы добавь MCP URL выше (авторизация: OAuth). 3) Отправь своему Dot скопированный «Промпт для Dot», чтобы включить push-события.
+                </div>
+              </div>
+            )}
           </section>
 
           {/* Antigravity MCP */}

@@ -630,6 +630,11 @@ function registerIpcHandlers(): void {
         return { ok: false, message: 'Запуск не найден.' };
       }
 
+      if (run.agent === 'dots') {
+        void shell.openExternal('https://chatgpt.com');
+        return { ok: true };
+      }
+
       const cli = snap?.cliStatuses[run.agent];
       if (!cli?.installed || !cli.executablePath) {
         return { ok: false, message: `${run.agent} CLI не установлен.` };
@@ -741,6 +746,22 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('cc:reset-agent-context', (_ev, missionId: string, agent: AgentId) => {
     return engine?.resetAgentContext(missionId, agent);
+  });
+
+  ipcMain.handle('cc:start-dots-tunnel', (_ev, provider?: 'ngrok' | 'cloudflared') => {
+    return engine?.startDotsTunnel(provider);
+  });
+
+  ipcMain.handle('cc:stop-dots-tunnel', () => {
+    return engine?.stopDotsTunnel();
+  });
+
+  ipcMain.handle('cc:configure-ngrok-token', (_ev, token: string) => {
+    return engine?.configureNgrokToken(token);
+  });
+
+  ipcMain.handle('cc:revoke-dots-connections', () => {
+    return engine?.revokeDotsConnections();
   });
 }
 

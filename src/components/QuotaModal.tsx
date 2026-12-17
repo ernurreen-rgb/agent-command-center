@@ -16,7 +16,7 @@ interface QuotaModalProps {
   onRefresh: () => Promise<void>;
 }
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
 
 function barColorClass(pct: number): string {
   if (pct >= 50) return 'bg-[#3D8B68]';
@@ -68,6 +68,7 @@ export const QuotaModal: React.FC<QuotaModalProps> = ({
       claude: { runs: 0, totalTokens: 0, durationMs: 0, costUsd: 0 },
       codex: { runs: 0, totalTokens: 0, durationMs: 0, costUsd: 0 },
       antigravity: { runs: 0, totalTokens: 0, durationMs: 0, costUsd: 0 },
+      dots: { runs: 0, totalTokens: 0, durationMs: 0, costUsd: 0 },
     };
     for (const m of missions) {
       for (const r of m.runs) {

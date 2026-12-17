@@ -696,6 +696,63 @@ function inspectAgyContext(
   };
 }
 
+function inspectDotsContext(
+  mission: Mission,
+  settings: AppSettings,
+  projectContext?: ProjectContext
+): AgentContextBreakdown {
+  const dotsRuns = mission.runs.filter((r) => r.agent === 'dots');
+  const memoryInfo = collectMemoryAndInstructions(mission.projectPath, projectContext);
+  if (dotsRuns.length === 0) {
+    return buildEmptyBreakdown('dots', settings.agents.dots?.model || 'OpenAI Dots', memoryInfo);
+  }
+  const contextWindow = 1_000_000;
+  let msgChars = 0;
+  for (const r of dotsRuns) {
+    msgChars += (r.prompt?.length ?? 0) + (r.outputText?.length ?? 0);
+  }
+  const msgTokens = Math.round(msgChars / 3.8);
+  const usedTokens = Math.min(contextWindow, msgTokens + memoryInfo.tokens);
+  const segments: ContextSegment[] = [];
+  if (msgTokens > 0) {
+    segments.push({
+      id: 'messages',
+      label: 'Обмен сообщениями через MCP',
+      tokens: msgTokens,
+      percent: roundPct(msgTokens, contextWindow),
+      color: '#6F5FD6',
+    });
+  }
+  if (memoryInfo.tokens > 0) {
+    segments.push({
+      id: 'memory',
+      label: 'Память и инструкции',
+      tokens: memoryInfo.tokens,
+      percent: roundPct(memoryInfo.tokens, contextWindow),
+      color: '#78716C',
+    });
+  }
+  const freeTokens = Math.max(0, contextWindow - usedTokens);
+  return {
+    agent: 'dots',
+    model: 'OpenAI Dots (Cloud)',
+    sessionId: mission.sessions.dots || dotsRuns[dotsRuns.length - 1]?.id,
+    hasSession: true,
+    source: 'agy_runs',
+    contextWindow,
+    usedTokens,
+    usedPercent: Math.min(100, Math.round((usedTokens / contextWindow) * 100)),
+    autocompactBuffer: 0,
+    freeTokens,
+    freePercent: roundPct(freeTokens, contextWindow),
+    segments,
+    details: memoryInfo.items.length
+      ? [{ id: 'memory', label: 'Файлы памяти и инструкции', count: memoryInfo.items.length, items: memoryInfo.items }]
+      : [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 export function inspectMissionContext(
   mission: Mission,
   settings: AppSettings,
@@ -705,5 +762,6 @@ export function inspectMissionContext(
     claude: inspectClaudeContext(mission, settings, projectContext),
     codex: inspectCodexContext(mission, settings, projectContext),
     antigravity: inspectAgyContext(mission, settings, projectContext),
+    dots: inspectDotsContext(mission, settings, projectContext),
   };
 }

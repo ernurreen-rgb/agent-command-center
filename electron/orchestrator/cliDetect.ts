@@ -11,6 +11,7 @@ const DISPLAY_NAMES: Record<AgentId, string> = {
   claude: 'Claude Code',
   codex: 'Codex CLI',
   antigravity: 'Antigravity',
+  dots: 'OpenAI Dots',
 };
 
 function getNpmGlobalDir(): string {
@@ -232,7 +233,17 @@ export async function detectAllClis(
     detectSingleCli('antigravity', customPaths.antigravity),
   ]);
 
-  return { claude, codex, antigravity };
+  return {
+    claude,
+    codex,
+    antigravity,
+    dots: {
+      id: 'dots',
+      name: DISPLAY_NAMES.dots,
+      installed: false,
+      detail: 'Подключается через встроенный MCP-мост в Настройках',
+    },
+  };
 }
 
 const DEFAULT_CLAUDE_MODELS: ModelOption[] = [
@@ -386,6 +397,7 @@ export async function discoverAllModels(
     claude: DEFAULT_CLAUDE_MODELS,
     codex: codexModels,
     antigravity: agyModels,
+    dots: [{ id: 'dots-cloud', label: 'OpenAI Dots (облачный агент)' }],
   };
 }
 
@@ -767,7 +779,18 @@ export async function probeAllAuthQuotas(
     probeCodexAuth(cliStatuses.codex),
     probeAgyUsage(cliStatuses.antigravity),
   ]);
-  return { claude, codex, antigravity };
+  return {
+    claude,
+    codex,
+    antigravity,
+    dots: {
+      agent: 'dots',
+      checkedAt: new Date().toISOString(),
+      loggedIn: null,
+      plan: 'Cloud MCP',
+      quotas: [],
+    },
+  };
 }
 
 export async function checkAgyMcpStatus(agyStatus: CliStatus): Promise<boolean> {

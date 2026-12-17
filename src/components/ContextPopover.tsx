@@ -18,7 +18,7 @@ interface ContextPopoverProps {
   onClose: () => void;
 }
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
 
 export function formatTokensRu(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return '0';

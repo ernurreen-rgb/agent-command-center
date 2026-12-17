@@ -73,7 +73,7 @@ type TimelineEntry =
       item: ApprovalRequest;
     };
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
 
 function normalizeProjectKeyClient(projectPath: string): string {
   if (!projectPath) return '';
@@ -384,6 +384,7 @@ export default function App() {
       claude: 0,
       codex: 0,
       antigravity: 0,
+      dots: 0,
     };
     for (const agent of AGENTS) {
       counts[agent] = fullTimeline.filter((e) =>
@@ -731,6 +732,7 @@ export default function App() {
           feedFilter={feedFilter}
           filterCounts={filterCounts}
           runningAgents={runningAgentsInMission}
+          dotsVisible={Boolean(snapshot.dotsStatus?.running || settings.dotsBridge?.enabled)}
           agentScopeMode={agentScopeMode}
           previewOpen={previewOpen}
           teamDrawerOpen={teamDrawerOpen}
@@ -977,14 +979,16 @@ export default function App() {
               projectContext={activeProjectContext}
               cliStatuses={snapshot.cliStatuses}
               availableModels={
-                snapshot.availableModels ?? { claude: [], codex: [], antigravity: [] }
+                snapshot.availableModels ?? { claude: [], codex: [], antigravity: [], dots: [] }
               }
               authQuotas={snapshot.authQuotas}
               contextMap={missionContext}
+              dotsStatus={snapshot.dotsStatus}
               liveAgents={snapshot.liveAgents}
               nowMs={nowMs}
               onPickFolder={() => void window.commandCenter.pickFolder()}
               onOpenProjectContext={(tab) => setProjectContextTab(tab)}
+              onOpenDotsSettings={() => setSettingsOpen(true)}
               onSelectChief={handleSelectChief}
               onSelectWorkspaceMode={handleSelectMode}
               onChangeModel={handleChangeAgentModel}
@@ -1091,7 +1095,10 @@ export default function App() {
         <SettingsModal
           settings={settings}
           cliStatuses={snapshot.cliStatuses}
-          availableModels={snapshot.availableModels ?? { claude: [], codex: [], antigravity: [] }}
+          availableModels={
+            snapshot.availableModels ?? { claude: [], codex: [], antigravity: [], dots: [] }
+          }
+          dotsStatus={snapshot.dotsStatus}
           bridgePort={snapshot.bridgePort}
           agyMcpConnected={snapshot.agyMcpConnected}
           onClose={() => setSettingsOpen(false)}

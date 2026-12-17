@@ -1,4 +1,4 @@
-export type AgentId = 'claude' | 'codex' | 'antigravity';
+export type AgentId = 'claude' | 'codex' | 'antigravity' | 'dots';
 
 export type WorkspaceMode = 'worktree' | 'direct';
 
@@ -81,6 +81,39 @@ export interface QueuedMessage {
   attachments?: AttachmentItem[];
 }
 
+export interface DotsBridgeSettings {
+  enabled: boolean;
+  port: number;
+  requireOAuth: boolean;
+  publicUrl: string;
+  ngrokDomain?: string;
+}
+
+export interface DotsSubscriptionSummary {
+  id: string;
+  eventName: string;
+  channel: string;
+  createdAt: string;
+  refreshBefore?: string;
+}
+
+export interface DotsBridgeStatus {
+  running: boolean;
+  port: number;
+  localUrl: string;
+  publicUrl: string;
+  mcpEndpointUrl: string;
+  tunnelActive: boolean;
+  tunnelProvider?: 'ngrok' | 'cloudflared' | 'custom';
+  tunnelAvailable: { ngrok: boolean; cloudflared: boolean };
+  tunnelError?: string;
+  oauthClientsCount: number;
+  activeTokensCount: number;
+  subscriptions: DotsSubscriptionSummary[];
+  pendingTasksCount: number;
+  lastActivityAt?: string;
+}
+
 export interface AppSettings {
   projectPath: string;
   chiefAgent: AgentId;
@@ -93,6 +126,7 @@ export interface AppSettings {
   uiZoom: number;
   quotaWarningThreshold: number;
   autoQuotaFallback: boolean;
+  dotsBridge: DotsBridgeSettings;
   agents: Record<AgentId, AgentRoleConfig>;
   customPaths: Partial<Record<AgentId, string>>;
 }
@@ -240,6 +274,7 @@ export interface OrchestratorSnapshot {
   missions: Mission[];
   liveAgents: Record<AgentId, LiveAgentState>;
   projectContexts: Record<string, ProjectContext>;
+  dotsStatus: DotsBridgeStatus;
   bridgePort: number;
   agyMcpConnected: boolean;
 }

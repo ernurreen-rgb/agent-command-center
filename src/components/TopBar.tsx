@@ -12,6 +12,7 @@ interface TopBarProps {
   feedFilter: FeedFilter;
   filterCounts: Record<FeedFilter, number>;
   runningAgents?: AgentId[];
+  dotsVisible?: boolean;
   agentScopeMode: AgentScopeMode;
   previewOpen: boolean;
   teamDrawerOpen: boolean;
@@ -22,7 +23,7 @@ interface TopBarProps {
   onToggleTeamDrawer: () => void;
 }
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
 
 export const TopBar: React.FC<TopBarProps> = ({
   missionTitle,
@@ -31,6 +32,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   feedFilter,
   filterCounts,
   runningAgents = [],
+  dotsVisible = false,
   agentScopeMode,
   previewOpen,
   teamDrawerOpen,
@@ -110,7 +112,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             Все{filterCounts.all > 0 ? ` · ${filterCounts.all}` : ''}
           </button>
 
-          {AGENTS.map((agent) => {
+          {AGENTS.filter((a) => a !== 'dots' || dotsVisible || filterCounts.dots > 0 || feedFilter === 'dots').map((agent) => {
             const active = feedFilter === agent;
             const count = filterCounts[agent];
             const isWorking = runningAgents.includes(agent);

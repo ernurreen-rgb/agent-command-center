@@ -1,0 +1,1458 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
+import type {
+  AgentId,
+  DotsBridgeSettings,
+  DotsBridgeStatus,
+  ReportStatus,
+} from './types';
+
+const execFileAsync = promisify(execFile);
+
+interface RegisteredClient {
+  clientId: string;
+  clientSecret?: string;
+  clientName: string;
+  redirectUris: string[];
+  createdAt: string;
+}
+
+interface AuthCodeRecord {
+  code: string;
+  clientId: string;
+  redirectUri: string;
+  codeChallenge?: string;
+  codeChallengeMethod?: string;
+  scope: string;
+  expiresAt: number;
+}
+
+interface StoredToken {
+  accessToken: string;
+  refreshToken: string;
+  clientId: string;
+  scope: string;
+  createdAt: string;
+  expiresAt: number;
+}
+
+interface StoredSubscription {
+  id: string;
+  eventName: string;
+  channel: string;
+  url: string;
+  secret: string;
+  createdAt: string;
+  refreshBefore: string;
+}
+
+interface PersistedDotsState {
+  clients: RegisteredClient[];
+  tokens: StoredToken[];
+  subscriptions: StoredSubscription[];
+}
+
+export interface DotsTaskRecord {
+  id: string;
+  missionId: string;
+  from: AgentId | 'user';
+  title: string;
+  prompt: string;
+  projectPath: string;
+  createdAt: string;
+  status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'aborted';
+  progressLines: string[];
+  response?: string;
+}
+
+export interface DotsBridgeCallbacks {
+  onStatusChanged: () => void;
+  onGetTeamStatus: () => Promise<unknown>;
+  onGetProjectDiff: () => Promise<unknown>;
+  onDelegateLocal: (payload: {
+    targetAgent: AgentId;
+    taskTitle: string;
+    prompt: string;
+  }) => Promise<{ ok: boolean; agent: AgentId; output: string; error?: string }>;
+  onSendReport: (payload: {
+    title: string;
+    summary: string;
+    status: ReportStatus;
+    filesChanged?: string[];
+    risks?: string[];
+    nextSteps?: string[];
+  }) => Promise<{ ok: boolean; reportId: string }>;
+}
+
+function base64UrlSha256(input: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(input)
+    .digest('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+function signStandardWebhook(secret: string, webhookId: string, timestampSec: number, rawBody: string): string {
+  const cleanSecret = secret.startsWith('whsec_') ? secret.slice(6) : secret;
+  const keyBytes = Buffer.from(cleanSecret, 'base64');
+  const toSign = `${webhookId}.${timestampSec}.${rawBody}`;
+  const digest = crypto.createHmac('sha256', keyBytes).update(toSign, 'utf8').digest('base64');
+  return `v1,${digest}`;
+}
+
+function postWebhookJson(
+  targetUrl: string,
+  headers: Record<string, string>,
+  rawBody: string,
+  timeoutMs = 15_000
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const req = mod.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: parsed.pathname + parsed.search,
+        method: 'POST',
+        timeout: timeoutMs,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(rawBody, 'utf8'),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', reject);
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Webhook request timed out'));
+    });
+    req.on('error', reject);
+    req.write(rawBody, 'utf8');
+    req.end();
+  });
+}
+
+function findTunnelExecutable(name: 'ngrok' | 'cloudflared'): string | null {
+  const candidates: string[] = [];
+  if (process.platform === 'win32') {
+    const localApp = process.env.LOCALAPPDATA || '';
+    candidates.push(
+      path.join(localApp, 'Microsoft', 'WindowsApps', `${name}.exe`),
+      `C:\\Program Files\\${name}\\${name}.exe`,
+      `C:\\Program Files (x86)\\${name}\\${name}.exe`
+    );
+  }
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const exeName = process.platform === 'win32' ? `${name}.exe` : name;
+    const full = path.join(dir, exeName);
+    if (fs.existsSync(full)) return full;
+  }
+  return null;
+}
+
+const MCP_TOOLS = [
+  {
+    name: 'get_connection_status',
+    description:
+      'Verify that OpenAI Dots is connected to Agent Command Center (ACC) on the user desktop and inspect available local AI coding agents (Claude, Codex, Antigravity) and active subscriptions.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'get_pending_tasks',
+    description:
+      'List pending tasks delegated from Agent Command Center (or the user / Claude / Antigravity) to OpenAI Dots.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'report_task_progress',
+    description:
+      'Stream a short live progress update back to Agent Command Center while working on a delegated task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Task ID received from app.message.created or get_pending_tasks' },
+        message: { type: 'string', description: 'Concise progress update shown live in ACC' },
+      },
+      required: ['task_id', 'message'],
+    },
+  },
+  {
+    name: 'reply_to_task',
+    description:
+      'Submit the final answer for a delegated ACC task. Always call this when finished handling an app.message.created event so the waiting mission in ACC receives your result.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string', description: 'Task ID received from app.message.created or get_pending_tasks' },
+        response: { type: 'string', description: 'Clear Markdown response/result for the user or Chief AI' },
+        status: {
+          type: 'string',
+          enum: ['completed', 'failed'],
+          default: 'completed',
+          description: 'Completion status',
+        },
+      },
+      required: ['task_id', 'response'],
+    },
+  },
+  {
+    name: 'delegate_to_local_agent',
+    description:
+      'Delegate a local repository coding, review, or testing task directly to a local AI harness running on the user desktop (claude, codex, or antigravity) via Agent Command Center.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target_agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
+        task_title: { type: 'string', description: 'Short 3-8 word task title' },
+        prompt: { type: 'string', description: 'Detailed instructions for the local agent' },
+      },
+      required: ['target_agent', 'task_title', 'prompt'],
+    },
+  },
+  {
+    name: 'send_report',
+    description:
+      'Publish an executive report card directly into the active Agent Command Center mission feed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        status: {
+          type: 'string',
+          enum: ['done', 'in_progress', 'needs_approval', 'blocked', 'info'],
+          default: 'done',
+        },
+        files_changed: { type: 'array', items: { type: 'string' } },
+        risks: { type: 'array', items: { type: 'string' } },
+        next_steps: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['title', 'summary'],
+    },
+  },
+  {
+    name: 'get_team_status',
+    description: 'Check installed local AI agents, active mission, and live busy/idle state in ACC.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'get_project_diff',
+    description: 'Inspect current Git changed files and unified diff in the active ACC mission workspace.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+];
+
+const MCP_EVENT_CATALOG = [
+  {
+    name: 'app.message.created',
+    description:
+      'Fired whenever Agent Command Center (the user or Chief AI) sends a new task or message to OpenAI Dots. Subscribe with channel="default", then answer via reply_to_task(task_id, response).',
+    delivery: ['webhook'],
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channel: {
+          type: 'string',
+          default: 'default',
+          description: 'Channel name to subscribe to (use "default")',
+        },
+      },
+    },
+    payloadSchema: {
+      type: 'object',
+      properties: {
+        task_id: { type: 'string' },
+        mission_id: { type: 'string' },
+        channel: { type: 'string' },
+        from: { type: 'string' },
+        title: { type: 'string' },
+        prompt: { type: 'string' },
+        project_path: { type: 'string' },
+        created_at: { type: 'string' },
+      },
+      required: ['task_id', 'prompt'],
+    },
+  },
+];
+
+export class DotsBridgeServer {
+  private readonly statePath: string;
+  private state: PersistedDotsState;
+  private authCodes = new Map<string, AuthCodeRecord>();
+  private server: http.Server | null = null;
+  private runningPort = 0;
+  private settings: DotsBridgeSettings;
+
+  private tunnelProc: ChildProcess | null = null;
+  private tunnelProvider?: 'ngrok' | 'cloudflared' | 'custom';
+  private tunnelUrl = '';
+  private tunnelError?: string;
+  private lastActivityAt?: string;
+
+  private tasks = new Map<string, DotsTaskRecord>();
+  private waiters = new Map<
+    string,
+    {
+      resolve: (res: { ok: boolean; outputText: string; errorText?: string; aborted?: boolean }) => void;
+      onProgress?: (line: string) => void;
+    }
+  >();
+
+  constructor(
+    dataDir: string,
+    initialSettings: DotsBridgeSettings,
+    private readonly callbacks: DotsBridgeCallbacks
+  ) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    this.statePath = path.join(dataDir, 'dots-bridge-state.json');
+    this.settings = { ...initialSettings };
+    this.state = this.loadState();
+  }
+
+  private loadState(): PersistedDotsState {
+    if (!fs.existsSync(this.statePath)) {
+      return { clients: [], tokens: [], subscriptions: [] };
+    }
+    try {
+      const raw = fs.readFileSync(this.statePath, 'utf8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw) as Partial<PersistedDotsState>;
+      return {
+        clients: Array.isArray(parsed.clients) ? parsed.clients : [],
+        tokens: Array.isArray(parsed.tokens) ? parsed.tokens : [],
+        subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+      };
+    } catch {
+      return { clients: [], tokens: [], subscriptions: [] };
+    }
+  }
+
+  private saveState(): void {
+    try {
+      fs.writeFileSync(this.statePath, JSON.stringify(this.state, null, 2), 'utf8');
+    } catch {
+      // ignore
+    }
+  }
+
+  async applySettings(next: DotsBridgeSettings): Promise<void> {
+    const portChanged = next.port !== this.settings.port;
+    const wasEnabled = this.settings.enabled;
+    this.settings = { ...next };
+
+    if (!this.settings.enabled) {
+      this.stopTunnel();
+      this.stopServer();
+      this.callbacks.onStatusChanged();
+      return;
+    }
+
+    if (!wasEnabled || portChanged || !this.server) {
+      this.stopServer();
+      await this.startServer(this.settings.port || 47821);
+    }
+    this.callbacks.onStatusChanged();
+  }
+
+  async startServer(preferredPort: number): Promise<number> {
+    if (this.server && this.runningPort > 0) return this.runningPort;
+
+    this.server = http.createServer((req, res) => {
+      void this.handleHttp(req, res);
+    });
+    this.server.requestTimeout = 0;
+    this.server.headersTimeout = 0;
+    this.server.setTimeout(0);
+
+    const tryListen = (port: number) =>
+      new Promise<number>((resolve, reject) => {
+        const srv = this.server!;
+        const onErr = (err: Error) => {
+          srv.removeListener('listening', onListen);
+          reject(err);
+        };
+        const onListen = () => {
+          srv.removeListener('error', onErr);
+          const addr = srv.address();
+          resolve(addr && typeof addr === 'object' ? addr.port : port);
+        };
+        srv.once('error', onErr);
+        srv.once('listening', onListen);
+        srv.listen(port, '127.0.0.1');
+      });
+
+    try {
+      this.runningPort = await tryListen(preferredPort);
+    } catch {
+      this.runningPort = await tryListen(0);
+    }
+    this.callbacks.onStatusChanged();
+    return this.runningPort;
+  }
+
+  stopServer(): void {
+    if (this.server) {
+      try {
+        this.server.close();
+      } catch {
+        // ignore
+      }
+      this.server = null;
+      this.runningPort = 0;
+    }
+  }
+
+  shutdown(): void {
+    for (const [taskId, waiter] of Array.from(this.waiters.entries())) {
+      waiter.resolve({ ok: false, outputText: '', errorText: 'App closed', aborted: true });
+      this.waiters.delete(taskId);
+    }
+    this.stopTunnel();
+    this.stopServer();
+  }
+
+  getEffectivePublicUrl(req?: http.IncomingMessage): string {
+    const manual = (this.settings.publicUrl || '').trim().replace(/\/+$/, '');
+    if (this.tunnelUrl) return this.tunnelUrl.replace(/\/+$/, '');
+    if (manual) return manual;
+    if (req) {
+      const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const xfHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+      if (xfHost) {
+        const proto = xfProto || (xfHost.includes('localhost') || xfHost.startsWith('127.') ? 'http' : 'https');
+        return `${proto}://${xfHost}`.replace(/\/+$/, '');
+      }
+    }
+    return this.runningPort > 0 ? `http://127.0.0.1:${this.runningPort}` : '';
+  }
+
+  getStatus(): DotsBridgeStatus {
+    const localUrl = this.runningPort > 0 ? `http://127.0.0.1:${this.runningPort}` : '';
+    const pub = this.getEffectivePublicUrl();
+    const ngrokExe = findTunnelExecutable('ngrok');
+    const cfExe = findTunnelExecutable('cloudflared');
+    const activeProvider = this.tunnelUrl
+      ? this.tunnelProvider
+      : this.settings.publicUrl?.trim()
+        ? 'custom'
+        : undefined;
+
+    return {
+      running: Boolean(this.server && this.runningPort > 0),
+      port: this.runningPort || this.settings.port || 47821,
+      localUrl,
+      publicUrl: pub,
+      mcpEndpointUrl: pub ? `${pub}/mcp` : '',
+      tunnelActive: Boolean(this.tunnelUrl || this.settings.publicUrl?.trim()),
+      tunnelProvider: activeProvider,
+      tunnelAvailable: {
+        ngrok: Boolean(ngrokExe),
+        cloudflared: Boolean(cfExe),
+      },
+      tunnelError: this.tunnelError,
+      oauthClientsCount: this.state.clients.length,
+      activeTokensCount: this.state.tokens.length,
+      subscriptions: this.state.subscriptions.map((s) => ({
+        id: s.id,
+        eventName: s.eventName,
+        channel: s.channel,
+        createdAt: s.createdAt,
+        refreshBefore: s.refreshBefore,
+      })),
+      pendingTasksCount: Array.from(this.tasks.values()).filter(
+        (t) => t.status === 'pending' || t.status === 'in_progress'
+      ).length,
+      lastActivityAt: this.lastActivityAt,
+    };
+  }
+
+  async configureNgrokToken(token: string): Promise<{ ok: boolean; error?: string }> {
+    const ngrokExe = findTunnelExecutable('ngrok');
+    if (!ngrokExe) {
+      return { ok: false, error: 'ngrok не найден в системе.' };
+    }
+    const clean = token.trim();
+    if (!clean) return { ok: false, error: 'Пустой токен.' };
+    try {
+      await execFileAsync(ngrokExe, ['config', 'add-authtoken', clean], {
+        timeout: 10_000,
+        windowsHide: true,
+      });
+      this.tunnelError = undefined;
+      this.callbacks.onStatusChanged();
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  async startTunnel(
+    preferred?: 'ngrok' | 'cloudflared'
+  ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
+    if (!this.server || !this.runningPort) {
+      await this.startServer(this.settings.port || 47821);
+    }
+    this.stopTunnel();
+    this.tunnelError = undefined;
+
+    const ngrokExe = findTunnelExecutable('ngrok');
+    const cfExe = findTunnelExecutable('cloudflared');
+    const choice: 'ngrok' | 'cloudflared' | null =
+      preferred === 'cloudflared'
+        ? cfExe
+          ? 'cloudflared'
+          : ngrokExe
+            ? 'ngrok'
+            : null
+        : ngrokExe
+          ? 'ngrok'
+          : cfExe
+            ? 'cloudflared'
+            : null;
+
+    if (!choice) {
+      this.tunnelError = 'Не найден ngrok или cloudflared. Установи ngrok или вставь свой HTTPS URL.';
+      this.callbacks.onStatusChanged();
+      return { ok: false, error: this.tunnelError };
+    }
+
+    if (choice === 'ngrok' && ngrokExe) {
+      const args = ['http', `127.0.0.1:${this.runningPort}`, '--log=stdout'];
+      if (this.settings.ngrokDomain?.trim()) {
+        args.push(`--domain=${this.settings.ngrokDomain.trim()}`);
+      }
+      const proc = spawn(ngrokExe, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      this.tunnelProc = proc;
+      this.tunnelProvider = 'ngrok';
+      let stderrBuf = '';
+      proc.stdout?.on('data', (d) => {
+        const txt = d.toString('utf8');
+        if (txt.includes('ERR_NGROK_') || txt.includes('authentication failed')) {
+          stderrBuf += txt;
+        }
+      });
+      proc.stderr?.on('data', (d) => {
+        stderrBuf += d.toString('utf8');
+      });
+      proc.on('exit', () => {
+        if (this.tunnelProc === proc) {
+          this.tunnelProc = null;
+          this.tunnelUrl = '';
+          this.callbacks.onStatusChanged();
+        }
+      });
+
+      const deadline = Date.now() + 12_000;
+      while (Date.now() < deadline) {
+        if (proc.exitCode !== null) break;
+        try {
+          const resp = await fetch('http://127.0.0.1:4040/api/tunnels');
+          if (resp.ok) {
+            const data = (await resp.json()) as {
+              tunnels?: Array<{ public_url?: string; proto?: string }>;
+            };
+            const httpsTunnel =
+              data.tunnels?.find((t) => t.public_url?.startsWith('https://')) ?? data.tunnels?.[0];
+            if (httpsTunnel?.public_url) {
+              this.tunnelUrl = httpsTunnel.public_url.replace(/\/+$/, '');
+              this.tunnelError = undefined;
+              this.callbacks.onStatusChanged();
+              return { ok: true, publicUrl: this.tunnelUrl };
+            }
+          }
+        } catch {
+          // ngrok API not up yet
+        }
+        await new Promise((r) => setTimeout(r, 350));
+      }
+
+      const hint = stderrBuf.includes('authtoken') || stderrBuf.includes('ERR_NGROK_4018')
+        ? 'Нужен бесплатный authtoken ngrok (dashboard.ngrok.com) — вставь его ниже.'
+        : stderrBuf.trim().slice(0, 220) || 'Не удалось поднять туннель ngrok.';
+      this.stopTunnel();
+      this.tunnelError = hint;
+      this.callbacks.onStatusChanged();
+      return { ok: false, error: hint };
+    }
+
+    if (choice === 'cloudflared' && cfExe) {
+      const proc = spawn(cfExe, ['tunnel', '--url', `http://127.0.0.1:${this.runningPort}`], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      this.tunnelProc = proc;
+      this.tunnelProvider = 'cloudflared';
+      let foundUrl = '';
+      const onOut = (d: Buffer) => {
+        const m = d.toString('utf8').match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+        if (m) foundUrl = m[0];
+      };
+      proc.stdout?.on('data', onOut);
+      proc.stderr?.on('data', onOut);
+      proc.on('exit', () => {
+        if (this.tunnelProc === proc) {
+          this.tunnelProc = null;
+          this.tunnelUrl = '';
+          this.callbacks.onStatusChanged();
+        }
+      });
+
+      const deadline = Date.now() + 12_000;
+      while (Date.now() < deadline && !foundUrl && proc.exitCode === null) {
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      if (foundUrl) {
+        this.tunnelUrl = foundUrl;
+        this.tunnelError = undefined;
+        this.callbacks.onStatusChanged();
+        return { ok: true, publicUrl: this.tunnelUrl };
+      }
+      this.stopTunnel();
+      this.tunnelError = 'Не удалось получить URL от cloudflared.';
+      this.callbacks.onStatusChanged();
+      return { ok: false, error: this.tunnelError };
+    }
+
+    return { ok: false, error: 'Туннель недоступен.' };
+  }
+
+  stopTunnel(): void {
+    if (this.tunnelProc && this.tunnelProc.exitCode === null) {
+      try {
+        this.tunnelProc.kill();
+      } catch {
+        // ignore
+      }
+    }
+    this.tunnelProc = null;
+    this.tunnelUrl = '';
+    this.tunnelProvider = undefined;
+    this.callbacks.onStatusChanged();
+  }
+
+  revokeAllConnections(): void {
+    this.state = { clients: [], tokens: [], subscriptions: [] };
+    this.authCodes.clear();
+    this.saveState();
+    this.callbacks.onStatusChanged();
+  }
+
+  dispatchTask(params: {
+    missionId: string;
+    from: AgentId | 'user';
+    title: string;
+    prompt: string;
+    projectPath: string;
+    onProgress?: (line: string) => void;
+  }): {
+    taskId: string;
+    promise: Promise<{ ok: boolean; outputText: string; errorText?: string; aborted?: boolean }>;
+    abort: () => void;
+  } {
+    const taskId = `dot_${crypto.randomBytes(6).toString('hex')}`;
+    const record: DotsTaskRecord = {
+      id: taskId,
+      missionId: params.missionId,
+      from: params.from,
+      title: params.title,
+      prompt: params.prompt,
+      projectPath: params.projectPath,
+      createdAt: new Date().toISOString(),
+      status: 'pending',
+      progressLines: [],
+    };
+    this.tasks.set(taskId, record);
+    this.callbacks.onStatusChanged();
+
+    let abortFn = () => {};
+    const promise = new Promise<{
+      ok: boolean;
+      outputText: string;
+      errorText?: string;
+      aborted?: boolean;
+    }>((resolve) => {
+      this.waiters.set(taskId, { resolve, onProgress: params.onProgress });
+      abortFn = () => {
+        const w = this.waiters.get(taskId);
+        if (w) {
+          this.waiters.delete(taskId);
+          record.status = 'aborted';
+          this.callbacks.onStatusChanged();
+          w.resolve({ ok: false, outputText: '', errorText: 'Отменено пользователем.', aborted: true });
+        }
+      };
+
+      void this.emitAppMessageEvent(record, params.onProgress);
+    });
+
+    return { taskId, promise, abort: abortFn };
+  }
+
+  private async emitAppMessageEvent(
+    task: DotsTaskRecord,
+    onProgress?: (line: string) => void
+  ): Promise<void> {
+    const subs = this.state.subscriptions.filter((s) => s.eventName === 'app.message.created');
+    if (subs.length === 0) {
+      onProgress?.(
+        '[dots] Задача поставлена в очередь get_pending_tasks(). Нет активных webhook-подписок — попроси свой Dot подписаться на app.message.created или вызвать get_pending_tasks().'
+      );
+      return;
+    }
+
+    const eventId = `evt_${crypto.randomBytes(8).toString('hex')}`;
+    const timestamp = new Date().toISOString();
+    const payload = {
+      eventId,
+      name: 'app.message.created',
+      timestamp,
+      data: {
+        task_id: task.id,
+        mission_id: task.missionId,
+        channel: 'default',
+        from: task.from,
+        title: task.title,
+        prompt: task.prompt,
+        project_path: task.projectPath,
+        created_at: task.createdAt,
+      },
+      cursor: null,
+    };
+    const rawBody = JSON.stringify(payload);
+
+    let delivered = 0;
+    for (const sub of subs) {
+      const tsSec = Math.floor(Date.now() / 1000);
+      const signature = signStandardWebhook(sub.secret, eventId, tsSec, rawBody);
+      try {
+        const res = await postWebhookJson(
+          sub.url,
+          {
+            'webhook-id': eventId,
+            'webhook-timestamp': String(tsSec),
+            'webhook-signature': signature,
+            'X-MCP-Subscription-Id': sub.id,
+          },
+          rawBody
+        );
+        if (res.status >= 200 && res.status < 300) {
+          delivered++;
+          onProgress?.(`[dots] Отправлено MCP-событие app.message.created → ${sub.id} (ожидаю ответ Dot…)`);
+        } else {
+          onProgress?.(`[dots] Webhook ${sub.id} вернул HTTP ${res.status}: ${res.text.slice(0, 120)}`);
+        }
+      } catch (err) {
+        onProgress?.(
+          `[dots] Ошибка доставки webhook ${sub.id}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    if (delivered > 0) {
+      this.lastActivityAt = new Date().toISOString();
+      this.callbacks.onStatusChanged();
+    }
+  }
+
+  private setCorsHeaders(res: http.ServerResponse): void {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version'
+    );
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate');
+  }
+
+  private async readRequestBody(req: http.IncomingMessage): Promise<string> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+
+  private sendJson(res: http.ServerResponse, status: number, data: unknown): void {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(data));
+  }
+
+  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    this.setCorsHeaders(res);
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = reqUrl.pathname;
+    const origin = this.getEffectivePublicUrl(req);
+
+    try {
+      // Health check
+      if (req.method === 'GET' && pathname === '/health') {
+        this.sendJson(res, 200, {
+          ok: true,
+          service: 'agent-command-center-dots-bridge',
+          subscriptions: this.state.subscriptions.length,
+        });
+        return;
+      }
+
+      // RFC 9728 OAuth Protected Resource Metadata
+      if (
+        req.method === 'GET' &&
+        (pathname === '/.well-known/oauth-protected-resource' ||
+          pathname === '/.well-known/oauth-protected-resource/mcp')
+      ) {
+        this.sendJson(res, 200, {
+          resource: `${origin}/mcp`,
+          authorization_servers: [origin],
+          bearer_methods_supported: ['header'],
+          scopes_supported: ['mcp:tools', 'mcp:events', 'offline_access'],
+        });
+        return;
+      }
+
+      // RFC 8414 OAuth Authorization Server Metadata
+      if (
+        req.method === 'GET' &&
+        (pathname === '/.well-known/oauth-authorization-server' ||
+          pathname === '/.well-known/openid-configuration')
+      ) {
+        this.sendJson(res, 200, {
+          issuer: origin,
+          authorization_endpoint: `${origin}/oauth/authorize`,
+          token_endpoint: `${origin}/oauth/token`,
+          registration_endpoint: `${origin}/oauth/register`,
+          revocation_endpoint: `${origin}/oauth/revoke`,
+          response_types_supported: ['code'],
+          grant_types_supported: ['authorization_code', 'refresh_token'],
+          code_challenge_methods_supported: ['S256'],
+          token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
+          scopes_supported: ['mcp:tools', 'mcp:events', 'offline_access'],
+        });
+        return;
+      }
+
+      // RFC 7591 Dynamic Client Registration
+      if (req.method === 'POST' && pathname === '/oauth/register') {
+        const raw = await this.readRequestBody(req);
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        const clientId = `acc_cli_${crypto.randomBytes(12).toString('hex')}`;
+        const clientSecret = `acc_sec_${crypto.randomBytes(18).toString('hex')}`;
+        const redirectUris = Array.isArray(body.redirect_uris)
+          ? body.redirect_uris.map(String)
+          : [];
+        const clientName = String(body.client_name || 'OpenAI Dots / ChatGPT');
+        const authMethod = String(body.token_endpoint_auth_method || 'none');
+
+        this.state.clients.push({
+          clientId,
+          clientSecret: authMethod === 'none' ? undefined : clientSecret,
+          clientName,
+          redirectUris,
+          createdAt: new Date().toISOString(),
+        });
+        this.saveState();
+        this.callbacks.onStatusChanged();
+
+        this.sendJson(res, 201, {
+          client_id: clientId,
+          ...(authMethod === 'none' ? {} : { client_secret: clientSecret }),
+          client_name: clientName,
+          redirect_uris: redirectUris,
+          grant_types: ['authorization_code', 'refresh_token'],
+          response_types: ['code'],
+          token_endpoint_auth_method: authMethod,
+        });
+        return;
+      }
+
+      // OAuth 2.1 Authorization Screen (GET + POST)
+      if (pathname === '/oauth/authorize') {
+        if (req.method === 'GET') {
+          const clientId = reqUrl.searchParams.get('client_id') || '';
+          const redirectUri = reqUrl.searchParams.get('redirect_uri') || '';
+          const state = reqUrl.searchParams.get('state') || '';
+          const codeChallenge = reqUrl.searchParams.get('code_challenge') || '';
+          const codeChallengeMethod = reqUrl.searchParams.get('code_challenge_method') || 'S256';
+          const scope = reqUrl.searchParams.get('scope') || 'mcp:tools mcp:events offline_access';
+
+          if (!redirectUri) {
+            this.sendJson(res, 400, { error: 'invalid_request', error_description: 'Missing redirect_uri' });
+            return;
+          }
+
+          const client = this.state.clients.find((c) => c.clientId === clientId);
+          const clientName = client?.clientName || 'OpenAI Dots / ChatGPT';
+
+          const esc = (s: string) =>
+            s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Подключение OpenAI Dots — Agent Command Center</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f7f7f5; color: #1f1f1e; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+    .card { width: 100%; max-width: 420px; background: #fff; border: 1px solid #eaeae6; border-radius: 16px; padding: 28px; box-shadow: 0 10px 30px rgba(0,0,0,0.06); }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    p { font-size: 13.5px; color: #5c5b57; line-height: 1.55; margin: 0 0 18px; }
+    .meta { background: #f7f7f5; border: 1px solid #eaeae6; border-radius: 10px; padding: 10px 12px; font-size: 12px; color: #4b4a46; margin-bottom: 18px; }
+    .actions { display: flex; gap: 10px; }
+    button { flex: 1; padding: 10px 14px; border-radius: 10px; font-size: 13px; font-weight: 500; cursor: pointer; border: 1px solid #e2e1dc; background: #fff; color: #1f1f1e; }
+    button.primary { background: #1f1f1e; color: #fff; border-color: #1f1f1e; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Подключить к Agent Command Center?</h1>
+    <p>Клиент <strong>${esc(clientName)}</strong> запрашивает доступ к MCP-инструментам и событиям твоего Agent Command Center (Claude, Codex, Antigravity).</p>
+    <div class="meta">Права: ${esc(scope)}</div>
+    <form method="POST" action="/oauth/authorize" class="actions">
+      <input type="hidden" name="client_id" value="${esc(clientId)}" />
+      <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}" />
+      <input type="hidden" name="state" value="${esc(state)}" />
+      <input type="hidden" name="code_challenge" value="${esc(codeChallenge)}" />
+      <input type="hidden" name="code_challenge_method" value="${esc(codeChallengeMethod)}" />
+      <input type="hidden" name="scope" value="${esc(scope)}" />
+      <button type="submit" name="decision" value="deny">Отмена</button>
+      <button type="submit" name="decision" value="approve" class="primary">Разрешить подключение</button>
+    </form>
+  </div>
+</body>
+</html>`);
+          return;
+        }
+
+        if (req.method === 'POST') {
+          const raw = await this.readRequestBody(req);
+          const form = new URLSearchParams(raw);
+          const decision = form.get('decision') || 'approve';
+          const redirectUri = form.get('redirect_uri') || '';
+          const state = form.get('state') || '';
+          const clientId = form.get('client_id') || 'chatgpt';
+          const codeChallenge = form.get('code_challenge') || undefined;
+          const codeChallengeMethod = form.get('code_challenge_method') || 'S256';
+          const scope = form.get('scope') || 'mcp:tools mcp:events offline_access';
+
+          const target = new URL(redirectUri);
+          if (decision !== 'approve') {
+            target.searchParams.set('error', 'access_denied');
+            if (state) target.searchParams.set('state', state);
+            res.writeHead(302, { Location: target.toString() });
+            res.end();
+            return;
+          }
+
+          const code = `code_${crypto.randomBytes(20).toString('hex')}`;
+          this.authCodes.set(code, {
+            code,
+            clientId,
+            redirectUri,
+            codeChallenge,
+            codeChallengeMethod,
+            scope,
+            expiresAt: Date.now() + 5 * 60_000,
+          });
+          target.searchParams.set('code', code);
+          if (state) target.searchParams.set('state', state);
+          res.writeHead(302, { Location: target.toString() });
+          res.end();
+          return;
+        }
+      }
+
+      // OAuth 2.1 Token Endpoint (Authorization Code + PKCE & Refresh Token)
+      if (req.method === 'POST' && pathname === '/oauth/token') {
+        const raw = await this.readRequestBody(req);
+        const contentType = String(req.headers['content-type'] || '');
+        let params: Record<string, string> = {};
+        if (contentType.includes('application/json')) {
+          params = JSON.parse(raw || '{}') as Record<string, string>;
+        } else {
+          const usp = new URLSearchParams(raw);
+          usp.forEach((v, k) => {
+            params[k] = v;
+          });
+        }
+
+        const grantType = params.grant_type;
+        if (grantType === 'authorization_code') {
+          const code = params.code || '';
+          const rec = this.authCodes.get(code);
+          if (!rec || rec.expiresAt < Date.now()) {
+            this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'Invalid or expired code' });
+            return;
+          }
+          if (rec.codeChallenge) {
+            const verifier = params.code_verifier || '';
+            const computed = base64UrlSha256(verifier);
+            if (computed !== rec.codeChallenge) {
+              this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE verification failed' });
+              return;
+            }
+          }
+          this.authCodes.delete(code);
+
+          const accessToken = `acc_at_${crypto.randomBytes(24).toString('hex')}`;
+          const refreshToken = `acc_rt_${crypto.randomBytes(24).toString('hex')}`;
+          const expiresIn = 30 * 24 * 3600;
+          this.state.tokens.push({
+            accessToken,
+            refreshToken,
+            clientId: rec.clientId,
+            scope: rec.scope,
+            createdAt: new Date().toISOString(),
+            expiresAt: Date.now() + expiresIn * 1000,
+          });
+          this.saveState();
+          this.lastActivityAt = new Date().toISOString();
+          this.callbacks.onStatusChanged();
+
+          this.sendJson(res, 200, {
+            access_token: accessToken,
+            token_type: 'Bearer',
+            expires_in: expiresIn,
+            refresh_token: refreshToken,
+            scope: rec.scope,
+          });
+          return;
+        }
+
+        if (grantType === 'refresh_token') {
+          const rt = params.refresh_token || '';
+          const existing = this.state.tokens.find((t) => t.refreshToken === rt);
+          if (!existing) {
+            this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'Unknown refresh_token' });
+            return;
+          }
+          const accessToken = `acc_at_${crypto.randomBytes(24).toString('hex')}`;
+          const expiresIn = 30 * 24 * 3600;
+          existing.accessToken = accessToken;
+          existing.expiresAt = Date.now() + expiresIn * 1000;
+          this.saveState();
+
+          this.sendJson(res, 200, {
+            access_token: accessToken,
+            token_type: 'Bearer',
+            expires_in: expiresIn,
+            refresh_token: existing.refreshToken,
+            scope: existing.scope,
+          });
+          return;
+        }
+
+        this.sendJson(res, 400, { error: 'unsupported_grant_type' });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/oauth/revoke') {
+        const raw = await this.readRequestBody(req);
+        const usp = new URLSearchParams(raw);
+        const tok = usp.get('token') || '';
+        if (tok) {
+          this.state.tokens = this.state.tokens.filter(
+            (t) => t.accessToken !== tok && t.refreshToken !== tok
+          );
+          this.saveState();
+          this.callbacks.onStatusChanged();
+        }
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+
+      // Streamable HTTP MCP endpoint (/mcp)
+      if (pathname === '/mcp') {
+        if (this.settings.requireOAuth) {
+          const authHeader = String(req.headers.authorization || '');
+          const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+          const valid = bearer
+            ? this.state.tokens.some((t) => t.accessToken === bearer && t.expiresAt > Date.now())
+            : false;
+          if (!valid) {
+            res.setHeader(
+              'WWW-Authenticate',
+              `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`
+            );
+            this.sendJson(res, 401, { error: 'unauthorized' });
+            return;
+          }
+        }
+
+        if (req.method === 'DELETE') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        if (req.method === 'GET') {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          });
+          res.write(': connected\n\n');
+          const hb = setInterval(() => {
+            if (!res.writableEnded) res.write(': keepalive\n\n');
+          }, 20_000);
+          req.on('close', () => clearInterval(hb));
+          return;
+        }
+
+        if (req.method === 'POST') {
+          const raw = await this.readRequestBody(req);
+          const msg = JSON.parse(raw || '{}') as {
+            jsonrpc?: string;
+            id?: string | number | null;
+            method?: string;
+            params?: Record<string, unknown>;
+          };
+
+          this.lastActivityAt = new Date().toISOString();
+          const rpcRes = await this.handleMcpJsonRpc(msg);
+          if (rpcRes === null) {
+            res.writeHead(202);
+            res.end();
+            return;
+          }
+          res.setHeader('Mcp-Session-Id', String(req.headers['mcp-session-id'] || 'acc-dots-session'));
+          this.sendJson(res, 200, rpcRes);
+          return;
+        }
+      }
+
+      this.sendJson(res, 404, { error: 'Not found' });
+    } catch (err) {
+      this.sendJson(res, 500, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleMcpJsonRpc(msg: {
+    id?: string | number | null;
+    method?: string;
+    params?: Record<string, unknown>;
+  }): Promise<unknown | null> {
+    const { id, method, params = {} } = msg;
+
+    if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
+      return null;
+    }
+
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'initialize') {
+      const clientVer = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2026-07-28';
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: clientVer,
+          capabilities: {
+            tools: { listChanged: false },
+            events: {},
+          },
+          serverInfo: {
+            name: 'agent-command-center',
+            version: '1.0.0',
+          },
+        },
+      };
+    }
+
+    if (method === 'tools/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { tools: MCP_TOOLS },
+      };
+    }
+
+    if (method === 'tools/call') {
+      const toolName = String(params.name || '');
+      const args = (params.arguments ?? {}) as Record<string, unknown>;
+      const result = await this.executeTool(toolName, args);
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        },
+      };
+    }
+
+    // OpenAI MCP Events (2026-07-28)
+    if (method === 'events/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { events: MCP_EVENT_CATALOG },
+      };
+    }
+
+    if (method === 'events/subscribe') {
+      const eventName = String(params.name || 'app.message.created');
+      const evArgs = (params.arguments ?? {}) as Record<string, unknown>;
+      const channel = String(evArgs.channel || 'default');
+      const delivery = (params.delivery ?? {}) as Record<string, unknown>;
+      const callbackUrl = String(delivery.url || delivery.callbackUrl || '').trim();
+      const secret = String(delivery.secret || '').trim();
+
+      if (!callbackUrl || !secret) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32602,
+            message: 'events/subscribe requires delivery.url and delivery.secret',
+          },
+        };
+      }
+
+      // Mandatory Standard Webhooks verification challenge handshake
+      const challenge = crypto.randomBytes(24).toString('hex');
+      const verifyId = `msg_verify_${crypto.randomBytes(6).toString('hex')}`;
+      const tsSec = Math.floor(Date.now() / 1000);
+      const rawVerifyBody = JSON.stringify({ type: 'verification', challenge });
+      const sig = signStandardWebhook(secret, verifyId, tsSec, rawVerifyBody);
+
+      try {
+        const verifyRes = await postWebhookJson(
+          callbackUrl,
+          {
+            'webhook-id': verifyId,
+            'webhook-timestamp': String(tsSec),
+            'webhook-signature': sig,
+            'X-MCP-Subscription-Id': 'pending',
+          },
+          rawVerifyBody,
+          10_000
+        );
+
+        let echoed = '';
+        try {
+          const parsed = JSON.parse(verifyRes.text) as { challenge?: string };
+          echoed = String(parsed.challenge || '');
+        } catch {
+          echoed = '';
+        }
+
+        const expectedBuf = Buffer.from(challenge, 'utf8');
+        const actualBuf = Buffer.from(echoed, 'utf8');
+        const matched =
+          verifyRes.status >= 200 &&
+          verifyRes.status < 300 &&
+          expectedBuf.length === actualBuf.length &&
+          crypto.timingSafeEqual(expectedBuf, actualBuf);
+
+        if (!matched) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32015,
+              message: 'CallbackEndpointError: challenge_failed',
+              data: { category: 'challenge_failed', status: verifyRes.status },
+            },
+          };
+        }
+      } catch (err) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32015,
+            message: `CallbackEndpointError: ${err instanceof Error ? err.message : String(err)}`,
+            data: { category: 'challenge_failed' },
+          },
+        };
+      }
+
+      const subId = `sub_${crypto.randomBytes(8).toString('hex')}`;
+      const now = new Date();
+      const refreshBefore = new Date(now.getTime() + 24 * 3600_000).toISOString();
+
+      // Replace previous subscription with same URL + eventName to avoid duplicates
+      this.state.subscriptions = this.state.subscriptions.filter(
+        (s) => !(s.url === callbackUrl && s.eventName === eventName)
+      );
+      this.state.subscriptions.push({
+        id: subId,
+        eventName,
+        channel,
+        url: callbackUrl,
+        secret,
+        createdAt: now.toISOString(),
+        refreshBefore,
+      });
+      this.saveState();
+      this.callbacks.onStatusChanged();
+
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          id: subId,
+          subscriptionId: subId,
+          refreshBefore,
+          cursor: null,
+          truncated: false,
+        },
+      };
+    }
+
+    if (method === 'events/unsubscribe') {
+      const subId = String(params.id || params.subscriptionId || '');
+      this.state.subscriptions = this.state.subscriptions.filter((s) => s.id !== subId);
+      this.saveState();
+      this.callbacks.onStatusChanged();
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { ok: true },
+      };
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    };
+  }
+
+  private async executeTool(
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<unknown> {
+    if (name === 'get_connection_status') {
+      const team = await this.callbacks.onGetTeamStatus();
+      return {
+        connected: true,
+        bridge: this.getStatus(),
+        team,
+      };
+    }
+
+    if (name === 'get_pending_tasks') {
+      const pending = Array.from(this.tasks.values()).filter(
+        (t) => t.status === 'pending' || t.status === 'in_progress'
+      );
+      return {
+        ok: true,
+        count: pending.length,
+        tasks: pending.map((t) => ({
+          task_id: t.id,
+          mission_id: t.missionId,
+          from: t.from,
+          title: t.title,
+          prompt: t.prompt,
+          project_path: t.projectPath,
+          created_at: t.createdAt,
+          status: t.status,
+        })),
+      };
+    }
+
+    if (name === 'report_task_progress') {
+      const taskId = String(args.task_id || '');
+      const message = String(args.message || '').trim();
+      const task = this.tasks.get(taskId);
+      if (!task) return { ok: false, error: `Unknown task_id: ${taskId}` };
+      task.status = 'in_progress';
+      if (message) {
+        task.progressLines.push(message);
+        this.waiters.get(taskId)?.onProgress?.(`[dots] ${message}`);
+      }
+      this.lastActivityAt = new Date().toISOString();
+      this.callbacks.onStatusChanged();
+      return { ok: true, task_id: taskId };
+    }
+
+    if (name === 'reply_to_task') {
+      const taskId = String(args.task_id || '');
+      const response = String(args.response || '').trim();
+      const status = String(args.status || 'completed') === 'failed' ? 'failed' : 'completed';
+      const task = this.tasks.get(taskId);
+      if (!task) return { ok: false, error: `Unknown task_id: ${taskId}` };
+
+      task.status = status;
+      task.response = response;
+      const waiter = this.waiters.get(taskId);
+      if (waiter) {
+        this.waiters.delete(taskId);
+        waiter.resolve({
+          ok: status === 'completed',
+          outputText: response,
+          errorText: status === 'failed' ? response : undefined,
+        });
+      }
+      this.lastActivityAt = new Date().toISOString();
+      this.callbacks.onStatusChanged();
+      return { ok: true, task_id: taskId, delivered: true };
+    }
+
+    if (name === 'delegate_to_local_agent') {
+      const target = String(args.target_agent || '') as AgentId;
+      if (!['claude', 'codex', 'antigravity'].includes(target)) {
+        return { ok: false, error: 'target_agent must be claude, codex, or antigravity' };
+      }
+      return this.callbacks.onDelegateLocal({
+        targetAgent: target,
+        taskTitle: String(args.task_title || 'Task from OpenAI Dots'),
+        prompt: String(args.prompt || ''),
+      });
+    }
+
+    if (name === 'send_report') {
+      return this.callbacks.onSendReport({
+        title: String(args.title || 'Отчёт от OpenAI Dots'),
+        summary: String(args.summary || ''),
+        status: (args.status as ReportStatus) || 'done',
+        filesChanged: Array.isArray(args.files_changed) ? args.files_changed.map(String) : [],
+        risks: Array.isArray(args.risks) ? args.risks.map(String) : [],
+        nextSteps: Array.isArray(args.next_steps) ? args.next_steps.map(String) : [],
+      });
+    }
+
+    if (name === 'get_team_status') {
+      return this.callbacks.onGetTeamStatus();
+    }
+
+    if (name === 'get_project_diff') {
+      return this.callbacks.onGetProjectDiff();
+    }
+
+    return { ok: false, error: `Unknown tool: ${name}` };
+  }
+}

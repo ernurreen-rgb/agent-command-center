@@ -19,6 +19,7 @@ import {
   type AgentId,
   type AppSettings,
   type CliStatus,
+  type DotsBridgeStatus,
   type EffortLevel,
   type LiveAgentState,
   type Mission,
@@ -38,10 +39,12 @@ interface TeamDrawerProps {
   availableModels: Record<AgentId, ModelOption[]>;
   authQuotas: Record<AgentId, AgentAuthQuota>;
   contextMap: Record<AgentId, AgentContextBreakdown> | null;
+  dotsStatus?: DotsBridgeStatus;
   liveAgents: Record<AgentId, LiveAgentState>;
   nowMs: number;
   onPickFolder: () => void;
   onOpenProjectContext: (tab: ProjectContextTab) => void;
+  onOpenDotsSettings: () => void;
   onSelectChief: (agent: AgentId) => void;
   onSelectWorkspaceMode: (mode: WorkspaceMode) => void;
   onChangeModel: (agent: AgentId, model: string) => void;
@@ -56,7 +59,7 @@ interface TeamDrawerProps {
   onDiscardWorktree: () => void;
 }
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
 
 export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   mission,
@@ -66,10 +69,12 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   availableModels,
   authQuotas,
   contextMap,
+  dotsStatus,
   liveAgents,
   nowMs,
   onPickFolder,
   onOpenProjectContext,
+  onOpenDotsSettings,
   onSelectChief,
   onSelectWorkspaceMode,
   onChangeModel,
@@ -296,9 +301,16 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     </div>
 
                     <div className="shrink-0">
-                      {!cli?.installed ? (
+                      {agent === 'dots' && !cli?.installed ? (
+                        <button
+                          onClick={onOpenDotsSettings}
+                          className="text-[11.5px] text-[#5B4BB7] dark:text-[#A598F2] hover:underline cursor-pointer"
+                        >
+                          Настроить
+                        </button>
+                      ) : !cli?.installed ? (
                         <span className="text-[11px] text-[#9B9A93]">нет CLI</span>
-                      ) : auth?.loggedIn === false ? (
+                      ) : agent !== 'dots' && auth?.loggedIn === false ? (
                         <button
                           onClick={() => void window.commandCenter.openCliLogin(agent)}
                           className="text-[11.5px] text-[#C66547] dark:text-[#E28F72] hover:underline font-medium cursor-pointer"
@@ -327,8 +339,27 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                     </div>
                   </div>
 
-                  {/* Subtle Claude-style model + effort picker row */}
-                  {cli?.installed && (
+                  {/* Subtle Claude-style model + effort picker row (or Cloud MCP status for Dots) */}
+                  {agent === 'dots' ? (
+                    cli?.installed && (
+                      <div className="pl-4 flex items-center justify-between gap-2 text-[11px] text-[#8A8983]">
+                        <span className="truncate">
+                          {dotsStatus?.subscriptions.length
+                            ? `Подключён · ${dotsStatus.subscriptions.length} подп.`
+                            : dotsStatus?.tunnelActive
+                              ? 'Мост и туннель готовы'
+                              : `Локальный мост :${dotsStatus?.port ?? 47821}`}
+                        </span>
+                        <button
+                          onClick={onOpenDotsSettings}
+                          className="hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] hover:underline cursor-pointer shrink-0"
+                        >
+                          URL
+                        </button>
+                      </div>
+                    )
+                  ) : (
+                    cli?.installed && (
                     <div className="pl-2.5 flex items-center justify-between gap-1">
                       <CleanSelect
                         value={cfg.model || ''}
@@ -376,6 +407,7 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                         title="Reasoning effort"
                       />
                     </div>
+                  )
                   )}
 
                   {/* Minimal quota & context summary for ALL harnesses */}

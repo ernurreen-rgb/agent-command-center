@@ -32,6 +32,13 @@ export function getDefaultSettings(): AppSettings {
     uiZoom: 100,
     quotaWarningThreshold: 90,
     autoQuotaFallback: true,
+    dotsBridge: {
+      enabled: false,
+      port: 47821,
+      requireOAuth: true,
+      publicUrl: '',
+      ngrokDomain: '',
+    },
     agents: {
       claude: {
         enabled: true,
@@ -46,6 +53,11 @@ export function getDefaultSettings(): AppSettings {
       antigravity: {
         enabled: true,
         role: 'Architect & Full-Stack Specialist (planning, UI, diagnostics)',
+        model: '',
+      },
+      dots: {
+        enabled: false,
+        role: 'Cloud Always-On Agent (deep web research, GitHub/PR workflows, async tasks via OpenAI Dots MCP)',
         model: '',
       },
     },
@@ -81,6 +93,10 @@ export class StateStore {
       const mergedSettings: AppSettings = {
         ...defaults.settings,
         ...(parsed.settings ?? {}),
+        dotsBridge: {
+          ...defaults.settings.dotsBridge,
+          ...(parsed.settings?.dotsBridge ?? {}),
+        },
         agents: {
           claude: {
             ...defaults.settings.agents.claude,
@@ -93,6 +109,10 @@ export class StateStore {
           antigravity: {
             ...defaults.settings.agents.antigravity,
             ...(parsed.settings?.agents?.antigravity ?? {}),
+          },
+          dots: {
+            ...defaults.settings.agents.dots,
+            ...(parsed.settings?.agents?.dots ?? {}),
           },
         },
         customPaths: {
@@ -167,6 +187,9 @@ export class StateStore {
     this.data.settings = {
       ...this.data.settings,
       ...patch,
+      dotsBridge: patch.dotsBridge
+        ? { ...this.data.settings.dotsBridge, ...patch.dotsBridge }
+        : this.data.settings.dotsBridge,
       agents: patch.agents
         ? {
             claude: { ...this.data.settings.agents.claude, ...patch.agents.claude },
@@ -174,6 +197,10 @@ export class StateStore {
             antigravity: {
               ...this.data.settings.agents.antigravity,
               ...patch.agents.antigravity,
+            },
+            dots: {
+              ...this.data.settings.agents.dots,
+              ...patch.agents.dots,
             },
           }
         : this.data.settings.agents,

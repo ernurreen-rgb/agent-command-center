@@ -110,9 +110,9 @@ const server = new McpServer({
 
 server.tool(
   'delegate_to_agent',
-  'Delegate a concrete coding, review, testing, or planning subtask to another AI harness (claude, codex, or antigravity). Runs headless in the mission workspace and returns the worker result.',
+  'Delegate a concrete coding, review, testing, web research, or planning subtask to another AI harness (claude, codex, antigravity, or dots). Runs headless in the mission workspace (or via MCP bridge for cloud OpenAI Dots) and returns the worker result.',
   {
-    target_agent: z.enum(['claude', 'codex', 'antigravity']).describe('Which subordinate AI harness to invoke'),
+    target_agent: z.enum(['claude', 'codex', 'antigravity', 'dots']).describe('Which subordinate AI harness to invoke'),
     task_title: z.string().describe('Short 3-8 word title shown on the live worker board'),
     prompt: z.string().describe('Clear, self-contained instructions for the worker agent'),
     reuse_session: z.boolean().optional().default(true).describe('Continue the worker previous session in this mission if available'),
@@ -138,7 +138,7 @@ server.tool(
     tasks: z
       .array(
         z.object({
-          target_agent: z.enum(['claude', 'codex', 'antigravity']).describe('Subordinate AI harness'),
+          target_agent: z.enum(['claude', 'codex', 'antigravity', 'dots']).describe('Subordinate AI harness'),
           task_title: z.string().describe('Short 3-8 word title for the worker board'),
           prompt: z.string().describe('Clear, self-contained instructions (avoid editing the exact same file concurrently)'),
           reuse_session: z.boolean().optional().default(true),
@@ -172,7 +172,7 @@ server.tool(
     summary: z.string().describe('Clear Markdown executive summary for the user: what was done, verification results, key decisions'),
     status: z.enum(['done', 'in_progress', 'needs_approval', 'blocked', 'info']).default('done'),
     files_changed: z.array(z.string()).optional().describe('List of created or modified file paths'),
-    workers_used: z.array(z.enum(['claude', 'codex', 'antigravity'])).optional().describe('Subordinate agents consulted or delegated to'),
+    workers_used: z.array(z.enum(['claude', 'codex', 'antigravity', 'dots'])).optional().describe('Subordinate agents consulted or delegated to'),
     risks: z.array(z.string()).optional().describe('Remaining risks, caveats, or failing checks'),
     next_steps: z.array(z.string()).optional().describe('Suggested next directives for the user'),
   },
