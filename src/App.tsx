@@ -822,9 +822,11 @@ export default function App() {
                               ))}
                             </div>
                           )}
-                          <div className="max-w-[82%] rounded-2xl bg-[#F2F1ED] dark:bg-[#2C2B29] px-4 py-2.5 text-[14px] text-[#1F1F1E] dark:text-[#ECEBE4] whitespace-pre-wrap leading-relaxed">
-                            {d.text}
-                          </div>
+                          {d.text.trim().length > 0 && (
+                            <div className="max-w-[82%] rounded-2xl bg-[#F2F1ED] dark:bg-[#2C2B29] px-4 py-2.5 text-[14px] text-[#1F1F1E] dark:text-[#ECEBE4] whitespace-pre-wrap leading-relaxed">
+                              {d.text}
+                            </div>
+                          )}
                           {d.isDirect && (
                             <span className="text-[11px] text-[#8A8983] pr-1">
                               напрямую → {AGENT_META[recipient].label}

@@ -1005,12 +1005,13 @@ export class OrchestratorEngine {
     attachments?: AttachmentItem[];
   }): Promise<{ ok: boolean; missionId: string; error?: string }> {
     const attachments = params.attachments ?? [];
-    const cleanText =
-      params.text.trim() ||
-      (attachments.length > 0 ? 'Проанализируй прикреплённый скриншот и опиши выводы.' : '');
-    if (!cleanText) {
+    const cleanText = params.text.trim();
+    if (!cleanText && attachments.length === 0) {
       return { ok: false, missionId: params.missionId || '', error: 'Empty directive.' };
     }
+    const fallbackLabel =
+      attachments.length > 1 ? `Скриншоты (${attachments.length})` : 'Скриншот';
+    const titleSource = cleanText || fallbackLabel;
 
     const settings = this.store.getSettings();
     let mission = params.missionId ? this.store.getMission(params.missionId) : undefined;
@@ -1029,7 +1030,7 @@ export class OrchestratorEngine {
 
     if (!mission) {
       const autoTitle =
-        cleanText.length > 52 ? `${cleanText.slice(0, 52).trim()}…` : cleanText;
+        titleSource.length > 52 ? `${titleSource.slice(0, 52).trim()}…` : titleSource;
       mission = this.createMission({
         title: autoTitle,
         projectPath: chosenProject,
@@ -1047,7 +1048,7 @@ export class OrchestratorEngine {
       mission.chiefAgent = chosenChief;
       if (mission.directives.length === 0) {
         mission.title =
-          cleanText.length > 52 ? `${cleanText.slice(0, 52).trim()}…` : cleanText;
+          titleSource.length > 52 ? `${titleSource.slice(0, 52).trim()}…` : titleSource;
         mission.workspaceMode = chosenMode;
         mission.projectPath = chosenProject;
       }
@@ -1108,12 +1109,13 @@ export class OrchestratorEngine {
     attachments?: AttachmentItem[];
   }): Promise<{ ok: boolean; missionId: string; error?: string }> {
     const attachments = params.attachments ?? [];
-    const cleanText =
-      params.text.trim() ||
-      (attachments.length > 0 ? 'Проанализируй прикреплённый скриншот.' : '');
-    if (!cleanText) {
+    const cleanText = params.text.trim();
+    if (!cleanText && attachments.length === 0) {
       return { ok: false, missionId: params.missionId || '', error: 'Пустое сообщение.' };
     }
+    const fallbackLabel =
+      attachments.length > 1 ? `Скриншоты (${attachments.length})` : 'Скриншот';
+    const titleSource = cleanText || fallbackLabel;
 
     const settings = this.store.getSettings();
     const target = params.targetAgent;
@@ -1140,7 +1142,7 @@ export class OrchestratorEngine {
 
     if (!mission) {
       const autoTitle =
-        cleanText.length > 52 ? `${cleanText.slice(0, 52).trim()}…` : cleanText;
+        titleSource.length > 52 ? `${titleSource.slice(0, 52).trim()}…` : titleSource;
       mission = this.createMission({
         title: autoTitle,
         projectPath: chosenProject,
@@ -1149,7 +1151,7 @@ export class OrchestratorEngine {
       });
     } else if (mission.directives.length === 0) {
       mission.title =
-        cleanText.length > 52 ? `${cleanText.slice(0, 52).trim()}…` : cleanText;
+        titleSource.length > 52 ? `${titleSource.slice(0, 52).trim()}…` : titleSource;
       mission.workspaceMode = chosenMode;
       mission.projectPath = chosenProject;
     }
@@ -1197,17 +1199,23 @@ export class OrchestratorEngine {
 
     const attachmentBlock = this.formatAttachmentsBlock(directive.attachments, target);
     const contextBlock = this.buildProjectContextBlock(mission.projectPath);
+    const displayLabel =
+      directive.text ||
+      (directive.attachments && directive.attachments.length > 1
+        ? `Скриншоты (${directive.attachments.length})`
+        : 'Скриншот');
+    const userPayload = directive.text ? `\n\n${directive.text}` : '';
     const prompt = existingSession
-      ? `DIRECT MESSAGE FROM USER (continuation in mission "${mission.title}"):${contextBlock}\n\n${directive.text}${attachmentBlock}\n\nRespond clearly in the same language as the user.`
-      : `You are ${this.cliStatuses[target].name} (${settings.agents[target].role}) responding directly to the user inside Agent Command Center.\nWorkspace: ${cwd}${contextBlock}\n\nUSER MESSAGE:\n${directive.text}${attachmentBlock}\n\nRespond clearly in the same language as the user.`;
+      ? `DIRECT MESSAGE FROM USER (continuation in mission "${mission.title}"):${contextBlock}${userPayload}${attachmentBlock}\n\nRespond clearly in the same language as the conversation.`
+      : `You are ${this.cliStatuses[target].name} (${settings.agents[target].role}) responding directly to the user inside Agent Command Center.\nWorkspace: ${cwd}${contextBlock}\n\nUSER MESSAGE:${userPayload}${attachmentBlock}\n\nRespond clearly in the same language as the conversation.`;
 
     const runLog: AgentRunLog = {
       id: runId,
       missionId,
       agent: target,
       isChief: false,
-      taskTitle: `Прямой запрос: ${directive.text.slice(0, 60)}`,
-      prompt: directive.text,
+      taskTitle: `Прямой запрос: ${displayLabel.slice(0, 60)}`,
+      prompt: directive.text || displayLabel,
       cwd,
       worktreeBranch: mission.worktreeBranch,
       status: 'running',
@@ -1226,7 +1234,7 @@ export class OrchestratorEngine {
       missionId,
       runId,
       isChief: false,
-      currentTask: `Прямой диалог: ${directive.text.slice(0, 70)}`,
+      currentTask: `Прямой диалог: ${displayLabel.slice(0, 70)}`,
       startedAt: runLog.startedAt,
     };
     this.emitSnapshot();
@@ -1442,10 +1450,13 @@ export class OrchestratorEngine {
 
     const attachmentBlock = this.formatAttachmentsBlock(directive.attachments, chief);
     const contextBlock = this.buildProjectContextBlock(mission.projectPath);
+    const directiveBody = directive.text
+      ? `${directive.text}${attachmentBlock}`
+      : attachmentBlock.trimStart();
 
     if (!isFirstForChief) {
       return `NEW USER DIRECTIVE (follow-up in this mission):${contextBlock}
-${directive.text}${attachmentBlock}
+${directiveBody}
 
 Remember:
 - Coordinate subordinate agents (${subordinates.join(', ') || 'none'}) when useful.
@@ -1475,7 +1486,7 @@ OPERATING RULES:
 4. ALWAYS call \`send_report\` (or the report CLI command) before finishing so the user receives a concise, well-structured executive report card in the same language as their directive.
 
 USER DIRECTIVE:
-${directive.text}${attachmentBlock}`;
+${directiveBody}`;
   }
 
   private async executeChiefTurn(missionId: string, directive: DirectiveItem): Promise<void> {
@@ -1487,6 +1498,11 @@ ${directive.text}${attachmentBlock}`;
     const cwd = this.getMissionCwd(mission);
     const existingSession = mission.sessions[chief];
     const prompt = this.buildChiefPrompt(mission, directive, !existingSession);
+    const displayLabel =
+      directive.text ||
+      (directive.attachments && directive.attachments.length > 1
+        ? `Скриншоты (${directive.attachments.length})`
+        : 'Скриншот');
 
     const runId = `run_${crypto.randomBytes(5).toString('hex')}`;
     const runLog: AgentRunLog = {
@@ -1494,7 +1510,7 @@ ${directive.text}${attachmentBlock}`;
       missionId,
       agent: chief,
       isChief: true,
-      taskTitle: `Chief Directive: ${directive.text.slice(0, 60)}`,
+      taskTitle: `Chief Directive: ${displayLabel.slice(0, 60)}`,
       prompt,
       cwd,
       worktreeBranch: mission.worktreeBranch,
@@ -1517,7 +1533,7 @@ ${directive.text}${attachmentBlock}`;
       missionId,
       runId,
       isChief: true,
-      currentTask: directive.text.slice(0, 90),
+      currentTask: displayLabel.slice(0, 90),
       startedAt: runLog.startedAt,
     };
     this.emitSnapshot();
