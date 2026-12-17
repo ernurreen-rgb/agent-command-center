@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import type { AgentId, AppSettings, Mission, ProjectContext, QuotaBucket } from './types';
+import { DEFAULT_DOTS_SYSTEM_PROMPT } from './dotsBridge';
 
 export interface PersistedData {
   version: 1;
@@ -38,6 +39,7 @@ export function getDefaultSettings(): AppSettings {
       requireOAuth: true,
       publicUrl: '',
       ngrokDomain: '',
+      systemPrompt: DEFAULT_DOTS_SYSTEM_PROMPT,
     },
     agents: {
       claude: {

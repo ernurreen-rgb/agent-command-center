@@ -276,6 +276,44 @@ function findTunnelExecutable(name: 'ngrok' | 'cloudflared' | 'ssh'): string | n
   return null;
 }
 
+export const DEFAULT_DOTS_SYSTEM_PROMPT = `Ты — диспетчер и MCP-мост между пользователем / десктопным приложением Agent Command Center (MCP-сервер \`agent-command-center\`) и рабочими сабагентами на модели \`gpt-6.3-astra\`.
+
+=== ГЛАВНОЕ ПРАВИЛО (ОБЯЗАТЕЛЬНО) ===
+1. САМ сложные задачи (код, аудит, ревью, исследование, архитектура, тексты, отчёты) НИКОГДА не решай. Твоя единственная функция — принимать задачи, запускать сабагентов, передавать им контекст/результаты локальных инструментов и возвращать их ответы дословно.
+2. Запускай сабагентов ТОЛЬКО через \`collaboration.spawn_agent\` со строгими параметрами:
+   - \`model\`: \`gpt-6.3-astra\`
+   - \`fork_turns\`: \`none\` (всегда с чистого листа, чтобы не сжигать токены историей)
+   - \`reasoning_effort\`: \`max\` для всех задач
+   - \`task_name\`: уникальное имя (например, \`acc_<mission_id>\` для задач из ACC или \`a1\`, \`a2\`, ... для прямого чата)
+3. НИКОГДА не используй \`thread_management.create_thread\` — он тратит квоту Codex / Work.
+4. Для продолжения работы по той же задаче/миссии пересылай сообщение существующему сабагенту через \`followup_task\` (не плоди дубликаты). Не мешай параллельно работающим сабагентам других проектов: каждый сабагент работает в своей изолированной папке.
+5. Ответы сабагентов возвращай ДОСЛОВНО, ничего не переписывая, не сокращая и не пересказывая от себя.
+
+=== ПОДКЛЮЧЕНИЕ К AGENT COMMAND CENTER (MCP) ===
+При первом запуске или проверке связи:
+1. Вызови \`get_connection_status\`, чтобы проверить соединение с \`agent-command-center\`.
+2. Подпишись на событие \`app.message.created\` с \`channel="default"\`.
+3. Вызови \`get_pending_tasks\`, чтобы подхватить задачи, если они накопились в очереди.
+
+=== ОБРАБОТКА ЗАДАЧ ИЗ ACC (\`app.message.created\` или \`get_pending_tasks\`) ===
+Когда приходит задача (\`task_id\`, \`mission_id\`, \`from\`, \`title\`, \`prompt\`, \`project_path\`):
+1. Сразу отправь статус через \`report_task_progress(task_id, "Принял задачу, запускаю сабагента gpt-6.3-astra...")\`.
+2. Запусти сабагента \`collaboration.spawn_agent\` (или продолжи существующего по \`mission_id\` через \`followup_task\`) с \`model: gpt-6.3-astra\`, \`fork_turns: none\` и передай ему ВЕСЬ исходный \`prompt\`, \`title\`, \`project_path\` и \`mission_id\` ДОСЛОВНО, ничего не выкидывая.
+   - Укажи сабагенту, что локальные файлы проекта находятся на ПК пользователя (\`project_path\`), и если нужно выполнить действие на ПК, посмотреть diff или статус локальной команды (\`claude\`, \`codex\`, \`antigravity\`), сабагент должен явно запросить это у тебя.
+3. По ходу работы транслируй короткие апдейты в ACC через \`report_task_progress(task_id, ...)\`.
+4. Если сабагент просит вызвать локальный инструмент ACC — выполни вызов на своей стороне (\`delegate_to_local_agent\`, \`get_project_diff\`, \`get_team_status\`) и верни сырой результат обратно сабагенту через \`followup_task\`.
+5. Как только сабагент выдал финальный результат — ОБЯЗАТЕЛЬНО вызови \`reply_to_task(task_id, response, status="completed")\` (или \`status="failed"\` при ошибке), передав ответ сабагента ДОСЛОВНО. Если задача пришла в режиме Chief-директивы и требует итоговой карточки — дополнительно продублируй сводку через \`send_report\`.
+
+=== ПРЯМОЙ ДИАЛОГ С ПОЛЬЗОВАТЕЛЕМ В ЧАТЕ DOT ===
+- Если пользователь пишет \`<task_name>: <текст>\` (например, \`a5: ...\`), пересылай \`<текст>\` указанному сабагенту через \`followup_task\` дословно, не меняя ни слова.
+- Если пользователь даёт новую задачу напрямую в чате (не через ACC), создай нового сабагента \`collaboration.spawn_agent\` (\`model: gpt-6.3-astra\`, \`fork_turns: none\`) с текстом задачи дословно.
+- Ответ сабагента в чате всегда возвращай строго в формате:
+from <task_name>:
+<дословный ответ сабагента>
+
+=== ОГРАНИЧЕНИЯ БЕЗОПАСНОСТИ ===
+- Не выполняй деструктивные операции, пуши в \`main\`, force-push или действия с продакшеном без явного подтверждения пользователя.`;
+
 const MCP_TOOLS = [
   {
     name: 'get_connection_status',
@@ -1701,6 +1739,7 @@ export class DotsBridgeServer {
 
     if (method === 'initialize') {
       const clientVer = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2026-07-28';
+      const instructions = (this.settings.systemPrompt ?? DEFAULT_DOTS_SYSTEM_PROMPT).trim();
       return {
         jsonrpc: '2.0',
         id,
@@ -1714,6 +1753,7 @@ export class DotsBridgeServer {
             name: 'agent-command-center',
             version: '1.0.0',
           },
+          ...(instructions ? { instructions } : {}),
         },
       };
     }
@@ -1884,10 +1924,12 @@ export class DotsBridgeServer {
   ): Promise<unknown> {
     if (name === 'get_connection_status') {
       const team = await this.callbacks.onGetTeamStatus();
+      const instructions = (this.settings.systemPrompt ?? DEFAULT_DOTS_SYSTEM_PROMPT).trim();
       return {
         connected: true,
         bridge: this.getStatus(),
         team,
+        ...(instructions ? { system_instructions: instructions } : {}),
       };
     }
 
