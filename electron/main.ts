@@ -866,6 +866,44 @@ if (!gotLock) {
       onFocusMission: (missionId) => {
         showAndFocusWindow(missionId);
       },
+      onConfirmDotsConnection: async (info) => {
+        // The OAuth consent page is public (tunnel URL); only the person at this desktop may approve.
+        showAndFocusWindow();
+        if (!mainWindow || mainWindow.isDestroyed()) return false;
+        let redirectHost = info.redirectUri;
+        try {
+          redirectHost = new URL(info.redirectUri).host;
+        } catch {
+          return false;
+        }
+        const isOpenAiHost = /(^|\.)(chatgpt\.com|openai\.com)$/i.test(redirectHost);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 110_000);
+        try {
+          const { response } = await dialog.showMessageBox(mainWindow, {
+            type: 'warning',
+            title: 'Подключение OpenAI Dots',
+            message: `Разрешить подключение «${info.clientName.slice(0, 80)}»?`,
+            detail: [
+              `Адрес возврата: ${redirectHost}${isOpenAiHost ? '' : '  ⚠ это НЕ chatgpt.com / openai.com'}`,
+              `Права: ${info.scope.slice(0, 120)}`,
+              '',
+              'Подключённый клиент сможет запускать ваших локальных агентов (Claude, Codex, Antigravity) с доступом к файлам и командам.',
+              'Разрешайте, только если вы сами прямо сейчас подключаете ChatGPT. Если вы этого не делали — нажмите «Отклонить» и остановите туннель.',
+            ].join('\n'),
+            buttons: ['Отклонить', 'Разрешить'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            signal: controller.signal,
+          });
+          return response === 1;
+        } catch {
+          return false;
+        } finally {
+          clearTimeout(timer);
+        }
+      },
       onOpenTarget: async (target, opts) => {
         try {
           if (opts?.revealOnly) {

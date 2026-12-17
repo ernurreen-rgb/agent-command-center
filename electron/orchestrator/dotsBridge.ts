@@ -88,6 +88,45 @@ export interface DotsBridgeCallbacks {
     risks?: string[];
     nextSteps?: string[];
   }) => Promise<{ ok: boolean; reportId: string }>;
+  /**
+   * Ask the person at the desktop to approve a new OAuth connection. The consent web page is
+   * reachable by anyone who has the tunnel URL, so a click there must never be enough.
+   * Missing callback = always deny.
+   */
+  onConfirmConnection?: (info: {
+    clientName: string;
+    clientId: string;
+    redirectUri: string;
+    scope: string;
+  }) => Promise<boolean>;
+}
+
+/** Hard limits for unauthenticated endpoints reachable through the public tunnel. */
+const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
+const MAX_REGISTERED_CLIENTS = 50;
+const CONSENT_TIMEOUT_MS = 120_000;
+const CONSENT_COOLDOWN_MS = 15_000;
+
+/** Browser origins allowed to talk to the bridge (besides the bridge's own public/local origin). */
+const TRUSTED_BROWSER_ORIGINS = new Set([
+  'https://chatgpt.com',
+  'https://chat.openai.com',
+]);
+
+function isAllowedRedirectUri(uri: string): boolean {
+  try {
+    const u = new URL(uri);
+    if (u.protocol === 'https:') return true;
+    return u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1');
+  } catch {
+    return false;
+  }
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
 function base64UrlSha256(input: string): string {
@@ -347,6 +386,10 @@ export class DotsBridgeServer {
   private tunnelError?: string;
   private lastActivityAt?: string;
 
+  /** Only one desktop consent dialog at a time; short cooldown after a denial/timeout. */
+  private consentPending = false;
+  private consentCooldownUntil = 0;
+
   private tasks = new Map<string, DotsTaskRecord>();
   private waiters = new Map<
     string,
@@ -451,6 +494,9 @@ export class DotsBridgeServer {
     if (this.server) {
       try {
         this.server.close();
+        // close() only stops accepting new connections; drop keep-alive ones too,
+        // so a disabled bridge stops answering requests arriving via an open tunnel socket.
+        this.server.closeAllConnections();
       } catch {
         // ignore
       }
@@ -939,8 +985,46 @@ export class DotsBridgeServer {
     }
   }
 
-  private setCorsHeaders(res: http.ServerResponse): void {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+  /** True when the bridge is reachable from the internet (tunnel running or public URL set). */
+  private isPubliclyExposed(): boolean {
+    return Boolean(this.tunnelProc || this.tunnelUrl || (this.settings.publicUrl || '').trim());
+  }
+
+  /**
+   * Requests without an Origin header come from servers/CLIs (ChatGPT's backend, curl) and are
+   * allowed. Browser requests must come from ChatGPT, the bridge's own public origin (the consent
+   * form) or the local origin. This blocks drive-by requests from arbitrary websites and DNS
+   * rebinding (MCP spec: servers MUST validate the Origin header).
+   */
+  private isOriginAllowed(originHeader: string | undefined): boolean {
+    if (!originHeader) return true;
+    const origin = originHeader.trim().replace(/\/+$/, '').toLowerCase();
+    if (TRUSTED_BROWSER_ORIGINS.has(origin)) return true;
+    const own = [this.tunnelUrl, this.settings.publicUrl || '']
+      .map((u) => {
+        try {
+          return u.trim() ? new URL(u.trim()).origin.toLowerCase() : '';
+        } catch {
+          return '';
+        }
+      })
+      .filter(Boolean);
+    if (own.includes(origin)) return true;
+    if (this.runningPort > 0) {
+      return (
+        origin === `http://127.0.0.1:${this.runningPort}` ||
+        origin === `http://localhost:${this.runningPort}`
+      );
+    }
+    return false;
+  }
+
+  private setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (origin && this.isOriginAllowed(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version'
@@ -951,10 +1035,67 @@ export class DotsBridgeServer {
 
   private async readRequestBody(req: http.IncomingMessage): Promise<string> {
     const chunks: Buffer[] = [];
+    let total = 0;
     for await (const chunk of req) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_REQUEST_BODY_BYTES) {
+        throw new Error('Request body too large');
+      }
+      chunks.push(buf);
     }
     return Buffer.concat(chunks).toString('utf8');
+  }
+
+  /** Exact redirect_uri match against the client's registration (RFC 6749 §3.1.2, OAuth 2.1). */
+  private validateAuthorizeClient(
+    clientId: string,
+    redirectUri: string
+  ): { client: RegisteredClient } | { error: string } {
+    const client = this.state.clients.find((c) => c.clientId === clientId);
+    if (!client) return { error: 'Неизвестный client_id. Клиент должен сначала зарегистрироваться.' };
+    if (!redirectUri || !client.redirectUris.includes(redirectUri)) {
+      return { error: 'redirect_uri не совпадает с зарегистрированным для этого клиента.' };
+    }
+    if (!isAllowedRedirectUri(redirectUri)) {
+      return { error: 'redirect_uri должен быть https:// (или http://localhost).' };
+    }
+    return { client };
+  }
+
+  /** Confidential clients must present their secret (client_secret_post or client_secret_basic). */
+  private authenticateClient(
+    client: RegisteredClient | undefined,
+    params: Record<string, string>,
+    req: http.IncomingMessage
+  ): boolean {
+    if (!client) return false;
+    if (!client.clientSecret) return true; // public client: PKCE protects the code
+    let presented = params.client_secret || '';
+    const authHeader = String(req.headers.authorization || '');
+    if (!presented && authHeader.startsWith('Basic ')) {
+      try {
+        const decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
+        const sep = decoded.indexOf(':');
+        if (sep > 0 && decodeURIComponent(decoded.slice(0, sep)) === client.clientId) {
+          presented = decodeURIComponent(decoded.slice(sep + 1));
+        }
+      } catch {
+        return false;
+      }
+    }
+    return Boolean(presented) && safeEqual(presented, client.clientSecret);
+  }
+
+  private sendHtmlError(res: http.ServerResponse, status: number, message: string): void {
+    const esc = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(
+      `<!doctype html><html lang="ru"><head><meta charset="utf-8" /><title>Agent Command Center</title></head>` +
+        `<body style="font-family:-apple-system,Segoe UI,sans-serif;padding:40px;color:#1f1f1e">` +
+        `<h2 style="font-size:17px">Подключение отклонено</h2><p style="font-size:14px;color:#5c5b57">${esc(message)}</p></body></html>`
+    );
   }
 
   private sendJson(res: http.ServerResponse, status: number, data: unknown): void {
@@ -963,7 +1104,12 @@ export class DotsBridgeServer {
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    this.setCorsHeaders(res);
+    this.setCorsHeaders(req, res);
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (!this.isOriginAllowed(originHeader)) {
+      this.sendJson(res, 403, { error: 'forbidden_origin' });
+      return;
+    }
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -1030,8 +1176,23 @@ export class DotsBridgeServer {
         const redirectUris = Array.isArray(body.redirect_uris)
           ? body.redirect_uris.map(String)
           : [];
-        const clientName = String(body.client_name || 'OpenAI Dots / ChatGPT');
+        if (redirectUris.length === 0 || redirectUris.length > 10 || !redirectUris.every(isAllowedRedirectUri)) {
+          this.sendJson(res, 400, {
+            error: 'invalid_redirect_uri',
+            error_description: 'redirect_uris must be 1-10 https:// (or http://localhost) URLs',
+          });
+          return;
+        }
+        const clientName = String(body.client_name || 'OpenAI Dots / ChatGPT').slice(0, 100);
         const authMethod = String(body.token_endpoint_auth_method || 'none');
+
+        // Registration is unauthenticated: cap stored clients, evicting the oldest without tokens.
+        while (this.state.clients.length >= MAX_REGISTERED_CLIENTS) {
+          const idx = this.state.clients.findIndex(
+            (c) => !this.state.tokens.some((t) => t.clientId === c.clientId)
+          );
+          this.state.clients.splice(idx === -1 ? 0 : idx, 1);
+        }
 
         this.state.clients.push({
           clientId,
@@ -1065,18 +1226,27 @@ export class DotsBridgeServer {
           const codeChallengeMethod = reqUrl.searchParams.get('code_challenge_method') || 'S256';
           const scope = reqUrl.searchParams.get('scope') || 'mcp:tools mcp:events offline_access';
 
-          if (!redirectUri) {
-            this.sendJson(res, 400, { error: 'invalid_request', error_description: 'Missing redirect_uri' });
+          // Never redirect to an unvalidated redirect_uri: show the error here instead.
+          const checked = this.validateAuthorizeClient(clientId, redirectUri);
+          if ('error' in checked) {
+            this.sendHtmlError(res, 400, checked.error);
             return;
           }
-
-          const client = this.state.clients.find((c) => c.clientId === clientId);
-          const clientName = client?.clientName || 'OpenAI Dots / ChatGPT';
+          if (!codeChallenge || codeChallengeMethod !== 'S256') {
+            this.sendHtmlError(res, 400, 'Требуется PKCE (code_challenge_method=S256).');
+            return;
+          }
+          const clientName = checked.client.clientName || 'OpenAI Dots / ChatGPT';
 
           const esc = (s: string) =>
             s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'X-Frame-Options': 'DENY',
+            // No form-action: Chrome applies it to the post-submit redirect to the client's redirect_uri
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+          });
           res.end(`<!doctype html>
 <html lang="ru">
 <head>
@@ -1098,7 +1268,8 @@ export class DotsBridgeServer {
   <div class="card">
     <h1>Подключить к Agent Command Center?</h1>
     <p>Клиент <strong>${esc(clientName)}</strong> запрашивает доступ к MCP-инструментам и событиям твоего Agent Command Center (Claude, Codex, Antigravity).</p>
-    <div class="meta">Права: ${esc(scope)}</div>
+    <div class="meta">Права: ${esc(scope)}<br />Возврат на: ${esc(new URL(redirectUri).host)}</div>
+    <p>После нажатия «Разрешить» подтвердите подключение в окне Agent Command Center на своём компьютере.</p>
     <form method="POST" action="/oauth/authorize" class="actions">
       <input type="hidden" name="client_id" value="${esc(clientId)}" />
       <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}" />
@@ -1118,20 +1289,71 @@ export class DotsBridgeServer {
         if (req.method === 'POST') {
           const raw = await this.readRequestBody(req);
           const form = new URLSearchParams(raw);
-          const decision = form.get('decision') || 'approve';
+          const decision = form.get('decision') || '';
           const redirectUri = form.get('redirect_uri') || '';
           const state = form.get('state') || '';
-          const clientId = form.get('client_id') || 'chatgpt';
-          const codeChallenge = form.get('code_challenge') || undefined;
+          const clientId = form.get('client_id') || '';
+          const codeChallenge = form.get('code_challenge') || '';
           const codeChallengeMethod = form.get('code_challenge_method') || 'S256';
           const scope = form.get('scope') || 'mcp:tools mcp:events offline_access';
 
+          const checked = this.validateAuthorizeClient(clientId, redirectUri);
+          if ('error' in checked) {
+            this.sendHtmlError(res, 400, checked.error);
+            return;
+          }
+          if (!codeChallenge || codeChallengeMethod !== 'S256') {
+            this.sendHtmlError(res, 400, 'Требуется PKCE (code_challenge_method=S256).');
+            return;
+          }
+
           const target = new URL(redirectUri);
-          if (decision !== 'approve') {
+          const deny = () => {
             target.searchParams.set('error', 'access_denied');
             if (state) target.searchParams.set('state', state);
             res.writeHead(302, { Location: target.toString() });
             res.end();
+          };
+          if (decision !== 'approve') {
+            deny();
+            return;
+          }
+
+          // The web click is not enough: the person at the desktop must confirm in the app.
+          if (this.consentPending || Date.now() < this.consentCooldownUntil) {
+            this.sendHtmlError(
+              res,
+              429,
+              'Уже ожидается подтверждение другого подключения или недавно был отказ. Попробуйте через минуту.'
+            );
+            return;
+          }
+          this.consentPending = true;
+          let approvedOnDesktop = false;
+          let consentTimer: NodeJS.Timeout | undefined;
+          try {
+            approvedOnDesktop = this.callbacks.onConfirmConnection
+              ? await Promise.race([
+                  this.callbacks.onConfirmConnection({
+                    clientName: checked.client.clientName,
+                    clientId,
+                    redirectUri,
+                    scope,
+                  }),
+                  new Promise<boolean>((resolve) => {
+                    consentTimer = setTimeout(() => resolve(false), CONSENT_TIMEOUT_MS);
+                  }),
+                ])
+              : false;
+          } catch {
+            approvedOnDesktop = false;
+          } finally {
+            if (consentTimer) clearTimeout(consentTimer);
+            this.consentPending = false;
+          }
+          if (!approvedOnDesktop) {
+            this.consentCooldownUntil = Date.now() + CONSENT_COOLDOWN_MS;
+            deny();
             return;
           }
 
@@ -1171,19 +1393,29 @@ export class DotsBridgeServer {
         if (grantType === 'authorization_code') {
           const code = params.code || '';
           const rec = this.authCodes.get(code);
+          // Codes are single-use: burn on any redemption attempt (also stops brute-forcing PKCE)
+          this.authCodes.delete(code);
           if (!rec || rec.expiresAt < Date.now()) {
             this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'Invalid or expired code' });
             return;
           }
-          if (rec.codeChallenge) {
-            const verifier = params.code_verifier || '';
-            const computed = base64UrlSha256(verifier);
-            if (computed !== rec.codeChallenge) {
-              this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE verification failed' });
-              return;
-            }
+          if (
+            (params.client_id && params.client_id !== rec.clientId) ||
+            (params.redirect_uri && params.redirect_uri !== rec.redirectUri)
+          ) {
+            this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'Code was issued to another client' });
+            return;
           }
-          this.authCodes.delete(code);
+          const codeClient = this.state.clients.find((c) => c.clientId === rec.clientId);
+          if (!this.authenticateClient(codeClient, params, req)) {
+            this.sendJson(res, 401, { error: 'invalid_client' });
+            return;
+          }
+          const verifier = params.code_verifier || '';
+          if (!rec.codeChallenge || !verifier || !safeEqual(base64UrlSha256(verifier), rec.codeChallenge)) {
+            this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'PKCE verification failed' });
+            return;
+          }
 
           const accessToken = `acc_at_${crypto.randomBytes(24).toString('hex')}`;
           const refreshToken = `acc_rt_${crypto.randomBytes(24).toString('hex')}`;
@@ -1215,6 +1447,15 @@ export class DotsBridgeServer {
           const existing = this.state.tokens.find((t) => t.refreshToken === rt);
           if (!existing) {
             this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'Unknown refresh_token' });
+            return;
+          }
+          if (params.client_id && params.client_id !== existing.clientId) {
+            this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'refresh_token belongs to another client' });
+            return;
+          }
+          const refreshClient = this.state.clients.find((c) => c.clientId === existing.clientId);
+          if (refreshClient && !this.authenticateClient(refreshClient, params, req)) {
+            this.sendJson(res, 401, { error: 'invalid_client' });
             return;
           }
           const accessToken = `acc_at_${crypto.randomBytes(24).toString('hex')}`;
@@ -1255,7 +1496,9 @@ export class DotsBridgeServer {
 
       // Streamable HTTP MCP endpoint (/mcp)
       if (pathname === '/mcp') {
-        if (this.settings.requireOAuth) {
+        // OAuth can only be switched off for purely local use: once a tunnel or public URL is
+        // active, anyone with the address could otherwise run local agents.
+        if (this.settings.requireOAuth || this.isPubliclyExposed()) {
           const authHeader = String(req.headers.authorization || '');
           const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
           const valid = bearer

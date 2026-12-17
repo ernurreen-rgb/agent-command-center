@@ -60,6 +60,13 @@ export interface EngineCallbacks {
     target: string,
     opts?: { revealOnly?: boolean }
   ) => Promise<{ ok: boolean; message: string }>;
+  /** Desktop confirmation for a new OpenAI Dots OAuth connection; resolve false to deny. */
+  onConfirmDotsConnection?: (info: {
+    clientName: string;
+    clientId: string;
+    redirectUri: string;
+    scope: string;
+  }) => Promise<boolean>;
 }
 
 const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
@@ -186,6 +193,9 @@ export class OrchestratorEngine {
           ...payload,
         });
       },
+      // No desktop UI available → deny (fail closed)
+      onConfirmConnection: async (info) =>
+        (await this.callbacks.onConfirmDotsConnection?.(info)) ?? false,
     });
 
     this.bridge = new LocalBridgeServer({
