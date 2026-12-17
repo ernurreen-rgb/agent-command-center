@@ -202,11 +202,29 @@ function normalizeNgrokDomain(raw: string | undefined): string {
 }
 
 function hasNgrokAuthtoken(): boolean {
+  const localApp = process.env.LOCALAPPDATA || '';
   const candidates = [
-    path.join(process.env.LOCALAPPDATA || '', 'ngrok', 'ngrok.yml'),
+    path.join(localApp, 'ngrok', 'ngrok.yml'),
+    path.join(process.env.APPDATA || '', 'ngrok', 'ngrok.yml'),
     path.join(os.homedir(), '.config', 'ngrok', 'ngrok.yml'),
     path.join(os.homedir(), '.ngrok2', 'ngrok.yml'),
   ];
+  // Windows MSIX ngrok stores its virtualized config under %LOCALAPPDATA%\Packages\ngrok.*\LocalCache\Local\ngrok\ngrok.yml
+  if (process.platform === 'win32' && localApp) {
+    try {
+      const pkgRoot = path.join(localApp, 'Packages');
+      if (fs.existsSync(pkgRoot)) {
+        for (const entry of fs.readdirSync(pkgRoot)) {
+          if (entry.toLowerCase().includes('ngrok')) {
+            candidates.push(path.join(pkgRoot, entry, 'LocalCache', 'Local', 'ngrok', 'ngrok.yml'));
+            candidates.push(path.join(pkgRoot, entry, 'LocalCache', 'Roaming', 'ngrok', 'ngrok.yml'));
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
   for (const file of candidates) {
     try {
       if (file && fs.existsSync(file)) {
@@ -710,7 +728,9 @@ export class DotsBridgeServer {
     const ngrokExe = findTunnelExecutable('ngrok');
     const cfExe = findTunnelExecutable('cloudflared');
     const sshExe = findTunnelExecutable('ssh');
-    const ngrokReady = Boolean(ngrokExe && hasNgrokAuthtoken());
+    const ngrokReady = Boolean(
+      ngrokExe && (hasNgrokAuthtoken() || Boolean(normalizeNgrokDomain(this.settings.ngrokDomain)))
+    );
     const choice: 'ngrok' | 'cloudflared' | 'ssh' | null =
       preferred === 'ssh'
         ? sshExe
