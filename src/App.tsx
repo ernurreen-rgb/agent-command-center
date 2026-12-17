@@ -1,0 +1,868 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2 } from 'lucide-react';
+import {
+  AGENT_META,
+  type AgentAuthQuota,
+  type AgentId,
+  type AgentMessage,
+  type AppSettings,
+  type ApprovalRequest,
+  type AttachmentItem,
+  type CliStatus,
+  type DirectiveItem,
+  type EffortLevel,
+  type Mission,
+  type OrchestratorSnapshot,
+  type ProjectContext,
+  type ReportItem,
+  type ThemeMode,
+  type WorkspaceMode,
+} from './types';
+import { TopBar, type AgentScopeMode, type FeedFilter } from './components/TopBar';
+import { MissionsSidebar } from './components/MissionsSidebar';
+import { ReportCard } from './components/ReportCard';
+import { ApprovalCard } from './components/ApprovalCard';
+import { AgentMessageCard } from './components/AgentMessageCard';
+import {
+  DirectiveComposer,
+  type ComposerTarget,
+  type QuotaWarningInfo,
+} from './components/DirectiveComposer';
+import { LiveActivityStrip } from './components/LiveActivityStrip';
+import { TeamDrawer } from './components/TeamDrawer';
+import { DiffModal } from './components/DiffModal';
+import { SettingsModal } from './components/SettingsModal';
+import { QuotaModal } from './components/QuotaModal';
+import {
+  ProjectContextModal,
+  type ProjectContextTab,
+} from './components/ProjectContextModal';
+import { AttachmentThumb, ImageLightbox } from './components/AttachmentPreview';
+import { formatStopwatch } from './utils/format';
+
+type TimelineEntry =
+  | {
+      kind: 'directive';
+      createdAt: string;
+      from: 'user';
+      to: AgentId;
+      item: DirectiveItem;
+    }
+  | {
+      kind: 'agent_message';
+      createdAt: string;
+      from: AgentId;
+      to: AgentId | 'user';
+      item: AgentMessage;
+    }
+  | {
+      kind: 'report';
+      createdAt: string;
+      from: AgentId;
+      to: 'user';
+      item: ReportItem;
+    }
+  | {
+      kind: 'approval';
+      createdAt: string;
+      from: AgentId;
+      to: 'user';
+      item: ApprovalRequest;
+    };
+
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+
+function normalizeProjectKeyClient(projectPath: string): string {
+  if (!projectPath) return '';
+  return projectPath.trim().replace(/[\\/]+$/, '').toLowerCase();
+}
+
+function getAgentQuotaUsage(auth?: AgentAuthQuota): {
+  maxUsedPct: number;
+  label?: string;
+  resetsAt?: string;
+} {
+  if (!auth || !auth.quotas || auth.quotas.length === 0) {
+    return { maxUsedPct: 0 };
+  }
+  const buckets =
+    auth.agent === 'antigravity'
+      ? auth.quotas.filter((q) => q.group.toLowerCase().includes('gemini'))
+      : auth.quotas;
+  const pool = buckets.length > 0 ? buckets : auth.quotas;
+  let maxUsedPct = 0;
+  let label: string | undefined;
+  let resetsAt: string | undefined;
+  for (const q of pool) {
+    const used = Math.max(0, Math.min(100, 100 - q.percentRemaining));
+    if (used >= maxUsedPct) {
+      maxUsedPct = used;
+      label = q.label;
+      resetsAt = q.resetsAt;
+    }
+  }
+  return { maxUsedPct, label, resetsAt };
+}
+
+function computeQuotaWarning(
+  targetAgent: AgentId,
+  authQuotas: Record<AgentId, AgentAuthQuota>,
+  cliStatuses: Record<AgentId, CliStatus>,
+  threshold: number
+): QuotaWarningInfo | null {
+  const usage = getAgentQuotaUsage(authQuotas?.[targetAgent]);
+  if (usage.maxUsedPct < threshold) return null;
+
+  const fallback = AGENTS.filter(
+    (a) =>
+      a !== targetAgent &&
+      cliStatuses[a]?.installed &&
+      authQuotas?.[a]?.loggedIn !== false
+  )
+    .map((a) => ({ agent: a, used: getAgentQuotaUsage(authQuotas?.[a]).maxUsedPct }))
+    .filter((c) => c.used < threshold)
+    .sort((a, b) => a.used - b.used)[0]?.agent;
+
+  return {
+    agent: targetAgent,
+    usedPct: usage.maxUsedPct,
+    bucketLabel: usage.label,
+    resetsAt: usage.resetsAt,
+    fallbackAgent: fallback,
+  };
+}
+
+function resolveInterAgentMessages(mission: Mission): AgentMessage[] {
+  if (mission.messages && mission.messages.length > 0) {
+    return mission.messages;
+  }
+
+  const synthesized: AgentMessage[] = [];
+  for (const run of mission.runs) {
+    if (run.isChief) continue;
+    const chief = mission.chiefAgent;
+    synthesized.push({
+      id: `syn_del_${run.id}`,
+      missionId: mission.id,
+      createdAt: run.startedAt,
+      from: chief,
+      to: run.agent,
+      kind: 'delegation',
+      title: run.taskTitle,
+      body: run.prompt,
+      runId: run.id,
+      status: run.status,
+      usage: run.usage,
+    });
+    if (run.finishedAt || run.outputText || run.errorText) {
+      synthesized.push({
+        id: `syn_rep_${run.id}`,
+        missionId: mission.id,
+        createdAt: run.finishedAt || run.startedAt,
+        from: run.agent,
+        to: chief,
+        kind: 'reply',
+        title: run.taskTitle,
+        body:
+          run.outputText ||
+          run.errorText ||
+          'Задача завершена без текстового комментария.',
+        runId: run.id,
+        status: run.status,
+        usage: run.usage,
+      });
+    }
+  }
+  return synthesized;
+}
+
+function matchesModelFilter(
+  entry: TimelineEntry,
+  filter: FeedFilter,
+  scopeMode: AgentScopeMode
+): boolean {
+  if (filter === 'all') return true;
+  if (scopeMode === 'sent_only') {
+    return entry.from === filter;
+  }
+  return entry.from === filter || entry.to === filter;
+}
+
+export default function App() {
+  const [snapshot, setSnapshot] = useState<OrchestratorSnapshot | null>(null);
+  const [selectedMissionId, setSelectedMissionId] = useState<string | null>(null);
+  const [feedFilter, setFeedFilter] = useState<FeedFilter>('all');
+  const [agentScopeMode, setAgentScopeMode] = useState<AgentScopeMode>('involved');
+  const [composerTarget, setComposerTarget] = useState<ComposerTarget>('chief');
+  const [focusedRunId, setFocusedRunId] = useState<string | null>(null);
+  const [directiveText, setDirectiveText] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<AttachmentItem[]>([]);
+  const [lightboxAttachment, setLightboxAttachment] = useState<AttachmentItem | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [teamDrawerOpen, setTeamDrawerOpen] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [quotaModalOpen, setQuotaModalOpen] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [projectContextTab, setProjectContextTab] = useState<ProjectContextTab | null>(null);
+  const [liveStreams, setLiveStreams] = useState<Record<string, string[]>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const feedEndRef = useRef<HTMLDivElement | null>(null);
+
+  const theme: ThemeMode = snapshot?.settings.theme ?? 'light';
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+  }, [theme]);
+
+  const anyAgentWorking = useMemo(() => {
+    if (!snapshot) return false;
+    return AGENTS.some((a) => snapshot.liveAgents[a]?.state === 'working');
+  }, [snapshot]);
+
+  useEffect(() => {
+    if (!anyAgentWorking) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [anyAgentWorking]);
+
+  useEffect(() => {
+    void window.commandCenter.getSnapshot().then((snap) => {
+      setSnapshot(snap);
+      const firstActive = snap.missions.find((m) => !m.archived) ?? snap.missions[0];
+      if (firstActive) {
+        setSelectedMissionId((prev) => prev ?? firstActive.id);
+      }
+    });
+
+    const unsubSnap = window.commandCenter.onSnapshot((snap) => {
+      setSnapshot(snap);
+      setSelectedMissionId((prev) => {
+        if (prev && snap.missions.some((m) => m.id === prev)) return prev;
+        const firstActive = snap.missions.find((m) => !m.archived) ?? snap.missions[0];
+        return firstActive?.id ?? null;
+      });
+    });
+
+    const unsubStream = window.commandCenter.onStream((ev) => {
+      setLiveStreams((prev) => {
+        const existing = prev[ev.runId] ?? [];
+        const next = [...existing, ev.line];
+        if (next.length > 300) next.splice(0, next.length - 300);
+        return { ...prev, [ev.runId]: next };
+      });
+    });
+
+    const unsubFocus = window.commandCenter.onFocusMission((mid) => {
+      setSelectedMissionId(mid);
+    });
+
+    return () => {
+      unsubSnap();
+      unsubStream();
+      unsubFocus();
+    };
+  }, []);
+
+  const activeMission = useMemo(() => {
+    if (!snapshot || !selectedMissionId) return null;
+    return snapshot.missions.find((m) => m.id === selectedMissionId) ?? null;
+  }, [snapshot, selectedMissionId]);
+
+  const fullTimeline = useMemo<TimelineEntry[]>(() => {
+    if (!activeMission) return [];
+    const interAgentMsgs = resolveInterAgentMessages(activeMission);
+    const items: TimelineEntry[] = [
+      ...activeMission.directives.map((d) => ({
+        kind: 'directive' as const,
+        createdAt: d.createdAt,
+        from: 'user' as const,
+        to: d.isDirect && d.targetAgent ? d.targetAgent : d.chiefAgent,
+        item: d,
+      })),
+      ...interAgentMsgs.map((msg) => ({
+        kind: 'agent_message' as const,
+        createdAt: msg.createdAt,
+        from: msg.from,
+        to: msg.to,
+        item: msg,
+      })),
+      ...activeMission.reports.map((r) => ({
+        kind: 'report' as const,
+        createdAt: r.createdAt,
+        from: r.author,
+        to: 'user' as const,
+        item: r,
+      })),
+      ...activeMission.approvals.map((a) => ({
+        kind: 'approval' as const,
+        createdAt: a.createdAt,
+        from: a.author,
+        to: 'user' as const,
+        item: a,
+      })),
+    ];
+    items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return items;
+  }, [activeMission]);
+
+  const filteredTimeline = useMemo(() => {
+    return fullTimeline.filter((entry) =>
+      matchesModelFilter(entry, feedFilter, agentScopeMode)
+    );
+  }, [fullTimeline, feedFilter, agentScopeMode]);
+
+  const filterCounts = useMemo(() => {
+    const counts: Record<FeedFilter, number> = {
+      all: fullTimeline.length,
+      claude: 0,
+      codex: 0,
+      antigravity: 0,
+    };
+    for (const agent of AGENTS) {
+      counts[agent] = fullTimeline.filter((e) =>
+        matchesModelFilter(e, agent, agentScopeMode)
+      ).length;
+    }
+    return counts;
+  }, [fullTimeline, agentScopeMode]);
+
+  const runningRuns = useMemo(() => {
+    if (!activeMission) return [];
+    return activeMission.runs.filter((r) => r.status === 'running');
+  }, [activeMission]);
+
+  const activeRunningStartedAt = useMemo(() => {
+    if (runningRuns.length === 0) return undefined;
+    return runningRuns[0].startedAt;
+  }, [runningRuns]);
+
+  useEffect(() => {
+    feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [filteredTimeline.length, activeMission?.status, feedFilter]);
+
+  if (!snapshot) {
+    return (
+      <div className="h-screen bg-white dark:bg-[#1F1E1D] text-[#7A7974] flex items-center justify-center gap-2 text-sm">
+        <Loader2 className="w-4 h-4 animate-spin" />
+        <span>Запуск…</span>
+      </div>
+    );
+  }
+
+  const settings = snapshot.settings;
+  const activeChief: AgentId = settings.chiefAgent;
+  const activeMode: WorkspaceMode =
+    activeMission && activeMission.directives.length > 0
+      ? activeMission.workspaceMode
+      : settings.workspaceMode;
+  const activeProjectPath = activeMission?.projectPath || settings.projectPath;
+  const isMissionRunning =
+    activeMission?.status === 'running' || activeMission?.status === 'waiting_approval';
+
+  const effectiveTargetAgent: AgentId =
+    composerTarget === 'chief' ? activeChief : composerTarget;
+
+  // Lookup shared instructions & memory for current project folder
+  const activeProjectContext: ProjectContext | undefined = (() => {
+    const key = normalizeProjectKeyClient(activeProjectPath);
+    if (!key || !snapshot.projectContexts) return undefined;
+    for (const [k, val] of Object.entries(snapshot.projectContexts)) {
+      if (normalizeProjectKeyClient(k) === key) return val;
+    }
+    return undefined;
+  })();
+
+  const quotaWarning = computeQuotaWarning(
+    effectiveTargetAgent,
+    snapshot.authQuotas,
+    snapshot.cliStatuses,
+    settings.quotaWarningThreshold ?? 90
+  );
+
+  const handleSelectChief = (agent: AgentId) => {
+    void window.commandCenter.updateSettings({ chiefAgent: agent });
+  };
+
+  const handleSelectMode = (mode: WorkspaceMode) => {
+    void window.commandCenter.updateSettings({ workspaceMode: mode });
+  };
+
+  const handleToggleTheme = () => {
+    void window.commandCenter.updateSettings({
+      theme: theme === 'light' ? 'dark' : 'light',
+    });
+  };
+
+  const handleSelectFeedFilter = (filter: FeedFilter) => {
+    setFeedFilter(filter);
+    if (filter === 'all' || filter === activeChief) {
+      setComposerTarget('chief');
+    } else if (snapshot.cliStatuses[filter]?.installed) {
+      setComposerTarget(filter);
+    }
+  };
+
+  const handleCreateMission = async () => {
+    const m = await window.commandCenter.createMission({
+      projectPath: settings.projectPath,
+      chiefAgent: settings.chiefAgent,
+      workspaceMode: settings.workspaceMode,
+    });
+    setSelectedMissionId(m.id);
+    setFeedFilter('all');
+    setComposerTarget('chief');
+    setErrorBanner(null);
+  };
+
+  const handleUpdateMission = (
+    id: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean }
+  ) => {
+    void window.commandCenter.updateMission(id, patch);
+  };
+
+  const handleDeleteMission = async (id: string) => {
+    await window.commandCenter.deleteMission(id, true);
+    if (selectedMissionId === id) {
+      setSelectedMissionId(null);
+    }
+  };
+
+  const handleOpenFile = async (filePath: string) => {
+    const res = await window.commandCenter.openProjectFile(activeMission?.id, filePath);
+    if (!res.ok) {
+      setErrorBanner(res.error || `Не удалось открыть файл: ${filePath}`);
+    }
+  };
+
+  const handleApplyQuotaFallback = (fallbackAgent: AgentId) => {
+    if (composerTarget === 'chief') {
+      void window.commandCenter.updateSettings({ chiefAgent: fallbackAgent });
+    } else {
+      setComposerTarget(fallbackAgent);
+    }
+  };
+
+  const handleSendDirective = async (overrideText?: string, forceChief = false) => {
+    const text = (overrideText ?? directiveText).trim();
+    const attachmentsToSend = overrideText ? [] : pendingAttachments;
+    if (!text && attachmentsToSend.length === 0) return;
+    setErrorBanner(null);
+    if (!overrideText) {
+      setDirectiveText('');
+      setPendingAttachments([]);
+    }
+
+    const useDirect = !forceChief && composerTarget !== 'chief';
+
+    // If current mission is already running, push to its automatic execution queue!
+    if (isMissionRunning && activeMission) {
+      const res = await window.commandCenter.enqueueMessage({
+        missionId: activeMission.id,
+        text,
+        target: useDirect ? (composerTarget as AgentId) : 'chief',
+        chiefAgent: settings.chiefAgent,
+        attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+      });
+      if (!res.ok) {
+        setErrorBanner(res.error || 'Не удалось добавить в очередь.');
+        if (!overrideText) {
+          setDirectiveText(text);
+          setPendingAttachments(attachmentsToSend);
+        }
+      }
+      return;
+    }
+
+    const res = useDirect
+      ? await window.commandCenter.sendDirectMessage({
+          missionId: activeMission?.id,
+          targetAgent: composerTarget as AgentId,
+          text,
+          workspaceMode: settings.workspaceMode,
+          projectPath: activeMission?.projectPath || settings.projectPath,
+          attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+        })
+      : await window.commandCenter.sendDirective({
+          missionId: activeMission?.id,
+          text,
+          chiefAgent: settings.chiefAgent,
+          workspaceMode: settings.workspaceMode,
+          projectPath: activeMission?.projectPath || settings.projectPath,
+          attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+        });
+
+    if (!res.ok) {
+      setErrorBanner(res.error || 'Не удалось отправить сообщение.');
+      if (!overrideText) {
+        setDirectiveText(text);
+        setPendingAttachments(attachmentsToSend);
+      }
+    } else if (res.missionId) {
+      setSelectedMissionId(res.missionId);
+    }
+  };
+
+  const handleResolveApproval = (approvalId: string, option: string, comment: string) => {
+    void window.commandCenter.resolveApproval(approvalId, option, comment);
+  };
+
+  const handleUpdateSettings = (patch: Partial<AppSettings>) => {
+    void window.commandCenter.updateSettings(patch);
+  };
+
+  const handleChangeAgentModel = (agent: AgentId, model: string) => {
+    void window.commandCenter.updateSettings({
+      agents: {
+        ...settings.agents,
+        [agent]: { ...settings.agents[agent], model },
+      },
+    });
+  };
+
+  const handleChangeAgentEffort = (agent: AgentId, effort: EffortLevel) => {
+    void window.commandCenter.updateSettings({
+      agents: {
+        ...settings.agents,
+        [agent]: { ...settings.agents[agent], effort },
+      },
+    });
+  };
+
+  const handleToggleAgentEnabled = (agent: AgentId, enabled: boolean) => {
+    void window.commandCenter.updateSettings({
+      agents: {
+        ...settings.agents,
+        [agent]: { ...settings.agents[agent], enabled },
+      },
+    });
+  };
+
+  const handleInspectRun = (runId: string) => {
+    setFocusedRunId(runId);
+    setTeamDrawerOpen(true);
+  };
+
+  const liveElapsed = activeRunningStartedAt
+    ? formatStopwatch(activeRunningStartedAt, nowMs)
+    : undefined;
+
+  return (
+    <div className="h-screen flex bg-white dark:bg-[#1F1E1D] text-[#1F1F1E] dark:text-[#ECEBE4] overflow-hidden">
+      {/* Left Sidebar (#F7F7F5 — exact Claude Code Desktop structure) */}
+      <MissionsSidebar
+        missions={snapshot.missions}
+        selectedMissionId={selectedMissionId}
+        activeProjectPath={activeProjectPath}
+        activeChief={activeChief}
+        cliStatuses={snapshot.cliStatuses}
+        authQuotas={snapshot.authQuotas}
+        theme={theme}
+        onSelectMission={(id) => {
+          setSelectedMissionId(id);
+          setErrorBanner(null);
+        }}
+        onCreateMission={() => void handleCreateMission()}
+        onUpdateMission={handleUpdateMission}
+        onDeleteMission={(id) => void handleDeleteMission(id)}
+        onPickFolder={() => void window.commandCenter.pickFolder()}
+        onOpenQuotas={() => setQuotaModalOpen(true)}
+        onRefreshQuotas={async () => {
+          await window.commandCenter.refreshQuotas();
+        }}
+        onToggleTheme={handleToggleTheme}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      {/* Center + Right area */}
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        <TopBar
+          missionTitle={activeMission?.title}
+          missionPinned={activeMission?.pinned}
+          hasMission={Boolean(activeMission)}
+          feedFilter={feedFilter}
+          filterCounts={filterCounts}
+          agentScopeMode={agentScopeMode}
+          teamDrawerOpen={teamDrawerOpen}
+          onRenameMission={
+            activeMission
+              ? (title) => handleUpdateMission(activeMission.id, { title })
+              : undefined
+          }
+          onSelectFeedFilter={handleSelectFeedFilter}
+          onSelectAgentScopeMode={setAgentScopeMode}
+          onToggleTeamDrawer={() => setTeamDrawerOpen((v) => !v)}
+        />
+
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          {/* Pure White Conversation Column */}
+          <main className="flex-1 flex flex-col min-w-0 bg-white dark:bg-[#1F1E1D]">
+            {errorBanner && (
+              <div className="max-w-[700px] w-full mx-auto px-6 pt-3">
+                <div className="px-3.5 py-2 rounded-lg bg-[#FDF6F3] dark:bg-[#2F2420] border border-[#F2DCD2] dark:border-[#4A322A] text-xs text-[#7A3E2A] dark:text-[#E5B8A8] flex items-center justify-between">
+                  <span>{errorBanner}</span>
+                  <button
+                    onClick={() => setErrorBanner(null)}
+                    className="ml-3 opacity-70 hover:opacity-100 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Feed */}
+            <div className="flex-1 overflow-y-auto px-6 py-6">
+              {fullTimeline.length === 0 ? (
+                <div className="h-full max-w-[540px] mx-auto flex flex-col items-center justify-center text-center space-y-3">
+                  <h1 className="text-[22px] font-medium tracking-tight text-[#1F1F1E] dark:text-[#F2F1EC]">
+                    Над чем поработаем?
+                  </h1>
+                  <p className="text-[13.5px] text-[#7A7974] dark:text-[#96958D] leading-relaxed">
+                    Главный оркестратор —{' '}
+                    <span className="text-[#1F1F1E] dark:text-[#ECEBE4] font-medium">
+                      {AGENT_META[activeChief].label}
+                    </span>
+                    . Он координирует команду и присылает отчёты сюда; при желании можно
+                    переключить Главного в правой панели или написать любой модели напрямую.
+                  </p>
+                </div>
+              ) : filteredTimeline.length === 0 ? (
+                <div className="h-full max-w-md mx-auto flex flex-col items-center justify-center text-center space-y-2 text-[13px] text-[#8A8983]">
+                  <div>
+                    У {feedFilter !== 'all' ? AGENT_META[feedFilter].label : ''} пока нет
+                    сообщений в этой сессии.
+                  </div>
+                  <button
+                    onClick={() => handleSelectFeedFilter('all')}
+                    className="text-[#C66547] hover:underline cursor-pointer"
+                  >
+                    Показать всю переписку
+                  </button>
+                </div>
+              ) : (
+                <div className="max-w-[700px] mx-auto space-y-6">
+                  {filteredTimeline.map((entry) => {
+                    if (entry.kind === 'directive') {
+                      const d = entry.item;
+                      const recipient =
+                        d.isDirect && d.targetAgent ? d.targetAgent : d.chiefAgent;
+                      return (
+                        <div key={d.id} className="flex flex-col items-end gap-1.5">
+                          {d.attachments && d.attachments.length > 0 && (
+                            <div className="flex flex-wrap justify-end gap-1.5 max-w-[82%]">
+                              {d.attachments.map((att) => (
+                                <AttachmentThumb
+                                  key={att.id}
+                                  attachment={att}
+                                  size="md"
+                                  onOpen={setLightboxAttachment}
+                                />
+                              ))}
+                            </div>
+                          )}
+                          <div className="max-w-[82%] rounded-2xl bg-[#F2F1ED] dark:bg-[#2C2B29] px-4 py-2.5 text-[14px] text-[#1F1F1E] dark:text-[#ECEBE4] whitespace-pre-wrap leading-relaxed">
+                            {d.text}
+                          </div>
+                          {d.isDirect && (
+                            <span className="text-[11px] text-[#8A8983] pr-1">
+                              напрямую → {AGENT_META[recipient].label}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    if (entry.kind === 'agent_message') {
+                      return (
+                        <AgentMessageCard
+                          key={entry.item.id}
+                          message={entry.item}
+                          chiefAgent={activeMission?.chiefAgent ?? activeChief}
+                          onInspectRun={handleInspectRun}
+                          onOpenFile={(f) => void handleOpenFile(f)}
+                        />
+                      );
+                    }
+
+                    if (entry.kind === 'approval') {
+                      return (
+                        <ApprovalCard
+                          key={entry.item.id}
+                          approval={entry.item}
+                          onResolve={handleResolveApproval}
+                        />
+                      );
+                    }
+
+                    return (
+                      <ReportCard
+                        key={entry.item.id}
+                        report={entry.item}
+                        onOpenDiff={() => setDiffOpen(true)}
+                        onOpenFile={(f) => void handleOpenFile(f)}
+                        onQuickDirective={(nextText) => void handleSendDirective(nextText, true)}
+                      />
+                    );
+                  })}
+
+                  {activeMission?.status === 'running' && (
+                    <LiveActivityStrip
+                      runningRuns={runningRuns}
+                      liveStreams={liveStreams}
+                      nowMs={nowMs}
+                      onInspectRun={handleInspectRun}
+                      onAbortRun={(runId) => void window.commandCenter.abortRun(runId)}
+                    />
+                  )}
+
+                  <div ref={feedEndRef} />
+                </div>
+              )}
+            </div>
+
+            <DirectiveComposer
+              value={directiveText}
+              onChange={setDirectiveText}
+              attachments={pendingAttachments}
+              onAddAttachments={(items) =>
+                setPendingAttachments((prev) => [...prev, ...items])
+              }
+              onRemoveAttachment={(id) =>
+                setPendingAttachments((prev) => prev.filter((x) => x.id !== id))
+              }
+              onPreviewAttachment={setLightboxAttachment}
+              onSend={() => void handleSendDirective()}
+              onAbort={() => {
+                if (activeMission) void window.commandCenter.abortMission(activeMission.id);
+              }}
+              isRunning={isMissionRunning}
+              elapsedLabel={liveElapsed}
+              queuedMessages={activeMission?.queue ?? []}
+              onRemoveQueued={(queueId) => {
+                if (activeMission) {
+                  void window.commandCenter.removeQueuedMessage(activeMission.id, queueId);
+                }
+              }}
+              onSendQueuedNow={(queueId) => {
+                if (activeMission) {
+                  void window.commandCenter.sendQueuedNow(activeMission.id, queueId);
+                }
+              }}
+              quotaWarning={quotaWarning}
+              onApplyQuotaFallback={handleApplyQuotaFallback}
+              activeProjectPath={activeProjectPath}
+              chiefAgent={activeChief}
+              composerTarget={composerTarget}
+              onChangeComposerTarget={setComposerTarget}
+              onPickFolder={() => void window.commandCenter.pickFolder()}
+              onSelectWorkspaceMode={handleSelectMode}
+              cliStatuses={snapshot.cliStatuses}
+              selectedModel={settings.agents[effectiveTargetAgent]?.model || ''}
+              availableModelsForTarget={snapshot.availableModels?.[effectiveTargetAgent] ?? []}
+              onChangeTargetModel={(model) => handleChangeAgentModel(effectiveTargetAgent, model)}
+              selectedEffort={settings.agents[effectiveTargetAgent]?.effort || ''}
+              onChangeTargetEffort={(effort) => handleChangeAgentEffort(effectiveTargetAgent, effort)}
+              workspaceMode={activeMode}
+              targetInstalled={Boolean(snapshot.cliStatuses[effectiveTargetAgent]?.installed)}
+              showSuggestions={fullTimeline.length === 0}
+            />
+          </main>
+
+          {/* Right Flat Inspector Panel (exact Claude Code Desktop right sidebar) */}
+          {teamDrawerOpen && (
+            <TeamDrawer
+              mission={activeMission}
+              settings={settings}
+              projectContext={activeProjectContext}
+              cliStatuses={snapshot.cliStatuses}
+              availableModels={
+                snapshot.availableModels ?? { claude: [], codex: [], antigravity: [] }
+              }
+              authQuotas={snapshot.authQuotas}
+              liveAgents={snapshot.liveAgents}
+              liveStreams={liveStreams}
+              focusedRunId={focusedRunId}
+              nowMs={nowMs}
+              onPickFolder={() => void window.commandCenter.pickFolder()}
+              onOpenProjectContext={(tab) => setProjectContextTab(tab)}
+              onSelectChief={handleSelectChief}
+              onSelectWorkspaceMode={handleSelectMode}
+              onChangeModel={handleChangeAgentModel}
+              onChangeEffort={handleChangeAgentEffort}
+              onToggleEnabled={handleToggleAgentEnabled}
+              onRefreshQuotas={async () => {
+                await window.commandCenter.refreshQuotas();
+              }}
+              onOpenQuotas={() => setQuotaModalOpen(true)}
+              onOpenDiff={() => setDiffOpen(true)}
+              onOpenFile={(f) => void handleOpenFile(f)}
+              onDiscardWorktree={() => {
+                if (activeMission) void window.commandCenter.discardWorktree(activeMission.id);
+              }}
+            />
+          )}
+        </div>
+      </div>
+
+      {lightboxAttachment && (
+        <ImageLightbox
+          attachment={lightboxAttachment}
+          onClose={() => setLightboxAttachment(null)}
+        />
+      )}
+
+      {projectContextTab && (
+        <ProjectContextModal
+          projectPath={activeProjectPath}
+          initialTab={projectContextTab}
+          context={activeProjectContext}
+          onClose={() => setProjectContextTab(null)}
+          onSave={async (patch) => {
+            await window.commandCenter.updateProjectContext(activeProjectPath, patch);
+          }}
+          onImportFromRepo={() =>
+            window.commandCenter.importProjectInstructions(activeProjectPath)
+          }
+        />
+      )}
+
+      {quotaModalOpen && (
+        <QuotaModal
+          cliStatuses={snapshot.cliStatuses}
+          authQuotas={snapshot.authQuotas}
+          missions={snapshot.missions}
+          onClose={() => setQuotaModalOpen(false)}
+          onRefresh={async () => {
+            await window.commandCenter.refreshQuotas();
+          }}
+        />
+      )}
+
+      {diffOpen && activeMission && (
+        <DiffModal
+          missionId={activeMission.id}
+          missionTitle={activeMission.title}
+          onClose={() => setDiffOpen(false)}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsModal
+          settings={settings}
+          cliStatuses={snapshot.cliStatuses}
+          availableModels={snapshot.availableModels ?? { claude: [], codex: [], antigravity: [] }}
+          bridgePort={snapshot.bridgePort}
+          agyMcpConnected={snapshot.agyMcpConnected}
+          onClose={() => setSettingsOpen(false)}
+          onUpdateSettings={handleUpdateSettings}
+          onRefreshClis={async () => {
+            await window.commandCenter.refreshClis();
+          }}
+          onToggleAgyMcp={(enable) => window.commandCenter.toggleAgyMcp(enable)}
+        />
+      )}
+    </div>
+  );
+}

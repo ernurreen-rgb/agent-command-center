@@ -1,0 +1,501 @@
+import path from 'node:path';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  Notification,
+  shell,
+  Tray,
+} from 'electron';
+import { OrchestratorEngine } from './orchestrator/engine';
+import type { AgentId, AppSettings, AttachmentItem, WorkspaceMode } from './orchestrator/types';
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let engine: OrchestratorEngine | null = null;
+let isQuitting = false;
+
+function createAppIcon(): Electron.NativeImage {
+  const iconPath = path.join(app.getAppPath(), 'electron', 'icon.png');
+  if (fs.existsSync(iconPath)) {
+    return nativeImage.createFromPath(iconPath);
+  }
+  return nativeImage.createEmpty();
+}
+
+function showAndFocusWindow(missionId?: string): void {
+  if (!mainWindow) {
+    createWindow();
+  }
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  if (missionId) {
+    mainWindow.webContents.send('cc:focus-mission', missionId);
+  }
+}
+
+function setupTray(): void {
+  if (tray) return;
+  const icon = createAppIcon().resize({ width: 16, height: 16 });
+  tray = new Tray(icon);
+  tray.setToolTip('Agent Command Center — Claude · Codex · Antigravity');
+
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Открыть Command Center',
+      click: () => showAndFocusWindow(),
+    },
+    { type: 'separator' },
+    {
+      label: 'Выйти полностью',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+
+  tray.setContextMenu(menu);
+  tray.on('double-click', () => showAndFocusWindow());
+  tray.on('click', () => showAndFocusWindow());
+}
+
+function createWindow(): void {
+  const icon = createAppIcon();
+  const initialTheme = engine?.getSnapshot().settings.theme ?? 'light';
+  nativeTheme.themeSource = initialTheme;
+  mainWindow = new BrowserWindow({
+    width: 1380,
+    height: 880,
+    minWidth: 1020,
+    minHeight: 660,
+    backgroundColor: initialTheme === 'light' ? '#ffffff' : '#1f1e1d',
+    title: 'Agent Command Center',
+    icon,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) {
+    void mainWindow.loadURL(devUrl);
+  } else {
+    const indexPath = path.join(app.getAppPath(), 'dist', 'index.html');
+    void mainWindow.loadFile(indexPath);
+  }
+
+  mainWindow.on('close', (event) => {
+    const minimizeToTray = engine?.getSnapshot().settings.minimizeToTray ?? true;
+    if (!isQuitting && minimizeToTray) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('cc:get-snapshot', () => {
+    return engine?.getSnapshot();
+  });
+
+  ipcMain.handle('cc:refresh-clis', async () => {
+    return engine?.refreshCliStatuses();
+  });
+
+  ipcMain.handle('cc:refresh-quotas', async () => {
+    return engine?.refreshQuotas();
+  });
+
+  ipcMain.handle('cc:update-settings', (_ev, patch: Partial<AppSettings>) => {
+    const updated = engine?.updateSettings(patch);
+    if (patch.theme) {
+      nativeTheme.themeSource = patch.theme;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setBackgroundColor(patch.theme === 'light' ? '#ffffff' : '#1f1e1d');
+      }
+    }
+    if (typeof patch.launchAtLogin === 'boolean') {
+      try {
+        app.setLoginItemSettings({
+          openAtLogin: patch.launchAtLogin,
+          path: process.execPath,
+          args: [app.getAppPath()],
+        });
+      } catch {
+        // ignore OS policy restrictions
+      }
+    }
+    return updated;
+  });
+
+  ipcMain.handle('cc:pick-folder', async () => {
+    const win = mainWindow ?? undefined;
+    const res = await dialog.showOpenDialog(win!, {
+      properties: ['openDirectory'],
+      title: 'Выберите папку проекта',
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const picked = res.filePaths[0];
+    if (fs.existsSync(picked)) {
+      engine?.updateSettings({ projectPath: picked });
+      return picked;
+    }
+    return null;
+  });
+
+  ipcMain.handle(
+    'cc:create-mission',
+    (
+      _ev,
+      params?: {
+        title?: string;
+        projectPath?: string;
+        chiefAgent?: AgentId;
+        workspaceMode?: WorkspaceMode;
+      }
+    ) => {
+      return engine?.createMission(params);
+    }
+  );
+
+  ipcMain.handle(
+    'cc:update-mission',
+    (
+      _ev,
+      missionId: string,
+      patch: { title?: string; pinned?: boolean; archived?: boolean }
+    ) => {
+      return engine?.updateMission(missionId, patch);
+    }
+  );
+
+  ipcMain.handle('cc:delete-mission', (_ev, missionId: string, cleanupWorktree?: boolean) => {
+    return engine?.deleteMission(missionId, cleanupWorktree);
+  });
+
+  ipcMain.handle(
+    'cc:send-directive',
+    (
+      _ev,
+      params: {
+        missionId?: string;
+        text: string;
+        chiefAgent?: AgentId;
+        workspaceMode?: WorkspaceMode;
+        projectPath?: string;
+        attachments?: AttachmentItem[];
+      }
+    ) => {
+      return engine?.sendDirective(params);
+    }
+  );
+
+  ipcMain.handle(
+    'cc:send-direct-message',
+    (
+      _ev,
+      params: {
+        missionId?: string;
+        targetAgent: AgentId;
+        text: string;
+        workspaceMode?: WorkspaceMode;
+        projectPath?: string;
+        attachments?: AttachmentItem[];
+      }
+    ) => {
+      return engine?.sendDirectMessage(params);
+    }
+  );
+
+  ipcMain.handle(
+    'cc:enqueue-message',
+    (
+      _ev,
+      params: {
+        missionId: string;
+        text: string;
+        target: 'chief' | AgentId;
+        chiefAgent?: AgentId;
+        attachments?: AttachmentItem[];
+      }
+    ) => {
+      return engine?.enqueueMessage(params);
+    }
+  );
+
+  ipcMain.handle('cc:remove-queued-message', (_ev, missionId: string, queueId: string) => {
+    return engine?.removeQueuedMessage(missionId, queueId);
+  });
+
+  ipcMain.handle('cc:send-queued-now', (_ev, missionId: string, queueId: string) => {
+    return engine?.sendQueuedNow(missionId, queueId);
+  });
+
+  ipcMain.handle(
+    'cc:update-project-context',
+    (_ev, projectPath: string, patch: { instructions?: string; memory?: string }) => {
+      return engine?.updateProjectContext(projectPath, patch);
+    }
+  );
+
+  ipcMain.handle('cc:import-project-instructions', (_ev, projectPath: string) => {
+    return engine?.importProjectInstructions(projectPath);
+  });
+
+  ipcMain.handle('cc:open-project-file', (_ev, missionId: string | undefined, filePath: string) => {
+    return engine?.openProjectFile(missionId, filePath);
+  });
+
+  ipcMain.handle(
+    'cc:save-attachment',
+    (
+      _ev,
+      payload: {
+        name: string;
+        mimeType: string;
+        base64Data: string;
+      }
+    ): AttachmentItem => {
+      const attachDir = path.join(app.getPath('userData'), 'attachments');
+      fs.mkdirSync(attachDir, { recursive: true });
+      const extFromMime =
+        payload.mimeType === 'image/jpeg'
+          ? '.jpg'
+          : payload.mimeType === 'image/webp'
+            ? '.webp'
+            : payload.mimeType === 'image/gif'
+              ? '.gif'
+              : '.png';
+      const ext = path.extname(payload.name || '') || extFromMime;
+      const id = `img_${crypto.randomBytes(5).toString('hex')}`;
+      const safeBase = (path.basename(payload.name || `screenshot${ext}`, ext) || 'screenshot')
+        .replace(/[^a-zA-Z0-9а-яА-ЯёЁ_-]/g, '_')
+        .slice(0, 40);
+      const fileName = `${id}_${safeBase}${ext}`;
+      const fullPath = path.join(attachDir, fileName);
+      const rawB64 = payload.base64Data.replace(/^data:[^;]+;base64,/, '');
+      const buf = Buffer.from(rawB64, 'base64');
+      fs.writeFileSync(fullPath, buf);
+      return {
+        id,
+        name: payload.name || `screenshot${ext}`,
+        path: fullPath,
+        mimeType: payload.mimeType || 'image/png',
+        sizeBytes: buf.length,
+      };
+    }
+  );
+
+  ipcMain.handle('cc:pick-images', async (): Promise<AttachmentItem[]> => {
+    const win = mainWindow ?? undefined;
+    const res = await dialog.showOpenDialog(win!, {
+      properties: ['openFile', 'multiSelections'],
+      title: 'Прикрепить скриншоты или изображения',
+      filters: [{ name: 'Изображения', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }],
+    });
+    if (res.canceled || res.filePaths.length === 0) return [];
+    const attachDir = path.join(app.getPath('userData'), 'attachments');
+    fs.mkdirSync(attachDir, { recursive: true });
+    const items: AttachmentItem[] = [];
+    for (const srcPath of res.filePaths) {
+      if (!fs.existsSync(srcPath)) continue;
+      const ext = path.extname(srcPath).toLowerCase() || '.png';
+      const origName = path.basename(srcPath);
+      const id = `img_${crypto.randomBytes(5).toString('hex')}`;
+      const destPath = path.join(attachDir, `${id}_${origName.replace(/[^a-zA-Z0-9а-яА-ЯёЁ._-]/g, '_')}`);
+      fs.copyFileSync(srcPath, destPath);
+      const stat = fs.statSync(destPath);
+      const mimeType =
+        ext === '.jpg' || ext === '.jpeg'
+          ? 'image/jpeg'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.gif'
+              ? 'image/gif'
+              : 'image/png';
+      items.push({
+        id,
+        name: origName,
+        path: destPath,
+        mimeType,
+        sizeBytes: stat.size,
+      });
+    }
+    return items;
+  });
+
+  ipcMain.handle('cc:read-attachment-data-url', (_ev, filePath: string): string | null => {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    try {
+      const ext = path.extname(filePath).toLowerCase();
+      const mime =
+        ext === '.jpg' || ext === '.jpeg'
+          ? 'image/jpeg'
+          : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.gif'
+              ? 'image/gif'
+              : 'image/png';
+      const b64 = fs.readFileSync(filePath).toString('base64');
+      return `data:${mime};base64,${b64}`;
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('cc:abort-mission', (_ev, missionId: string) => {
+    engine?.abortMission(missionId);
+    return { ok: true };
+  });
+
+  ipcMain.handle('cc:abort-run', (_ev, runId: string) => {
+    engine?.abortRun(runId);
+    return { ok: true };
+  });
+
+  ipcMain.handle(
+    'cc:resolve-approval',
+    (_ev, approvalId: string, selectedOption: string, comment?: string) => {
+      return engine?.resolveApproval(approvalId, selectedOption, comment);
+    }
+  );
+
+  ipcMain.handle('cc:get-diff', (_ev, missionId: string) => {
+    return engine?.getMissionDiff(missionId);
+  });
+
+  ipcMain.handle('cc:merge-worktree', (_ev, missionId: string, commitMessage?: string) => {
+    return engine?.mergeWorktree(missionId, commitMessage);
+  });
+
+  ipcMain.handle('cc:discard-worktree', (_ev, missionId: string) => {
+    return engine?.discardWorktree(missionId);
+  });
+
+  ipcMain.handle('cc:toggle-agy-mcp', (_ev, enable: boolean) => {
+    return engine?.toggleAgyMcp(enable);
+  });
+
+  ipcMain.handle('cc:open-path', (_ev, targetPath: string) => {
+    if (targetPath && fs.existsSync(targetPath)) {
+      void shell.openPath(targetPath);
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('cc:open-cli-login', (_ev, agent: AgentId) => {
+    const snap = engine?.getSnapshot();
+    const cli = snap?.cliStatuses[agent];
+    if (!cli?.installed || !cli.executablePath) {
+      return { ok: false, message: 'CLI не установлен' };
+    }
+
+    if (process.platform === 'win32') {
+      const cmdPart = cli.nodeScriptPath
+        ? `& "${cli.executablePath}" "${cli.nodeScriptPath}"`
+        : `& "${cli.executablePath}"`;
+      const loginCmd =
+        agent === 'claude'
+          ? `${cmdPart} auth login`
+          : agent === 'codex'
+            ? `${cmdPart} login`
+            : `${cmdPart} login`;
+      spawn('cmd.exe', ['/c', 'start', 'powershell.exe', '-NoExit', '-Command', loginCmd], {
+        detached: true,
+        stdio: 'ignore',
+      }).unref();
+    }
+    return { ok: true };
+  });
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    showAndFocusWindow();
+  });
+
+  app.whenReady().then(async () => {
+    if (process.platform === 'win32') {
+      app.setAppUserModelId('AgentCommandCenter');
+    }
+
+    const appRootDir = app.getAppPath();
+    engine = new OrchestratorEngine(app.getPath('userData'), appRootDir, {
+      onSnapshotChanged: (snapshot) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('cc:snapshot', snapshot);
+        }
+      },
+      onStreamEvent: (event) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('cc:stream', event);
+        }
+      },
+      onNotify: (title, body, missionId) => {
+        if (Notification.isSupported()) {
+          const n = new Notification({
+            title,
+            body,
+            icon: createAppIcon(),
+          });
+          n.on('click', () => showAndFocusWindow(missionId));
+          n.show();
+        }
+      },
+      onFocusMission: (missionId) => {
+        showAndFocusWindow(missionId);
+      },
+      onOpenTarget: async (target) => {
+        try {
+          if (/^https?:\/\//i.test(target)) {
+            await shell.openExternal(target);
+            return { ok: true, message: `Opened URL in browser: ${target}` };
+          }
+          const err = await shell.openPath(target);
+          if (err) return { ok: false, message: err };
+          return { ok: true, message: `Opened in default app/browser: ${target}` };
+        } catch (e) {
+          return { ok: false, message: e instanceof Error ? e.message : String(e) };
+        }
+      },
+    });
+
+    await engine.init();
+    registerIpcHandlers();
+    setupTray();
+    createWindow();
+  });
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+    engine?.shutdown();
+  });
+
+  app.on('window-all-closed', () => {
+    // Keep alive in system tray when minimizeToTray is active
+    if (isQuitting) {
+      app.quit();
+    }
+  });
+}

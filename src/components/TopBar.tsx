@@ -1,0 +1,156 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { PanelRight, Pin } from 'lucide-react';
+import { AGENT_META, type AgentId } from '../types';
+
+export type FeedFilter = 'all' | AgentId;
+export type AgentScopeMode = 'involved' | 'sent_only';
+
+interface TopBarProps {
+  missionTitle?: string;
+  missionPinned?: boolean;
+  hasMission: boolean;
+  feedFilter: FeedFilter;
+  filterCounts: Record<FeedFilter, number>;
+  agentScopeMode: AgentScopeMode;
+  teamDrawerOpen: boolean;
+  onRenameMission?: (title: string) => void;
+  onSelectFeedFilter: (filter: FeedFilter) => void;
+  onSelectAgentScopeMode: (mode: AgentScopeMode) => void;
+  onToggleTeamDrawer: () => void;
+}
+
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity'];
+
+export const TopBar: React.FC<TopBarProps> = ({
+  missionTitle,
+  missionPinned,
+  hasMission,
+  feedFilter,
+  filterCounts,
+  agentScopeMode,
+  teamDrawerOpen,
+  onRenameMission,
+  onSelectFeedFilter,
+  onSelectAgentScopeMode,
+  onToggleTeamDrawer,
+}) => {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (editing) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  }, [editing]);
+
+  const commit = () => {
+    const trimmed = draft.trim();
+    if (trimmed && trimmed !== missionTitle && onRenameMission) {
+      onRenameMission(trimmed);
+    }
+    setEditing(false);
+  };
+
+  return (
+    <header className="h-11 shrink-0 px-4 flex items-center justify-between gap-4 border-b border-[#EAEAE6] dark:border-[#2E2D2A] bg-white dark:bg-[#1F1E1D] select-none">
+      {/* Left: Quiet mission title (double-click to rename) */}
+      <div className="flex items-center gap-1.5 min-w-0 max-w-[300px]">
+        {missionPinned && <Pin className="w-3 h-3 text-[#8A8983] shrink-0" />}
+        {editing ? (
+          <input
+            ref={inputRef}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={commit}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commit();
+              } else if (e.key === 'Escape') {
+                setEditing(false);
+              }
+            }}
+            className="min-w-[160px] w-full bg-[#F7F7F5] dark:bg-[#2A2926] border border-[#C66547] rounded px-2 py-0.5 text-[13px] font-medium text-[#1F1F1E] dark:text-[#ECEBE4] focus:outline-none"
+          />
+        ) : (
+          <span
+            onDoubleClick={() => {
+              if (hasMission && onRenameMission) {
+                setDraft(missionTitle || '');
+                setEditing(true);
+              }
+            }}
+            title={hasMission ? 'Двойной клик — переименовать миссию' : undefined}
+            className="text-[13px] font-medium text-[#1F1F1E] dark:text-[#ECEBE4] truncate cursor-default"
+          >
+            {missionTitle || 'Новая миссия'}
+          </span>
+        )}
+      </div>
+
+      {/* Center: Minimal monochrome model filter tabs */}
+      {hasMission && (
+        <div className="flex items-center gap-1 text-[12px]">
+          <button
+            onClick={() => onSelectFeedFilter('all')}
+            className={`px-2.5 py-1 rounded-md transition cursor-pointer ${
+              feedFilter === 'all'
+                ? 'bg-[#F2F1ED] dark:bg-[#2E2D2A] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium'
+                : 'text-[#7A7974] hover:text-[#1F1F1E] dark:text-[#8E8D86] dark:hover:text-[#ECEBE4]'
+            }`}
+          >
+            Все{filterCounts.all > 0 ? ` · ${filterCounts.all}` : ''}
+          </button>
+
+          {AGENTS.map((agent) => {
+            const active = feedFilter === agent;
+            const count = filterCounts[agent];
+            return (
+              <button
+                key={agent}
+                onClick={() => onSelectFeedFilter(agent)}
+                className={`px-2.5 py-1 rounded-md transition cursor-pointer ${
+                  active
+                    ? 'bg-[#F2F1ED] dark:bg-[#2E2D2A] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium'
+                    : 'text-[#7A7974] hover:text-[#1F1F1E] dark:text-[#8E8D86] dark:hover:text-[#ECEBE4]'
+                }`}
+              >
+                {AGENT_META[agent].label}
+                {count > 0 ? ` · ${count}` : ''}
+              </button>
+            );
+          })}
+
+          {feedFilter !== 'all' && (
+            <button
+              onClick={() =>
+                onSelectAgentScopeMode(agentScopeMode === 'involved' ? 'sent_only' : 'involved')
+              }
+              title="Переключить: диалог с моделью или только её исходящие сообщения"
+              className="ml-1 px-2 py-1 rounded-md text-[11px] text-[#8A8983] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] hover:bg-[#F5F4F0] dark:hover:bg-[#2A2926] transition cursor-pointer hidden md:inline"
+            >
+              {agentScopeMode === 'involved' ? 'диалог' : 'только ответы'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Right: Clean inspector toggle icon (like Claude Code Desktop top-right) */}
+      <div className="flex items-center gap-1 shrink-0">
+        <button
+          onClick={onToggleTeamDrawer}
+          title="Показать / скрыть правую панель"
+          className={`p-1.5 rounded-md transition cursor-pointer ${
+            teamDrawerOpen
+              ? 'bg-[#F2F1ED] dark:bg-[#2E2D2A] text-[#1F1F1E] dark:text-[#ECEBE4]'
+              : 'text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] hover:bg-[#F5F4F0] dark:hover:bg-[#2A2926]'
+          }`}
+        >
+          <PanelRight className="w-4 h-4" />
+        </button>
+      </div>
+    </header>
+  );
+};

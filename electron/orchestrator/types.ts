@@ -1,0 +1,252 @@
+export type AgentId = 'claude' | 'codex' | 'antigravity';
+
+export type WorkspaceMode = 'worktree' | 'direct';
+
+export type PermissionPreset = 'safe' | 'standard' | 'autonomous';
+
+export type ThemeMode = 'light' | 'dark';
+
+export type EffortLevel = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export type MissionStatus =
+  | 'idle'
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'aborted';
+
+export type ReportStatus =
+  | 'done'
+  | 'in_progress'
+  | 'needs_approval'
+  | 'blocked'
+  | 'info';
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  effortSlugs?: Record<string, string>;
+}
+
+export interface QuotaBucket {
+  group: string;
+  label: string;
+  percentRemaining: number;
+  resetsAt?: string;
+}
+
+export interface AgentAuthQuota {
+  agent: AgentId;
+  checkedAt: string;
+  loggedIn: boolean | null;
+  authMethod?: string;
+  account?: string;
+  plan?: string;
+  expiresAt?: string;
+  error?: string;
+  quotas: QuotaBucket[];
+}
+
+export interface CliStatus {
+  id: AgentId;
+  name: string;
+  installed: boolean;
+  version?: string;
+  executablePath?: string;
+  nodeScriptPath?: string;
+  detail?: string;
+}
+
+export interface AgentRoleConfig {
+  enabled: boolean;
+  role: string;
+  model?: string;
+  effort?: EffortLevel;
+}
+
+export interface ProjectContext {
+  instructions: string;
+  memory: string;
+  updatedAt: string;
+}
+
+export interface QueuedMessage {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  text: string;
+  target: 'chief' | AgentId;
+  chiefAgent?: AgentId;
+  attachments?: AttachmentItem[];
+}
+
+export interface AppSettings {
+  projectPath: string;
+  chiefAgent: AgentId;
+  workspaceMode: WorkspaceMode;
+  permissionPreset: PermissionPreset;
+  notificationsEnabled: boolean;
+  minimizeToTray: boolean;
+  launchAtLogin: boolean;
+  theme: ThemeMode;
+  quotaWarningThreshold: number;
+  autoQuotaFallback: boolean;
+  agents: Record<AgentId, AgentRoleConfig>;
+  customPaths: Partial<Record<AgentId, string>>;
+}
+
+export interface UsageMetrics {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+  durationMs?: number;
+}
+
+export interface AttachmentItem {
+  id: string;
+  name: string;
+  path: string;
+  mimeType: string;
+  sizeBytes?: number;
+}
+
+export interface DirectiveItem {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  text: string;
+  chiefAgent: AgentId;
+  targetAgent?: AgentId;
+  isDirect?: boolean;
+  workspaceMode: WorkspaceMode;
+  attachments?: AttachmentItem[];
+}
+
+export interface ReportItem {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  author: AgentId;
+  title: string;
+  summary: string;
+  status: ReportStatus;
+  filesChanged: string[];
+  workersUsed: AgentId[];
+  risks: string[];
+  nextSteps: string[];
+  diffSnapshot?: string;
+  worktreeBranch?: string;
+  worktreePath?: string;
+  usage?: UsageMetrics;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  author: AgentId;
+  title: string;
+  description: string;
+  options: string[];
+  status: 'pending' | 'resolved' | 'cancelled';
+  selectedOption?: string;
+  userComment?: string;
+  resolvedAt?: string;
+}
+
+export interface AgentMessage {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  from: AgentId;
+  to: AgentId | 'user';
+  kind: 'delegation' | 'reply' | 'direct_reply';
+  title: string;
+  body: string;
+  runId?: string;
+  status?: 'running' | 'completed' | 'failed' | 'aborted';
+  usage?: UsageMetrics;
+}
+
+export interface AgentRunLog {
+  id: string;
+  missionId: string;
+  agent: AgentId;
+  isChief: boolean;
+  taskTitle: string;
+  prompt: string;
+  cwd: string;
+  worktreeBranch?: string;
+  status: 'running' | 'completed' | 'failed' | 'aborted';
+  startedAt: string;
+  finishedAt?: string;
+  sessionId?: string;
+  outputText: string;
+  errorText?: string;
+  streamLines: string[];
+  usage?: UsageMetrics;
+}
+
+export interface Mission {
+  id: string;
+  title: string;
+  projectPath: string;
+  chiefAgent: AgentId;
+  workspaceMode: WorkspaceMode;
+  status: MissionStatus;
+  createdAt: string;
+  updatedAt: string;
+  pinned?: boolean;
+  archived?: boolean;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  sessions: Partial<Record<AgentId, string>>;
+  directives: DirectiveItem[];
+  reports: ReportItem[];
+  approvals: ApprovalRequest[];
+  messages?: AgentMessage[];
+  runs: AgentRunLog[];
+  queue?: QueuedMessage[];
+}
+
+export interface LiveAgentState {
+  agent: AgentId;
+  state: 'idle' | 'working' | 'waiting_approval' | 'error';
+  missionId?: string;
+  runId?: string;
+  isChief?: boolean;
+  currentTask?: string;
+  startedAt?: string;
+}
+
+export interface WorktreeDiffInfo {
+  isGitRepo: boolean;
+  branch?: string;
+  baseBranch?: string;
+  worktreePath: string;
+  changedFiles: string[];
+  diff: string;
+  canMerge: boolean;
+}
+
+export interface OrchestratorSnapshot {
+  settings: AppSettings;
+  cliStatuses: Record<AgentId, CliStatus>;
+  availableModels: Record<AgentId, ModelOption[]>;
+  authQuotas: Record<AgentId, AgentAuthQuota>;
+  missions: Mission[];
+  liveAgents: Record<AgentId, LiveAgentState>;
+  projectContexts: Record<string, ProjectContext>;
+  bridgePort: number;
+  agyMcpConnected: boolean;
+}
+
+export interface StreamEvent {
+  missionId: string;
+  runId: string;
+  agent: AgentId;
+  line: string;
+  timestamp: string;
+}

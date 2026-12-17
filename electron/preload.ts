@@ -1,0 +1,104 @@
+import { contextBridge, ipcRenderer } from 'electron';
+import type {
+  AgentId,
+  AppSettings,
+  AttachmentItem,
+  OrchestratorSnapshot,
+  StreamEvent,
+  WorkspaceMode,
+} from './orchestrator/types';
+
+const api = {
+  getSnapshot: (): Promise<OrchestratorSnapshot> => ipcRenderer.invoke('cc:get-snapshot'),
+  refreshClis: () => ipcRenderer.invoke('cc:refresh-clis'),
+  refreshQuotas: () => ipcRenderer.invoke('cc:refresh-quotas'),
+  updateSettings: (patch: Partial<AppSettings>) => ipcRenderer.invoke('cc:update-settings', patch),
+  pickFolder: (): Promise<string | null> => ipcRenderer.invoke('cc:pick-folder'),
+  createMission: (params?: {
+    title?: string;
+    projectPath?: string;
+    chiefAgent?: AgentId;
+    workspaceMode?: WorkspaceMode;
+  }) => ipcRenderer.invoke('cc:create-mission', params),
+  updateMission: (
+    missionId: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean }
+  ) => ipcRenderer.invoke('cc:update-mission', missionId, patch),
+  deleteMission: (missionId: string, cleanupWorktree = true) =>
+    ipcRenderer.invoke('cc:delete-mission', missionId, cleanupWorktree),
+  sendDirective: (params: {
+    missionId?: string;
+    text: string;
+    chiefAgent?: AgentId;
+    workspaceMode?: WorkspaceMode;
+    projectPath?: string;
+    attachments?: AttachmentItem[];
+  }) => ipcRenderer.invoke('cc:send-directive', params),
+  sendDirectMessage: (params: {
+    missionId?: string;
+    targetAgent: AgentId;
+    text: string;
+    workspaceMode?: WorkspaceMode;
+    projectPath?: string;
+    attachments?: AttachmentItem[];
+  }) => ipcRenderer.invoke('cc:send-direct-message', params),
+  enqueueMessage: (params: {
+    missionId: string;
+    text: string;
+    target: 'chief' | AgentId;
+    chiefAgent?: AgentId;
+    attachments?: AttachmentItem[];
+  }) => ipcRenderer.invoke('cc:enqueue-message', params),
+  removeQueuedMessage: (missionId: string, queueId: string) =>
+    ipcRenderer.invoke('cc:remove-queued-message', missionId, queueId),
+  sendQueuedNow: (missionId: string, queueId: string) =>
+    ipcRenderer.invoke('cc:send-queued-now', missionId, queueId),
+  updateProjectContext: (
+    projectPath: string,
+    patch: { instructions?: string; memory?: string }
+  ) => ipcRenderer.invoke('cc:update-project-context', projectPath, patch),
+  importProjectInstructions: (projectPath: string) =>
+    ipcRenderer.invoke('cc:import-project-instructions', projectPath),
+  openProjectFile: (missionId: string | undefined, filePath: string) =>
+    ipcRenderer.invoke('cc:open-project-file', missionId, filePath),
+  saveAttachment: (payload: {
+    name: string;
+    mimeType: string;
+    base64Data: string;
+  }) => ipcRenderer.invoke('cc:save-attachment', payload),
+  pickImages: () => ipcRenderer.invoke('cc:pick-images'),
+  readAttachmentDataUrl: (filePath: string) =>
+    ipcRenderer.invoke('cc:read-attachment-data-url', filePath),
+  abortMission: (missionId: string) => ipcRenderer.invoke('cc:abort-mission', missionId),
+  abortRun: (runId: string) => ipcRenderer.invoke('cc:abort-run', runId),
+  resolveApproval: (approvalId: string, selectedOption: string, comment?: string) =>
+    ipcRenderer.invoke('cc:resolve-approval', approvalId, selectedOption, comment),
+  getDiff: (missionId: string) => ipcRenderer.invoke('cc:get-diff', missionId),
+  mergeWorktree: (missionId: string, commitMessage?: string) =>
+    ipcRenderer.invoke('cc:merge-worktree', missionId, commitMessage),
+  discardWorktree: (missionId: string) => ipcRenderer.invoke('cc:discard-worktree', missionId),
+  toggleAgyMcp: (enable: boolean) => ipcRenderer.invoke('cc:toggle-agy-mcp', enable),
+  openPath: (targetPath: string) => ipcRenderer.invoke('cc:open-path', targetPath),
+  openCliLogin: (agent: AgentId) => ipcRenderer.invoke('cc:open-cli-login', agent),
+
+  onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, snapshot: OrchestratorSnapshot) =>
+      callback(snapshot);
+    ipcRenderer.on('cc:snapshot', handler);
+    return () => ipcRenderer.removeListener('cc:snapshot', handler);
+  },
+
+  onStream: (callback: (event: StreamEvent) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, event: StreamEvent) => callback(event);
+    ipcRenderer.on('cc:stream', handler);
+    return () => ipcRenderer.removeListener('cc:stream', handler);
+  },
+
+  onFocusMission: (callback: (missionId: string) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, missionId: string) => callback(missionId);
+    ipcRenderer.on('cc:focus-mission', handler);
+    return () => ipcRenderer.removeListener('cc:focus-mission', handler);
+  },
+};
+
+contextBridge.exposeInMainWorld('commandCenter', api);

@@ -1,0 +1,385 @@
+export type AgentId = 'claude' | 'codex' | 'antigravity';
+
+export type WorkspaceMode = 'worktree' | 'direct';
+
+export type PermissionPreset = 'safe' | 'standard' | 'autonomous';
+
+export type ThemeMode = 'light' | 'dark';
+
+export type EffortLevel = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export const EFFORT_OPTIONS: Array<{ id: EffortLevel; label: string }> = [
+  { id: '', label: 'Авто' },
+  { id: 'low', label: 'Низкий' },
+  { id: 'medium', label: 'Средний' },
+  { id: 'high', label: 'Высокий' },
+  { id: 'xhigh', label: 'Сверхвысокий' },
+  { id: 'max', label: 'Максимум' },
+];
+
+export type MissionStatus =
+  | 'idle'
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'aborted';
+
+export type ReportStatus =
+  | 'done'
+  | 'in_progress'
+  | 'needs_approval'
+  | 'blocked'
+  | 'info';
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  effortSlugs?: Record<string, string>;
+}
+
+export interface QuotaBucket {
+  group: string;
+  label: string;
+  percentRemaining: number;
+  resetsAt?: string;
+}
+
+export interface AgentAuthQuota {
+  agent: AgentId;
+  checkedAt: string;
+  loggedIn: boolean | null;
+  authMethod?: string;
+  account?: string;
+  plan?: string;
+  expiresAt?: string;
+  error?: string;
+  quotas: QuotaBucket[];
+}
+
+export interface CliStatus {
+  id: AgentId;
+  name: string;
+  installed: boolean;
+  version?: string;
+  executablePath?: string;
+  nodeScriptPath?: string;
+  detail?: string;
+}
+
+export interface AgentRoleConfig {
+  enabled: boolean;
+  role: string;
+  model?: string;
+  effort?: EffortLevel;
+}
+
+export interface ProjectContext {
+  instructions: string;
+  memory: string;
+  updatedAt: string;
+}
+
+export interface QueuedMessage {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  text: string;
+  target: 'chief' | AgentId;
+  chiefAgent?: AgentId;
+  attachments?: AttachmentItem[];
+}
+
+export interface AppSettings {
+  projectPath: string;
+  chiefAgent: AgentId;
+  workspaceMode: WorkspaceMode;
+  permissionPreset: PermissionPreset;
+  notificationsEnabled: boolean;
+  minimizeToTray: boolean;
+  launchAtLogin: boolean;
+  theme: ThemeMode;
+  quotaWarningThreshold: number;
+  autoQuotaFallback: boolean;
+  agents: Record<AgentId, AgentRoleConfig>;
+  customPaths: Partial<Record<AgentId, string>>;
+}
+
+export interface UsageMetrics {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  costUsd?: number;
+  durationMs?: number;
+}
+
+export interface AttachmentItem {
+  id: string;
+  name: string;
+  path: string;
+  mimeType: string;
+  sizeBytes?: number;
+}
+
+export interface DirectiveItem {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  text: string;
+  chiefAgent: AgentId;
+  targetAgent?: AgentId;
+  isDirect?: boolean;
+  workspaceMode: WorkspaceMode;
+  attachments?: AttachmentItem[];
+}
+
+export interface ReportItem {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  author: AgentId;
+  title: string;
+  summary: string;
+  status: ReportStatus;
+  filesChanged: string[];
+  workersUsed: AgentId[];
+  risks: string[];
+  nextSteps: string[];
+  diffSnapshot?: string;
+  worktreeBranch?: string;
+  worktreePath?: string;
+  usage?: UsageMetrics;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  author: AgentId;
+  title: string;
+  description: string;
+  options: string[];
+  status: 'pending' | 'resolved' | 'cancelled';
+  selectedOption?: string;
+  userComment?: string;
+  resolvedAt?: string;
+}
+
+export interface AgentMessage {
+  id: string;
+  missionId: string;
+  createdAt: string;
+  from: AgentId;
+  to: AgentId | 'user';
+  kind: 'delegation' | 'reply' | 'direct_reply';
+  title: string;
+  body: string;
+  runId?: string;
+  status?: 'running' | 'completed' | 'failed' | 'aborted';
+  usage?: UsageMetrics;
+}
+
+export interface AgentRunLog {
+  id: string;
+  missionId: string;
+  agent: AgentId;
+  isChief: boolean;
+  taskTitle: string;
+  prompt: string;
+  cwd: string;
+  worktreeBranch?: string;
+  status: 'running' | 'completed' | 'failed' | 'aborted';
+  startedAt: string;
+  finishedAt?: string;
+  sessionId?: string;
+  outputText: string;
+  errorText?: string;
+  streamLines: string[];
+  usage?: UsageMetrics;
+}
+
+export interface Mission {
+  id: string;
+  title: string;
+  projectPath: string;
+  chiefAgent: AgentId;
+  workspaceMode: WorkspaceMode;
+  status: MissionStatus;
+  createdAt: string;
+  updatedAt: string;
+  pinned?: boolean;
+  archived?: boolean;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  sessions: Partial<Record<AgentId, string>>;
+  directives: DirectiveItem[];
+  reports: ReportItem[];
+  approvals: ApprovalRequest[];
+  messages?: AgentMessage[];
+  runs: AgentRunLog[];
+  queue?: QueuedMessage[];
+}
+
+export interface LiveAgentState {
+  agent: AgentId;
+  state: 'idle' | 'working' | 'waiting_approval' | 'error';
+  missionId?: string;
+  runId?: string;
+  isChief?: boolean;
+  currentTask?: string;
+  startedAt?: string;
+}
+
+export interface WorktreeDiffInfo {
+  isGitRepo: boolean;
+  branch?: string;
+  baseBranch?: string;
+  worktreePath: string;
+  changedFiles: string[];
+  diff: string;
+  canMerge: boolean;
+}
+
+export interface OrchestratorSnapshot {
+  settings: AppSettings;
+  cliStatuses: Record<AgentId, CliStatus>;
+  availableModels: Record<AgentId, ModelOption[]>;
+  authQuotas: Record<AgentId, AgentAuthQuota>;
+  missions: Mission[];
+  liveAgents: Record<AgentId, LiveAgentState>;
+  projectContexts: Record<string, ProjectContext>;
+  bridgePort: number;
+  agyMcpConnected: boolean;
+}
+
+export interface StreamEvent {
+  missionId: string;
+  runId: string;
+  agent: AgentId;
+  line: string;
+  timestamp: string;
+}
+
+export const AGENT_META: Record<
+  AgentId,
+  {
+    label: string;
+    short: string;
+    accentText: string;
+    accentBg: string;
+    accentBorder: string;
+    dotColor: string;
+  }
+> = {
+  claude: {
+    label: 'Claude',
+    short: 'CL',
+    accentText: 'text-[#B85C3D] dark:text-[#E28F72]',
+    accentBg: 'bg-[#D97757]/10 dark:bg-[#D97757]/16',
+    accentBorder: 'border-[#D97757]/25 dark:border-[#D97757]/30',
+    dotColor: 'bg-[#D97757]',
+  },
+  codex: {
+    label: 'Codex',
+    short: 'CX',
+    accentText: 'text-[#2D6A4F] dark:text-[#74C69D]',
+    accentBg: 'bg-[#2D6A4F]/8 dark:bg-[#74C69D]/12',
+    accentBorder: 'border-[#2D6A4F]/20 dark:border-[#74C69D]/25',
+    dotColor: 'bg-[#3D8B68]',
+  },
+  antigravity: {
+    label: 'Antigravity',
+    short: 'AG',
+    accentText: 'text-[#3B5998] dark:text-[#89A8E0]',
+    accentBg: 'bg-[#3B5998]/8 dark:bg-[#89A8E0]/12',
+    accentBorder: 'border-[#3B5998]/20 dark:border-[#89A8E0]/25',
+    dotColor: 'bg-[#5B7EC2]',
+  },
+};
+
+export interface CommandCenterApi {
+  getSnapshot: () => Promise<OrchestratorSnapshot>;
+  refreshClis: () => Promise<Record<AgentId, CliStatus>>;
+  refreshQuotas: () => Promise<Record<AgentId, AgentAuthQuota>>;
+  updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
+  pickFolder: () => Promise<string | null>;
+  createMission: (params?: {
+    title?: string;
+    projectPath?: string;
+    chiefAgent?: AgentId;
+    workspaceMode?: WorkspaceMode;
+  }) => Promise<Mission>;
+  updateMission: (
+    missionId: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean }
+  ) => Promise<Mission | null>;
+  deleteMission: (missionId: string, cleanupWorktree?: boolean) => Promise<boolean>;
+  sendDirective: (params: {
+    missionId?: string;
+    text: string;
+    chiefAgent?: AgentId;
+    workspaceMode?: WorkspaceMode;
+    projectPath?: string;
+    attachments?: AttachmentItem[];
+  }) => Promise<{ ok: boolean; missionId: string; error?: string }>;
+  sendDirectMessage: (params: {
+    missionId?: string;
+    targetAgent: AgentId;
+    text: string;
+    workspaceMode?: WorkspaceMode;
+    projectPath?: string;
+    attachments?: AttachmentItem[];
+  }) => Promise<{ ok: boolean; missionId: string; error?: string }>;
+  enqueueMessage: (params: {
+    missionId: string;
+    text: string;
+    target: 'chief' | AgentId;
+    chiefAgent?: AgentId;
+    attachments?: AttachmentItem[];
+  }) => Promise<{ ok: boolean; item?: QueuedMessage; error?: string }>;
+  removeQueuedMessage: (missionId: string, queueId: string) => Promise<{ ok: boolean }>;
+  sendQueuedNow: (missionId: string, queueId: string) => Promise<{ ok: boolean; error?: string }>;
+  updateProjectContext: (
+    projectPath: string,
+    patch: { instructions?: string; memory?: string }
+  ) => Promise<ProjectContext>;
+  importProjectInstructions: (
+    projectPath: string
+  ) => Promise<{ ok: boolean; source?: string; content?: string }>;
+  openProjectFile: (
+    missionId: string | undefined,
+    filePath: string
+  ) => Promise<{ ok: boolean; resolvedPath?: string; error?: string }>;
+  saveAttachment: (payload: {
+    name: string;
+    mimeType: string;
+    base64Data: string;
+  }) => Promise<AttachmentItem>;
+  pickImages: () => Promise<AttachmentItem[]>;
+  readAttachmentDataUrl: (filePath: string) => Promise<string | null>;
+  abortMission: (missionId: string) => Promise<{ ok: boolean }>;
+  abortRun: (runId: string) => Promise<{ ok: boolean }>;
+  resolveApproval: (
+    approvalId: string,
+    selectedOption: string,
+    comment?: string
+  ) => Promise<{ ok: boolean }>;
+  getDiff: (missionId: string) => Promise<WorktreeDiffInfo>;
+  mergeWorktree: (
+    missionId: string,
+    commitMessage?: string
+  ) => Promise<{ ok: boolean; message: string }>;
+  discardWorktree: (missionId: string) => Promise<{ ok: boolean; message: string }>;
+  toggleAgyMcp: (enable: boolean) => Promise<{ ok: boolean; message: string }>;
+  openPath: (targetPath: string) => Promise<{ ok: boolean }>;
+  openCliLogin: (agent: AgentId) => Promise<{ ok: boolean; message?: string }>;
+  onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => () => void;
+  onStream: (callback: (event: StreamEvent) => void) => () => void;
+  onFocusMission: (callback: (missionId: string) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    commandCenter: CommandCenterApi;
+  }
+}
