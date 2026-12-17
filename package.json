@@ -1,16 +1,76 @@
 {
   "name": "agent-command-center",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
+  "author": "Yera All",
+  "homepage": "https://github.com/ernurreen-rgb/agent-command-center",
   "description": "Desktop Command Center for orchestrating Claude Code, Codex CLI, and Antigravity CLI",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev:renderer": "vite",
     "build:electron": "tsc -p tsconfig.node.json",
+    "build:bridge": "node scripts/bundle-bridge.mjs",
     "build:renderer": "vite build",
-    "build": "npm run build:electron && npm run build:renderer",
+    "build": "npm run build:electron && npm run build:bridge && npm run build:renderer",
+    "dist:win": "npm run build && electron-builder --win",
     "start": "npm run build && electron .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit"
+  },
+  "build": {
+    "appId": "com.agentcommandcenter.app",
+    "productName": "Agent Command Center",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "!dist-electron/bridge/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "dist-electron/bridge",
+        "to": "bridge"
+      },
+      {
+        "from": "electron/icon.png",
+        "to": "icon.png"
+      },
+      {
+        "from": "electron/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
+    "win": {
+      "icon": "electron/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Agent Command Center",
+      "installerIcon": "electron/icon.ico",
+      "uninstallerIcon": "electron/icon.ico",
+      "artifactName": "Agent-Command-Center-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Agent-Command-Center-Portable-${version}.${ext}"
+    }
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
@@ -26,6 +86,7 @@
     "@types/react-dom": "^19.1.3",
     "@vitejs/plugin-react": "^4.4.1",
     "electron": "^36.2.0",
+    "electron-builder": "^26.18.0",
     "tailwindcss": "^4.1.6",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"

@@ -83,11 +83,23 @@ export class OrchestratorEngine {
   constructor(
     dataDir: string,
     appRootDir: string,
-    private readonly callbacks: EngineCallbacks
+    private readonly callbacks: EngineCallbacks,
+    bridgeResourcesDir?: string
   ) {
     this.store = new StateStore(dataDir);
-    this.mcpScriptPath = path.join(appRootDir, 'electron', 'orchestrator', 'mcpServer.mjs');
-    this.ccToolScriptPath = path.join(appRootDir, 'electron', 'orchestrator', 'ccTool.mjs');
+    const preferredMcp = bridgeResourcesDir
+      ? path.join(bridgeResourcesDir, 'mcpServer.mjs')
+      : path.join(appRootDir, 'dist-electron', 'bridge', 'mcpServer.mjs');
+    const preferredCcTool = bridgeResourcesDir
+      ? path.join(bridgeResourcesDir, 'ccTool.mjs')
+      : path.join(appRootDir, 'dist-electron', 'bridge', 'ccTool.mjs');
+
+    this.mcpScriptPath = fs.existsSync(preferredMcp)
+      ? preferredMcp
+      : path.join(appRootDir, 'electron', 'orchestrator', 'mcpServer.mjs');
+    this.ccToolScriptPath = fs.existsSync(preferredCcTool)
+      ? preferredCcTool
+      : path.join(appRootDir, 'electron', 'orchestrator', 'ccTool.mjs');
 
     this.cliStatuses = {
       claude: { id: 'claude', name: 'Claude Code', installed: false },

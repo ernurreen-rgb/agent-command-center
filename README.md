@@ -23,12 +23,25 @@ Desktop orchestrator for **Claude Code**, **Codex CLI**, and **Antigravity CLI (
   - [Codex CLI](https://github.com/openai/codex)
   - Antigravity CLI (`agy`)
 
-## Setup & Run
+## Download (Windows)
+
+Grab the latest prebuilt Windows binaries from [GitHub Releases](https://github.com/ernurreen-rgb/agent-command-center/releases/latest):
+
+- **`Agent-Command-Center-Setup-1.0.0.exe`** — standard Windows installer (Desktop & Start Menu shortcuts + uninstaller)
+- **`Agent-Command-Center-Portable-1.0.0.exe`** — standalone single-file portable executable (no installation required)
+
+## Build from Source
 
 ```powershell
 npm install
 npm run build
 npm start
+```
+
+To build standalone Windows `.exe` packages (NSIS Setup + Portable) into `release/`:
+
+```powershell
+npm run dist:win
 ```
 
 ### Windows Shortcuts

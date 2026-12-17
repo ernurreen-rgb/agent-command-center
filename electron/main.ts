@@ -23,9 +23,20 @@ let engine: OrchestratorEngine | null = null;
 let isQuitting = false;
 
 function createAppIcon(): Electron.NativeImage {
-  const iconPath = path.join(app.getAppPath(), 'electron', 'icon.png');
-  if (fs.existsSync(iconPath)) {
-    return nativeImage.createFromPath(iconPath);
+  const candidates = app.isPackaged
+    ? [
+        path.join(process.resourcesPath, 'icon.png'),
+        path.join(process.resourcesPath, 'icon.ico'),
+        path.join(app.getAppPath(), 'electron', 'icon.png'),
+      ]
+    : [
+        path.join(app.getAppPath(), 'electron', 'icon.png'),
+        path.join(app.getAppPath(), 'electron', 'icon.ico'),
+      ];
+  for (const iconPath of candidates) {
+    if (fs.existsSync(iconPath)) {
+      return nativeImage.createFromPath(iconPath);
+    }
   }
   return nativeImage.createEmpty();
 }
@@ -137,7 +148,7 @@ function registerIpcHandlers(): void {
         app.setLoginItemSettings({
           openAtLogin: patch.launchAtLogin,
           path: process.execPath,
-          args: [app.getAppPath()],
+          args: app.isPackaged ? [] : [app.getAppPath()],
         });
       } catch {
         // ignore OS policy restrictions
@@ -441,6 +452,9 @@ if (!gotLock) {
     }
 
     const appRootDir = app.getAppPath();
+    const bridgeResourcesDir = app.isPackaged
+      ? path.join(process.resourcesPath, 'bridge')
+      : path.join(appRootDir, 'dist-electron', 'bridge');
     engine = new OrchestratorEngine(app.getPath('userData'), appRootDir, {
       onSnapshotChanged: (snapshot) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -479,7 +493,7 @@ if (!gotLock) {
           return { ok: false, message: e instanceof Error ? e.message : String(e) };
         }
       },
-    });
+    }, bridgeResourcesDir);
 
     await engine.init();
     registerIpcHandlers();
