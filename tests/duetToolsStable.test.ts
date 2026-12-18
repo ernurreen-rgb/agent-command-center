@@ -22,7 +22,10 @@ import { StateStore } from '../electron/orchestrator/store';
 import type { DotsBridgeSettings } from '../electron/orchestrator/types';
 
 /** The exact pre-PR #1 default Duet prompt: what installs from before PR #1 still have saved. */
-const LEGACY_DUET_PROMPT = fs.readFileSync(path.join(__dirname, 'fixtures', 'legacy-duet-system-prompt.txt'), 'utf8');
+// Normalized to LF so the test does not depend on how git checked the fixture out (core.autocrlf).
+const LEGACY_DUET_PROMPT = fs
+  .readFileSync(path.join(__dirname, 'fixtures', 'legacy-duet-system-prompt.txt'), 'utf8')
+  .replace(/\r\n/g, '\n');
 
 const BASE_TOOLS = [
   'get_connection_status',
