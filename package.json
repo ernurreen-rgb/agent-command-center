@@ -12,7 +12,7 @@
     "build:bridge": "node scripts/bundle-bridge.mjs",
     "build:renderer": "vite build",
     "build": "npm run build:electron && npm run build:bridge && npm run build:renderer",
-    "dist:win": "npm run build && electron-builder --win",
+    "dist:win": "npm run build && electron-builder --win --publish never",
     "start": "npm run build && electron .",
     "test": "vitest run",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit"
