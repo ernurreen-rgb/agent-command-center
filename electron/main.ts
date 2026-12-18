@@ -1040,11 +1040,35 @@ if (!gotLock) {
     createWindow();
   });
 
+  const destroyTray = () => {
+    if (tray) {
+      try {
+        tray.destroy();
+      } catch {
+        // ignore
+      }
+      tray = null;
+    }
+  };
+
   app.on('before-quit', () => {
     isQuitting = true;
+    destroyTray();
     previewServer?.stop();
     engine?.shutdown();
   });
+
+  app.on('will-quit', () => {
+    destroyTray();
+  });
+
+  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(sig, () => {
+      isQuitting = true;
+      destroyTray();
+      app.quit();
+    });
+  }
 
   app.on('window-all-closed', () => {
     // Keep alive in system tray when minimizeToTray is active
