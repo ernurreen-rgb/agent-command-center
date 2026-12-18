@@ -1,3 +1,4 @@
+import { getCloudControlToolDefs, isCloudControlTool } from './remoteControl';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -99,6 +100,12 @@ export interface DotsBridgeCallbacks {
     risks?: string[];
     nextSteps?: string[];
   }) => Promise<{ ok: boolean; reportId: string }>;
+  /** Mission/approval/memory control tools for cloud agents (see remoteControl.ts). */
+  onCloudControl?: (payload: {
+    sourceAgent: CloudBridgeAgent;
+    name: string;
+    args: Record<string, unknown>;
+  }) => Promise<unknown>;
   /**
    * Ask the person at the desktop to approve a new OAuth connection. The consent web page is
    * reachable by anyone who has the tunnel URL, so a click there must never be enough.
@@ -118,6 +125,7 @@ const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
 const MAX_REGISTERED_CLIENTS = 50;
 const CONSENT_TIMEOUT_MS = 120_000;
 const CONSENT_COOLDOWN_MS = 15_000;
+const DUET_WAKE_COOLDOWN_MS = 120_000;
 
 /** Browser origins allowed to talk to the bridge (besides the bridge's own public/local origin). */
 const TRUSTED_BROWSER_ORIGINS = new Set([
@@ -382,6 +390,12 @@ export const DEFAULT_DUET_SYSTEM_PROMPT = `Ты — Claude Duet, облачны�
 4. По ходу длинной задачи присылай короткие апдейты через \`report_task_progress(task_id, ...)\`.
 5. По завершении ОБЯЗАТЕЛЬНО вызови \`reply_to_task(task_id, response, status="completed")\` (или \`status="failed"\` при ошибке), чтобы ACC получил финальный ответ. Если задача требует итоговой карточки в ленте — дополнительно вызови \`send_report\`.
 
+=== УПРАВЛЕНИЕ ACC ПО ПРОСЬБЕ ПОЛЬЗОВАТЕЛЯ ===
+- \`list_missions\`, \`get_mission_feed\`, \`get_approvals\` — посмотреть, что происходит и что ждёт решения.
+- \`start_mission\`, \`send_directive\`, \`answer_approval\`, \`stop_mission\` — запускать и вести миссии, когда пользователь об этом попросил.
+- \`read_memory\`, \`remember\` — общая память всех агентов (зеркалится в Google Drive). Никогда не записывай туда секреты.
+- Если ACC отвечает, что удалённые задачи на паузе, — не обходи паузу, сообщи пользователю.
+
 === ОГРАНИЧЕНИЯ БЕЗОПАСНОСТИ ===
 - Не выполняй деструктивные операции, пуши в \`main\`, force-push или изменения в продакшене без явного подтверждения пользователя.`;
 
@@ -484,6 +498,7 @@ function getMcpToolsForAgent(agent: CloudBridgeAgent) {
       description: 'Inspect current Git changed files and unified diff in the active ACC mission workspace.',
       inputSchema: { type: 'object', properties: {} },
     },
+    ...getCloudControlToolDefs(agentLabel),
   ];
 }
 
@@ -546,6 +561,7 @@ export class DotsBridgeServer {
 
   /** Only one desktop consent dialog at a time; short cooldown after a denial/timeout. */
   private consentPending = false;
+  private lastDuetWakeAt = 0;
   private consentCooldownUntil = 0;
 
   private tasks = new Map<string, DotsTaskRecord>();
@@ -2353,6 +2369,46 @@ export class DotsBridgeServer {
       return this.callbacks.onGetProjectDiff();
     }
 
+    if (isCloudControlTool(name)) {
+      if (!this.callbacks.onCloudControl) {
+        return { ok: false, error: `Tool ${name} is not available in this ACC build.` };
+      }
+      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, name, args });
+    }
+
     return { ok: false, error: `Unknown tool: ${name}` };
+  }
+
+  /**
+   * Wake Claude Duet through the configured Routine /fire webhook when something needs
+   * attention (approval requested, mission finished). Coalesced to one call per 2 minutes.
+   */
+  async fireDuetWake(reason: string, details: Record<string, unknown> = {}): Promise<{ ok: boolean; status?: number; skipped?: string }> {
+    const url = (this.settings.duetWebhookUrl || '').trim();
+    if (!url || !isAllowedRedirectUri(url)) return { ok: false, skipped: 'no webhook configured' };
+    const now = Date.now();
+    if (now - this.lastDuetWakeAt < DUET_WAKE_COOLDOWN_MS) {
+      return { ok: false, skipped: 'cooldown' };
+    }
+    this.lastDuetWakeAt = now;
+    const headers: Record<string, string> = {};
+    const hookTok = (this.settings.duetWebhookToken || '').trim();
+    if (hookTok) headers.Authorization = `Bearer ${hookTok}`;
+    const text = [
+      `Agent Command Center needs attention: ${reason}.`,
+      'Connect to MCP server agent-command-center-duet, call get_approvals() and list_missions(),',
+      'read the mission feed with get_mission_feed(), then tell the user what happened and what is waiting on them.',
+    ].join(' ');
+    const body = JSON.stringify({ text, context: text, reason, ...details, created_at: new Date().toISOString() });
+    try {
+      const res = await postWebhookJson(url, headers, body, 15_000);
+      if (res.status >= 200 && res.status < 300) {
+        this.duetLastActivityAt = new Date().toISOString();
+        this.callbacks.onStatusChanged();
+      }
+      return { ok: res.status >= 200 && res.status < 300, status: res.status };
+    } catch {
+      return { ok: false };
+    }
   }
 }

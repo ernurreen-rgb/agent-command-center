@@ -957,6 +957,32 @@ if (!gotLock) {
           clearTimeout(timer);
         }
       },
+      onConfirmRemoteRun: async (info) => {
+        // Only used when "ask at the desktop before remote tasks" is on in Settings.
+        showAndFocusWindow();
+        if (!mainWindow || mainWindow.isDestroyed()) return false;
+        const who = info.sourceAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10 * 60_000);
+        try {
+          const { response } = await dialog.showMessageBox(mainWindow, {
+            type: 'question',
+            title: `Задача из ${who}`,
+            message: `${who} хочет запустить локальных агентов (${info.action}).`,
+            detail: `${info.summary.slice(0, 900)}\n\nЕсли не ответить за 10 минут, задача будет отклонена.`,
+            buttons: ['Отклонить', 'Разрешить'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            signal: controller.signal,
+          });
+          return response === 1;
+        } catch {
+          return false;
+        } finally {
+          clearTimeout(timer);
+        }
+      },
       onLaunchAtLoginChanged: (enabled) => {
         try {
           app.setLoginItemSettings({

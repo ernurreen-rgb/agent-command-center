@@ -44,6 +44,18 @@ export function getDefaultSettings(): AppSettings {
       duetWebhookUrl: '',
       duetWebhookToken: '',
     },
+    driveSync: {
+      enabled: false,
+      rootPath: '',
+      inboxPollSeconds: 30,
+      fullJournal: true,
+    },
+    remoteControl: {
+      paused: false,
+      requireDesktopConfirm: false,
+      maxPreset: 'standard',
+      wakeDuetOnEvents: true,
+    },
     agents: {
       claude: {
         enabled: true,
@@ -106,6 +118,14 @@ export class StateStore {
         dotsBridge: {
           ...defaults.settings.dotsBridge,
           ...(parsed.settings?.dotsBridge ?? {}),
+        },
+        driveSync: {
+          ...defaults.settings.driveSync,
+          ...(parsed.settings?.driveSync ?? {}),
+        },
+        remoteControl: {
+          ...defaults.settings.remoteControl,
+          ...(parsed.settings?.remoteControl ?? {}),
         },
         agents: {
           claude: {
@@ -182,7 +202,15 @@ export class StateStore {
           const parsed = JSON.parse(bakRaw) as Partial<PersistedData>;
           return {
             version: 1,
-            settings: { ...defaults.settings, ...(parsed.settings ?? {}) },
+            settings: {
+              ...defaults.settings,
+              ...(parsed.settings ?? {}),
+              driveSync: { ...defaults.settings.driveSync, ...(parsed.settings?.driveSync ?? {}) },
+              remoteControl: {
+                ...defaults.settings.remoteControl,
+                ...(parsed.settings?.remoteControl ?? {}),
+              },
+            },
             missions: parsed.missions ?? [],
           };
         } catch {
@@ -204,6 +232,12 @@ export class StateStore {
       dotsBridge: patch.dotsBridge
         ? { ...this.data.settings.dotsBridge, ...patch.dotsBridge }
         : this.data.settings.dotsBridge,
+      driveSync: patch.driveSync
+        ? { ...this.data.settings.driveSync, ...patch.driveSync }
+        : this.data.settings.driveSync,
+      remoteControl: patch.remoteControl
+        ? { ...this.data.settings.remoteControl, ...patch.remoteControl }
+        : this.data.settings.remoteControl,
       agents: patch.agents
         ? {
             claude: { ...this.data.settings.agents.claude, ...patch.agents.claude },
