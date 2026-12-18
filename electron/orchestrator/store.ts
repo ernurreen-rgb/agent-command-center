@@ -2,7 +2,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import type { AgentId, AppSettings, Mission, ProjectContext, QuotaBucket } from './types';
-import { DEFAULT_DOTS_SYSTEM_PROMPT, DEFAULT_DUET_SYSTEM_PROMPT } from './dotsBridge';
+import { DEFAULT_DOTS_SYSTEM_PROMPT, DEFAULT_DUET_SYSTEM_PROMPT } from './cloudPrompts';
+import { isLegacyDefaultPrompt } from './cloudMcp';
+
+/**
+ * A saved prompt that is byte-for-byte an earlier built-in default was never customized:
+ * upgrade it to the current default (otherwise the old copy hides tools added later).
+ */
+function migrateCloudPrompts(dotsBridge: AppSettings['dotsBridge']): AppSettings['dotsBridge'] {
+  return {
+    ...dotsBridge,
+    systemPrompt: isLegacyDefaultPrompt('dots', dotsBridge.systemPrompt)
+      ? DEFAULT_DOTS_SYSTEM_PROMPT
+      : dotsBridge.systemPrompt,
+    duetSystemPrompt: isLegacyDefaultPrompt('duet', dotsBridge.duetSystemPrompt)
+      ? DEFAULT_DUET_SYSTEM_PROMPT
+      : dotsBridge.duetSystemPrompt,
+  };
+}
 
 export interface PersistedData {
   version: 1;
@@ -115,10 +132,10 @@ export class StateStore {
       const mergedSettings: AppSettings = {
         ...defaults.settings,
         ...(parsed.settings ?? {}),
-        dotsBridge: {
+        dotsBridge: migrateCloudPrompts({
           ...defaults.settings.dotsBridge,
           ...(parsed.settings?.dotsBridge ?? {}),
-        },
+        }),
         driveSync: {
           ...defaults.settings.driveSync,
           ...(parsed.settings?.driveSync ?? {}),
