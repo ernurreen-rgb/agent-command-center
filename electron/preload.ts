@@ -97,7 +97,10 @@ const api = {
     ipcRenderer.invoke('cc:start-dots-tunnel', provider),
   stopDotsTunnel: () => ipcRenderer.invoke('cc:stop-dots-tunnel'),
   configureNgrokToken: (token: string) => ipcRenderer.invoke('cc:configure-ngrok-token', token),
-  revokeDotsConnections: () => ipcRenderer.invoke('cc:revoke-dots-connections'),
+  revokeDotsConnections: (scope?: 'all' | 'dots' | 'duet') =>
+    ipcRenderer.invoke('cc:revoke-dots-connections', scope),
+  generateDuetApiKey: () => ipcRenderer.invoke('cc:generate-duet-api-key'),
+  revokeDuetApiKey: () => ipcRenderer.invoke('cc:revoke-duet-api-key'),
 
   onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => {
     const handler = (_ev: Electron.IpcRendererEvent, snapshot: OrchestratorSnapshot) =>

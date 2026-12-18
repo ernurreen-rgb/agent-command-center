@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import type { AgentId, AppSettings, Mission, ProjectContext, QuotaBucket } from './types';
-import { DEFAULT_DOTS_SYSTEM_PROMPT } from './dotsBridge';
+import { DEFAULT_DOTS_SYSTEM_PROMPT, DEFAULT_DUET_SYSTEM_PROMPT } from './dotsBridge';
 
 export interface PersistedData {
   version: 1;
@@ -40,6 +40,9 @@ export function getDefaultSettings(): AppSettings {
       publicUrl: '',
       ngrokDomain: '',
       systemPrompt: DEFAULT_DOTS_SYSTEM_PROMPT,
+      duetSystemPrompt: DEFAULT_DUET_SYSTEM_PROMPT,
+      duetWebhookUrl: '',
+      duetWebhookToken: '',
     },
     agents: {
       claude: {
@@ -60,6 +63,11 @@ export function getDefaultSettings(): AppSettings {
       dots: {
         enabled: false,
         role: 'Cloud Always-On Agent (deep web research, GitHub/PR workflows, async tasks via OpenAI Dots MCP)',
+        model: '',
+      },
+      duet: {
+        enabled: false,
+        role: 'Cloud Proactive Agent (workspace research, analysis, browser & async workflows via Claude Duet MCP)',
         model: '',
       },
     },
@@ -115,6 +123,10 @@ export class StateStore {
           dots: {
             ...defaults.settings.agents.dots,
             ...(parsed.settings?.agents?.dots ?? {}),
+          },
+          duet: {
+            ...defaults.settings.agents.duet,
+            ...(parsed.settings?.agents?.duet ?? {}),
           },
         },
         customPaths: {
@@ -203,6 +215,10 @@ export class StateStore {
             dots: {
               ...this.data.settings.agents.dots,
               ...patch.agents.dots,
+            },
+            duet: {
+              ...this.data.settings.agents.duet,
+              ...patch.agents.duet,
             },
           }
         : this.data.settings.agents,

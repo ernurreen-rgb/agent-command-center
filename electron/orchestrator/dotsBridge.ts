@@ -15,11 +15,14 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+export type CloudBridgeAgent = 'dots' | 'duet';
+
 interface RegisteredClient {
   clientId: string;
   clientSecret?: string;
   clientName: string;
   redirectUris: string[];
+  agent?: CloudBridgeAgent | 'any';
   createdAt: string;
 }
 
@@ -30,6 +33,8 @@ interface AuthCodeRecord {
   codeChallenge?: string;
   codeChallengeMethod?: string;
   scope: string;
+  resource?: string;
+  agent?: CloudBridgeAgent | 'any';
   expiresAt: number;
 }
 
@@ -38,12 +43,14 @@ interface StoredToken {
   refreshToken: string;
   clientId: string;
   scope: string;
+  agent?: CloudBridgeAgent | 'any';
   createdAt: string;
   expiresAt: number;
 }
 
 interface StoredSubscription {
   id: string;
+  agent?: CloudBridgeAgent;
   eventName: string;
   channel: string;
   url: string;
@@ -56,10 +63,12 @@ interface PersistedDotsState {
   clients: RegisteredClient[];
   tokens: StoredToken[];
   subscriptions: StoredSubscription[];
+  duetApiKey?: string;
 }
 
 export interface DotsTaskRecord {
   id: string;
+  targetAgent: CloudBridgeAgent;
   missionId: string;
   from: AgentId | 'user';
   title: string;
@@ -76,11 +85,13 @@ export interface DotsBridgeCallbacks {
   onGetTeamStatus: () => Promise<unknown>;
   onGetProjectDiff: () => Promise<unknown>;
   onDelegateLocal: (payload: {
+    sourceAgent?: CloudBridgeAgent;
     targetAgent: AgentId;
     taskTitle: string;
     prompt: string;
   }) => Promise<{ ok: boolean; agent: AgentId; output: string; error?: string }>;
   onSendReport: (payload: {
+    sourceAgent?: CloudBridgeAgent;
     title: string;
     summary: string;
     status: ReportStatus;
@@ -98,6 +109,7 @@ export interface DotsBridgeCallbacks {
     clientId: string;
     redirectUri: string;
     scope: string;
+    targetAgent?: CloudBridgeAgent | 'any';
   }) => Promise<boolean>;
 }
 
@@ -111,7 +123,44 @@ const CONSENT_COOLDOWN_MS = 15_000;
 const TRUSTED_BROWSER_ORIGINS = new Set([
   'https://chatgpt.com',
   'https://chat.openai.com',
+  'https://claude.ai',
+  'https://claude.com',
+  'https://console.anthropic.com',
 ]);
+
+function inferCloudAgentFromMetadata(opts: {
+  resource?: string;
+  redirectUri?: string;
+  redirectUris?: string[];
+  clientName?: string;
+}): CloudBridgeAgent | 'any' {
+  const res = (opts.resource || '').toLowerCase();
+  if (res.includes('/mcp/duet')) return 'duet';
+  if (/\/mcp\/?$/.test(res)) return 'dots';
+
+  const uris = [...(opts.redirectUris ?? []), ...(opts.redirectUri ? [opts.redirectUri] : [])];
+  for (const raw of uris) {
+    try {
+      const host = new URL(raw).hostname.toLowerCase();
+      if (/(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/i.test(host)) return 'duet';
+      if (/(^|\.)(chatgpt\.com|openai\.com)$/i.test(host)) return 'dots';
+    } catch {
+      // ignore invalid URI
+    }
+  }
+
+  const name = (opts.clientName || '').toLowerCase();
+  if (name.includes('claude') || name.includes('duet') || name.includes('anthropic')) return 'duet';
+  if (name.includes('chatgpt') || name.includes('openai') || name.includes('dots')) return 'dots';
+
+  return 'any';
+}
+
+function maskApiKey(key?: string): string | undefined {
+  if (!key) return undefined;
+  if (key.length <= 16) return `${key.slice(0, 4)}…`;
+  return `${key.slice(0, 13)}…${key.slice(-4)}`;
+}
 
 function isAllowedRedirectUri(uri: string): boolean {
   try {
@@ -314,130 +363,165 @@ from <task_name>:
 === ОГРАНИЧЕНИЯ БЕЗОПАСНОСТИ ===
 - Не выполняй деструктивные операции, пуши в \`main\`, force-push или действия с продакшеном без явного подтверждения пользователя.`;
 
-const MCP_TOOLS = [
-  {
-    name: 'get_connection_status',
-    description:
-      'Verify that OpenAI Dots is connected to Agent Command Center (ACC) on the user desktop and inspect available local AI coding agents (Claude, Codex, Antigravity) and active subscriptions.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'get_pending_tasks',
-    description:
-      'List pending tasks delegated from Agent Command Center (or the user / Claude / Antigravity) to OpenAI Dots.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'report_task_progress',
-    description:
-      'Stream a short live progress update back to Agent Command Center while working on a delegated task.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        task_id: { type: 'string', description: 'Task ID received from app.message.created or get_pending_tasks' },
-        message: { type: 'string', description: 'Concise progress update shown live in ACC' },
-      },
-      required: ['task_id', 'message'],
-    },
-  },
-  {
-    name: 'reply_to_task',
-    description:
-      'Submit the final answer for a delegated ACC task. Always call this when finished handling an app.message.created event so the waiting mission in ACC receives your result.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        task_id: { type: 'string', description: 'Task ID received from app.message.created or get_pending_tasks' },
-        response: { type: 'string', description: 'Clear Markdown response/result for the user or Chief AI' },
-        status: {
-          type: 'string',
-          enum: ['completed', 'failed'],
-          default: 'completed',
-          description: 'Completion status',
-        },
-      },
-      required: ['task_id', 'response'],
-    },
-  },
-  {
-    name: 'delegate_to_local_agent',
-    description:
-      'Delegate a local repository coding, review, or testing task directly to a local AI harness running on the user desktop (claude, codex, or antigravity) via Agent Command Center.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target_agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
-        task_title: { type: 'string', description: 'Short 3-8 word task title' },
-        prompt: { type: 'string', description: 'Detailed instructions for the local agent' },
-      },
-      required: ['target_agent', 'task_title', 'prompt'],
-    },
-  },
-  {
-    name: 'send_report',
-    description:
-      'Publish an executive report card directly into the active Agent Command Center mission feed.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        title: { type: 'string' },
-        summary: { type: 'string' },
-        status: {
-          type: 'string',
-          enum: ['done', 'in_progress', 'needs_approval', 'blocked', 'info'],
-          default: 'done',
-        },
-        files_changed: { type: 'array', items: { type: 'string' } },
-        risks: { type: 'array', items: { type: 'string' } },
-        next_steps: { type: 'array', items: { type: 'string' } },
-      },
-      required: ['title', 'summary'],
-    },
-  },
-  {
-    name: 'get_team_status',
-    description: 'Check installed local AI agents, active mission, and live busy/idle state in ACC.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'get_project_diff',
-    description: 'Inspect current Git changed files and unified diff in the active ACC mission workspace.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-];
+export const DEFAULT_DUET_SYSTEM_PROMPT = `Ты — Claude Duet, облачный проактивный агент, подключённый к десктопному приложению пользователя Agent Command Center (MCP-сервер \`agent-command-center-duet\`).
 
-const MCP_EVENT_CATALOG = [
-  {
-    name: 'app.message.created',
-    description:
-      'Fired whenever Agent Command Center (the user or Chief AI) sends a new task or message to OpenAI Dots. Subscribe with channel="default", then answer via reply_to_task(task_id, response).',
-    delivery: ['webhook'],
-    inputSchema: {
-      type: 'object',
-      properties: {
-        channel: {
-          type: 'string',
-          default: 'default',
-          description: 'Channel name to subscribe to (use "default")',
+=== ПОДКЛЮЧЕНИЕ И ПРОВЕРКА ЗАДАЧ ===
+При проверке связи, периодическом обходе или по запросу пользователя:
+1. Вызови \`get_connection_status\`, чтобы проверить соединение с \`agent-command-center-duet\` и увидеть доступных локальных агентов (\`claude\`, \`codex\`, \`antigravity\`).
+2. Если твой клиент поддерживает MCP Events — подпишись на \`app.message.created\` с \`channel="duet"\`.
+3. Вызови \`get_pending_tasks\`, чтобы забрать задачи, делегированные тебе из ACC.
+
+=== ОБРАБОТКА ЗАДАЧ ИЗ ACC ===
+Когда приходит задача (\`task_id\`, \`mission_id\`, \`from\`, \`title\`, \`prompt\`, \`project_path\`):
+1. Отправь короткий статус через \`report_task_progress(task_id, "Принял задачу в Claude Duet, начинаю работу...")\`.
+2. Выполни облачную часть работы (исследование, анализ, документы, браузер, подключённые сервисы).
+3. Если нужно прочитать локальные файлы, посмотреть Git diff или выполнить правки/тесты на ПК пользователя (\`project_path\`) — вызывай инструменты ACC:
+   - \`get_team_status()\` — проверить локальную команду
+   - \`get_project_diff()\` — посмотреть текущие изменения в репозитории
+   - \`delegate_to_local_agent(target_agent, task_title, prompt)\` — поручить локальную задачу \`claude\`, \`codex\` или \`antigravity\`
+4. По ходу длинной задачи присылай короткие апдейты через \`report_task_progress(task_id, ...)\`.
+5. По завершении ОБЯЗАТЕЛЬНО вызови \`reply_to_task(task_id, response, status="completed")\` (или \`status="failed"\` при ошибке), чтобы ACC получил финальный ответ. Если задача требует итоговой карточки в ленте — дополнительно вызови \`send_report\`.
+
+=== ОГРАНИЧЕНИЯ БЕЗОПАСНОСТИ ===
+- Не выполняй деструктивные операции, пуши в \`main\`, force-push или изменения в продакшене без явного подтверждения пользователя.`;
+
+function getMcpToolsForAgent(agent: CloudBridgeAgent) {
+  const agentLabel = agent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+  return [
+    {
+      name: 'get_connection_status',
+      description: `Verify that ${agentLabel} is connected to Agent Command Center (ACC) on the user desktop and inspect available local AI coding agents (Claude, Codex, Antigravity) and active subscriptions.`,
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'get_pending_tasks',
+      description: `List pending tasks delegated from Agent Command Center (or the user / Claude / Codex / Antigravity) to ${agentLabel}.`,
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'report_task_progress',
+      description:
+        'Stream a short live progress update back to Agent Command Center while working on a delegated task.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          task_id: {
+            type: 'string',
+            description: 'Task ID received from app.message.created or get_pending_tasks',
+          },
+          message: { type: 'string', description: 'Concise progress update shown live in ACC' },
+        },
+        required: ['task_id', 'message'],
+      },
+    },
+    {
+      name: 'reply_to_task',
+      description:
+        'Submit the final answer for a delegated ACC task. Always call this when finished handling an ACC task so the waiting mission in ACC receives your result.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          task_id: {
+            type: 'string',
+            description: 'Task ID received from app.message.created or get_pending_tasks',
+          },
+          response: {
+            type: 'string',
+            description: 'Clear Markdown response/result for the user or Chief AI',
+          },
+          status: {
+            type: 'string',
+            enum: ['completed', 'failed'],
+            default: 'completed',
+            description: 'Completion status',
+          },
+        },
+        required: ['task_id', 'response'],
+      },
+    },
+    {
+      name: 'delegate_to_local_agent',
+      description:
+        'Delegate a local repository coding, review, or testing task directly to a local AI harness running on the user desktop (claude, codex, or antigravity) via Agent Command Center.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target_agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
+          task_title: { type: 'string', description: 'Short 3-8 word task title' },
+          prompt: { type: 'string', description: 'Detailed instructions for the local agent' },
+        },
+        required: ['target_agent', 'task_title', 'prompt'],
+      },
+    },
+    {
+      name: 'send_report',
+      description:
+        'Publish an executive report card directly into the active Agent Command Center mission feed.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          summary: { type: 'string' },
+          status: {
+            type: 'string',
+            enum: ['done', 'in_progress', 'needs_approval', 'blocked', 'info'],
+            default: 'done',
+          },
+          files_changed: { type: 'array', items: { type: 'string' } },
+          risks: { type: 'array', items: { type: 'string' } },
+          next_steps: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['title', 'summary'],
+      },
+    },
+    {
+      name: 'get_team_status',
+      description: 'Check installed local AI agents, active mission, and live busy/idle state in ACC.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'get_project_diff',
+      description: 'Inspect current Git changed files and unified diff in the active ACC mission workspace.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+  ];
+}
+
+function getMcpEventCatalogForAgent(agent: CloudBridgeAgent) {
+  const agentLabel = agent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+  const defaultChannel = agent === 'duet' ? 'duet' : 'default';
+  return [
+    {
+      name: 'app.message.created',
+      description: `Fired whenever Agent Command Center (the user or Chief AI) sends a new task or message to ${agentLabel}. Subscribe with channel="${defaultChannel}", then answer via reply_to_task(task_id, response).`,
+      delivery: ['webhook'],
+      inputSchema: {
+        type: 'object',
+        properties: {
+          channel: {
+            type: 'string',
+            default: defaultChannel,
+            description: `Channel name to subscribe to (use "${defaultChannel}")`,
+          },
         },
       },
-    },
-    payloadSchema: {
-      type: 'object',
-      properties: {
-        task_id: { type: 'string' },
-        mission_id: { type: 'string' },
-        channel: { type: 'string' },
-        from: { type: 'string' },
-        title: { type: 'string' },
-        prompt: { type: 'string' },
-        project_path: { type: 'string' },
-        created_at: { type: 'string' },
+      payloadSchema: {
+        type: 'object',
+        properties: {
+          task_id: { type: 'string' },
+          mission_id: { type: 'string' },
+          channel: { type: 'string' },
+          from: { type: 'string' },
+          title: { type: 'string' },
+          prompt: { type: 'string' },
+          project_path: { type: 'string' },
+          created_at: { type: 'string' },
+        },
+        required: ['task_id', 'prompt'],
       },
-      required: ['task_id', 'prompt'],
     },
-  },
-];
+  ];
+}
 
 export class DotsBridgeServer {
   private readonly statePath: string;
@@ -452,6 +536,7 @@ export class DotsBridgeServer {
   private tunnelUrl = '';
   private tunnelError?: string;
   private lastActivityAt?: string;
+  private duetLastActivityAt?: string;
   private manualTunnelStop = false;
   private isShuttingDown = false;
   private tunnelStarting = false;
@@ -494,6 +579,7 @@ export class DotsBridgeServer {
         clients: Array.isArray(parsed.clients) ? parsed.clients : [],
         tokens: Array.isArray(parsed.tokens) ? parsed.tokens : [],
         subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
+        duetApiKey: typeof parsed.duetApiKey === 'string' && parsed.duetApiKey ? parsed.duetApiKey : undefined,
       };
     } catch {
       return { clients: [], tokens: [], subscriptions: [] };
@@ -689,12 +775,33 @@ export class DotsBridgeServer {
         ? 'custom'
         : undefined;
 
+    const allSubs = this.state.subscriptions.map((s) => ({
+      id: s.id,
+      agent: (s.agent ?? 'dots') as CloudBridgeAgent,
+      eventName: s.eventName,
+      channel: s.channel,
+      createdAt: s.createdAt,
+      refreshBefore: s.refreshBefore,
+    }));
+    const dotsSubs = allSubs.filter((s) => s.agent === 'dots');
+    const duetSubs = allSubs.filter((s) => s.agent === 'duet');
+    const nowMs = Date.now();
+    const validTokens = this.state.tokens.filter((t) => t.expiresAt > nowMs);
+    const dotsTokensCount = validTokens.filter(
+      (t) => (t.agent ?? 'dots') === 'dots' || t.agent === 'any'
+    ).length;
+    const duetTokensCount = validTokens.filter(
+      (t) => t.agent === 'duet' || t.agent === 'any'
+    ).length;
+    const allTasks = Array.from(this.tasks.values());
+
     return {
       running: Boolean(this.server && this.runningPort > 0),
       port: this.runningPort || this.settings.port || 47821,
       localUrl,
       publicUrl: pub,
       mcpEndpointUrl: pub ? `${pub}/mcp` : '',
+      duetEndpointUrl: pub ? `${pub}/mcp/duet` : '',
       tunnelActive: Boolean(this.tunnelUrl || this.settings.publicUrl?.trim()),
       tunnelProvider: activeProvider,
       tunnelAvailable: {
@@ -706,18 +813,22 @@ export class DotsBridgeServer {
       reconnecting: Boolean(this.reconnectTimer),
       tunnelError: this.tunnelError,
       oauthClientsCount: this.state.clients.length,
-      activeTokensCount: this.state.tokens.length,
-      subscriptions: this.state.subscriptions.map((s) => ({
-        id: s.id,
-        eventName: s.eventName,
-        channel: s.channel,
-        createdAt: s.createdAt,
-        refreshBefore: s.refreshBefore,
-      })),
-      pendingTasksCount: Array.from(this.tasks.values()).filter(
-        (t) => t.status === 'pending' || t.status === 'in_progress'
+      activeTokensCount: validTokens.length,
+      dotsTokensCount,
+      duetTokensCount,
+      subscriptions: allSubs,
+      dotsSubscriptions: dotsSubs,
+      duetSubscriptions: duetSubs,
+      pendingTasksCount: allTasks.filter(
+        (t) => t.targetAgent === 'dots' && (t.status === 'pending' || t.status === 'in_progress')
       ).length,
+      duetPendingTasksCount: allTasks.filter(
+        (t) => t.targetAgent === 'duet' && (t.status === 'pending' || t.status === 'in_progress')
+      ).length,
+      duetApiKeySet: Boolean(this.state.duetApiKey),
+      duetApiKeyPreview: maskApiKey(this.state.duetApiKey),
       lastActivityAt: this.lastActivityAt,
+      duetLastActivityAt: this.duetLastActivityAt,
     };
   }
 
@@ -1019,14 +1130,40 @@ export class DotsBridgeServer {
     this.callbacks.onStatusChanged();
   }
 
-  revokeAllConnections(): void {
-    this.state = { clients: [], tokens: [], subscriptions: [] };
-    this.authCodes.clear();
+  generateDuetApiKey(): string {
+    const key = `acc_duet_${crypto.randomBytes(24).toString('hex')}`;
+    this.state.duetApiKey = key;
+    this.saveState();
+    this.callbacks.onStatusChanged();
+    return key;
+  }
+
+  revokeDuetApiKey(): void {
+    delete this.state.duetApiKey;
+    this.saveState();
+    this.callbacks.onStatusChanged();
+  }
+
+  revokeAllConnections(scope: 'all' | 'dots' | 'duet' = 'all'): void {
+    if (scope === 'all') {
+      this.state = { clients: [], tokens: [], subscriptions: [] };
+      this.authCodes.clear();
+    } else if (scope === 'dots') {
+      this.state.clients = this.state.clients.filter((c) => (c.agent ?? 'dots') !== 'dots');
+      this.state.tokens = this.state.tokens.filter((t) => (t.agent ?? 'dots') !== 'dots');
+      this.state.subscriptions = this.state.subscriptions.filter((s) => (s.agent ?? 'dots') !== 'dots');
+    } else if (scope === 'duet') {
+      this.state.clients = this.state.clients.filter((c) => c.agent !== 'duet');
+      this.state.tokens = this.state.tokens.filter((t) => t.agent !== 'duet');
+      this.state.subscriptions = this.state.subscriptions.filter((s) => s.agent !== 'duet');
+      delete this.state.duetApiKey;
+    }
     this.saveState();
     this.callbacks.onStatusChanged();
   }
 
   dispatchTask(params: {
+    targetAgent?: CloudBridgeAgent;
     missionId: string;
     from: AgentId | 'user';
     title: string;
@@ -1038,9 +1175,12 @@ export class DotsBridgeServer {
     promise: Promise<{ ok: boolean; outputText: string; errorText?: string; aborted?: boolean }>;
     abort: () => void;
   } {
-    const taskId = `dot_${crypto.randomBytes(6).toString('hex')}`;
+    const targetAgent: CloudBridgeAgent = params.targetAgent ?? 'dots';
+    const prefix = targetAgent === 'duet' ? 'duet' : 'dot';
+    const taskId = `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
     const record: DotsTaskRecord = {
       id: taskId,
+      targetAgent,
       missionId: params.missionId,
       from: params.from,
       title: params.title,
@@ -1081,36 +1221,88 @@ export class DotsBridgeServer {
     task: DotsTaskRecord,
     onProgress?: (line: string) => void
   ): Promise<void> {
-    const subs = this.state.subscriptions.filter((s) => s.eventName === 'app.message.created');
+    const tag = task.targetAgent === 'duet' ? '[duet]' : '[dots]';
+    const subs = this.state.subscriptions.filter(
+      (s) => s.eventName === 'app.message.created' && (s.agent ?? 'dots') === task.targetAgent
+    );
     if (subs.length === 0) {
+      // Optional outbound wake-up webhook for Claude Duet (e.g. Claude Code Routine /fire trigger)
+      const duetHookUrl =
+        task.targetAgent === 'duet' ? (this.settings.duetWebhookUrl || '').trim() : '';
+      if (duetHookUrl && isAllowedRedirectUri(duetHookUrl)) {
+        const headers: Record<string, string> = {};
+        const hookTok = (this.settings.duetWebhookToken || '').trim();
+        if (hookTok) {
+          headers.Authorization = `Bearer ${hookTok}`;
+        }
+        const wakePayload = JSON.stringify({
+          context: [
+            `New task from Agent Command Center (task_id: ${task.id}, mission_id: ${task.missionId}).`,
+            `Connect to MCP server agent-command-center-duet, call get_pending_tasks(), handle the task, and call reply_to_task(task_id="${task.id}", response=...).`,
+            '',
+            `Title: ${task.title}`,
+            `Project: ${task.projectPath}`,
+            `Prompt:\n${task.prompt}`,
+          ].join('\n'),
+          task_id: task.id,
+          mission_id: task.missionId,
+          from: task.from,
+          title: task.title,
+          prompt: task.prompt,
+          project_path: task.projectPath,
+          created_at: task.createdAt,
+        });
+        try {
+          const res = await postWebhookJson(duetHookUrl, headers, wakePayload, 15_000);
+          if (res.status >= 200 && res.status < 300) {
+            this.duetLastActivityAt = new Date().toISOString();
+            this.callbacks.onStatusChanged();
+            onProgress?.(
+              `${tag} Отправлен webhook-триггер пробуждения (HTTP ${res.status}) — ожидаю ответ Claude Duet через reply_to_task…`
+            );
+            return;
+          }
+          onProgress?.(
+            `${tag} Webhook пробуждения вернул HTTP ${res.status}: ${res.text.slice(0, 120)} (задача остаётся в get_pending_tasks())`
+          );
+          return;
+        } catch (err) {
+          onProgress?.(
+            `${tag} Ошибка webhook пробуждения: ${err instanceof Error ? err.message : String(err)} (задача остаётся в get_pending_tasks())`
+          );
+          return;
+        }
+      }
+
       onProgress?.(
-        '[dots] Задача поставлена в очередь get_pending_tasks(). Нет активных webhook-подписок — попроси свой Dot подписаться на app.message.created или вызвать get_pending_tasks().'
+        task.targetAgent === 'duet'
+          ? `${tag} Задача поставлена в очередь get_pending_tasks() для Claude Duet. Проверь задачи в Duet или укажи Routine Webhook в Настройках для мгновенного пробуждения.`
+          : `${tag} Задача поставлена в очередь get_pending_tasks(). Нет активных webhook-подписок — попроси свой Dot подписаться на app.message.created или вызвать get_pending_tasks().`
       );
       return;
     }
 
     const eventId = `evt_${crypto.randomBytes(8).toString('hex')}`;
     const timestamp = new Date().toISOString();
-    const payload = {
-      eventId,
-      name: 'app.message.created',
-      timestamp,
-      data: {
-        task_id: task.id,
-        mission_id: task.missionId,
-        channel: 'default',
-        from: task.from,
-        title: task.title,
-        prompt: task.prompt,
-        project_path: task.projectPath,
-        created_at: task.createdAt,
-      },
-      cursor: null,
-    };
-    const rawBody = JSON.stringify(payload);
-
     let delivered = 0;
     for (const sub of subs) {
+      const payload = {
+        eventId,
+        name: 'app.message.created',
+        timestamp,
+        data: {
+          task_id: task.id,
+          mission_id: task.missionId,
+          channel: sub.channel || (task.targetAgent === 'duet' ? 'duet' : 'default'),
+          from: task.from,
+          title: task.title,
+          prompt: task.prompt,
+          project_path: task.projectPath,
+          created_at: task.createdAt,
+        },
+        cursor: null,
+      };
+      const rawBody = JSON.stringify(payload);
       const tsSec = Math.floor(Date.now() / 1000);
       const signature = signStandardWebhook(sub.secret, eventId, tsSec, rawBody);
       try {
@@ -1126,19 +1318,25 @@ export class DotsBridgeServer {
         );
         if (res.status >= 200 && res.status < 300) {
           delivered++;
-          onProgress?.(`[dots] Отправлено MCP-событие app.message.created → ${sub.id} (ожидаю ответ Dot…)`);
+          const agentLabel = task.targetAgent === 'duet' ? 'Duet' : 'Dot';
+          onProgress?.(`${tag} Отправлено MCP-событие app.message.created → ${sub.id} (ожидаю ответ ${agentLabel}…)`);
         } else {
-          onProgress?.(`[dots] Webhook ${sub.id} вернул HTTP ${res.status}: ${res.text.slice(0, 120)}`);
+          onProgress?.(`${tag} Webhook ${sub.id} вернул HTTP ${res.status}: ${res.text.slice(0, 120)}`);
         }
       } catch (err) {
         onProgress?.(
-          `[dots] Ошибка доставки webhook ${sub.id}: ${err instanceof Error ? err.message : String(err)}`
+          `${tag} Ошибка доставки webhook ${sub.id}: ${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
 
     if (delivered > 0) {
-      this.lastActivityAt = new Date().toISOString();
+      const nowIso = new Date().toISOString();
+      if (task.targetAgent === 'duet') {
+        this.duetLastActivityAt = nowIso;
+      } else {
+        this.lastActivityAt = nowIso;
+      }
       this.callbacks.onStatusChanged();
     }
   }
@@ -1185,7 +1383,7 @@ export class DotsBridgeServer {
     }
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version'
+      'Content-Type, Authorization, X-API-Key, Accept, Mcp-Session-Id, MCP-Protocol-Version'
     );
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate');
@@ -1281,22 +1479,29 @@ export class DotsBridgeServer {
     try {
       // Health check
       if (req.method === 'GET' && pathname === '/health') {
+        const dotsSubs = this.state.subscriptions.filter((s) => (s.agent ?? 'dots') === 'dots').length;
+        const duetSubs = this.state.subscriptions.filter((s) => s.agent === 'duet').length;
         this.sendJson(res, 200, {
           ok: true,
-          service: 'agent-command-center-dots-bridge',
+          service: 'agent-command-center-cloud-bridge',
+          endpoints: ['/mcp', '/mcp/duet'],
           subscriptions: this.state.subscriptions.length,
+          dotsSubscriptions: dotsSubs,
+          duetSubscriptions: duetSubs,
         });
         return;
       }
 
-      // RFC 9728 OAuth Protected Resource Metadata
+      // RFC 9728 OAuth Protected Resource Metadata (Dots /mcp and Claude Duet /mcp/duet)
       if (
         req.method === 'GET' &&
         (pathname === '/.well-known/oauth-protected-resource' ||
-          pathname === '/.well-known/oauth-protected-resource/mcp')
+          pathname === '/.well-known/oauth-protected-resource/mcp' ||
+          pathname === '/.well-known/oauth-protected-resource/mcp/duet')
       ) {
+        const isDuetMeta = pathname.endsWith('/mcp/duet');
         this.sendJson(res, 200, {
-          resource: `${origin}/mcp`,
+          resource: isDuetMeta ? `${origin}/mcp/duet` : `${origin}/mcp`,
           authorization_servers: [origin],
           bearer_methods_supported: ['header'],
           scopes_supported: ['mcp:tools', 'mcp:events', 'offline_access'],
@@ -1304,11 +1509,15 @@ export class DotsBridgeServer {
         return;
       }
 
-      // RFC 8414 OAuth Authorization Server Metadata
+      // RFC 8414 OAuth Authorization Server Metadata (root & path-inserted variants)
       if (
         req.method === 'GET' &&
         (pathname === '/.well-known/oauth-authorization-server' ||
-          pathname === '/.well-known/openid-configuration')
+          pathname === '/.well-known/oauth-authorization-server/mcp' ||
+          pathname === '/.well-known/oauth-authorization-server/mcp/duet' ||
+          pathname === '/.well-known/openid-configuration' ||
+          pathname === '/.well-known/openid-configuration/mcp' ||
+          pathname === '/.well-known/openid-configuration/mcp/duet')
       ) {
         this.sendJson(res, 200, {
           issuer: origin,
@@ -1341,7 +1550,13 @@ export class DotsBridgeServer {
           });
           return;
         }
-        const clientName = String(body.client_name || 'OpenAI Dots / ChatGPT').slice(0, 100);
+        const inferredAgent = inferCloudAgentFromMetadata({
+          redirectUris,
+          clientName: typeof body.client_name === 'string' ? body.client_name : undefined,
+        });
+        const fallbackName =
+          inferredAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots / ChatGPT';
+        const clientName = String(body.client_name || fallbackName).slice(0, 100);
         const authMethod = String(body.token_endpoint_auth_method || 'none');
 
         // Registration is unauthenticated: cap stored clients, evicting the oldest without tokens.
@@ -1357,6 +1572,7 @@ export class DotsBridgeServer {
           clientSecret: authMethod === 'none' ? undefined : clientSecret,
           clientName,
           redirectUris,
+          agent: inferredAgent,
           createdAt: new Date().toISOString(),
         });
         this.saveState();
@@ -1383,6 +1599,7 @@ export class DotsBridgeServer {
           const codeChallenge = reqUrl.searchParams.get('code_challenge') || '';
           const codeChallengeMethod = reqUrl.searchParams.get('code_challenge_method') || 'S256';
           const scope = reqUrl.searchParams.get('scope') || 'mcp:tools mcp:events offline_access';
+          const resource = reqUrl.searchParams.get('resource') || '';
 
           // Never redirect to an unvalidated redirect_uri: show the error here instead.
           const checked = this.validateAuthorizeClient(clientId, redirectUri);
@@ -1394,7 +1611,13 @@ export class DotsBridgeServer {
             this.sendHtmlError(res, 400, 'Требуется PKCE (code_challenge_method=S256).');
             return;
           }
-          const clientName = checked.client.clientName || 'OpenAI Dots / ChatGPT';
+          const targetAgent = inferCloudAgentFromMetadata({
+            resource,
+            redirectUri,
+            clientName: checked.client.clientName,
+          });
+          const agentBrand = targetAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+          const clientName = checked.client.clientName || agentBrand;
 
           const esc = (s: string) =>
             s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -1410,7 +1633,7 @@ export class DotsBridgeServer {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Подключение OpenAI Dots — Agent Command Center</title>
+  <title>Подключение ${esc(agentBrand)} — Agent Command Center</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f7f7f5; color: #1f1f1e; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
     .card { width: 100%; max-width: 420px; background: #fff; border: 1px solid #eaeae6; border-radius: 16px; padding: 28px; box-shadow: 0 10px 30px rgba(0,0,0,0.06); }
@@ -1424,7 +1647,7 @@ export class DotsBridgeServer {
 </head>
 <body>
   <div class="card">
-    <h1>Подключить к Agent Command Center?</h1>
+    <h1>Подключить ${esc(agentBrand)} к ACC?</h1>
     <p>Клиент <strong>${esc(clientName)}</strong> запрашивает доступ к MCP-инструментам и событиям твоего Agent Command Center (Claude, Codex, Antigravity).</p>
     <div class="meta">Права: ${esc(scope)}<br />Возврат на: ${esc(new URL(redirectUri).host)}</div>
     <p>После нажатия «Разрешить» подтвердите подключение в окне Agent Command Center на своём компьютере.</p>
@@ -1435,6 +1658,7 @@ export class DotsBridgeServer {
       <input type="hidden" name="code_challenge" value="${esc(codeChallenge)}" />
       <input type="hidden" name="code_challenge_method" value="${esc(codeChallengeMethod)}" />
       <input type="hidden" name="scope" value="${esc(scope)}" />
+      <input type="hidden" name="resource" value="${esc(resource)}" />
       <button type="submit" name="decision" value="deny">Отмена</button>
       <button type="submit" name="decision" value="approve" class="primary">Разрешить подключение</button>
     </form>
@@ -1454,6 +1678,7 @@ export class DotsBridgeServer {
           const codeChallenge = form.get('code_challenge') || '';
           const codeChallengeMethod = form.get('code_challenge_method') || 'S256';
           const scope = form.get('scope') || 'mcp:tools mcp:events offline_access';
+          const resource = form.get('resource') || '';
 
           const checked = this.validateAuthorizeClient(clientId, redirectUri);
           if ('error' in checked) {
@@ -1464,6 +1689,12 @@ export class DotsBridgeServer {
             this.sendHtmlError(res, 400, 'Требуется PKCE (code_challenge_method=S256).');
             return;
           }
+
+          const targetAgent = inferCloudAgentFromMetadata({
+            resource,
+            redirectUri,
+            clientName: checked.client.clientName,
+          });
 
           const target = new URL(redirectUri);
           const deny = () => {
@@ -1497,6 +1728,7 @@ export class DotsBridgeServer {
                     clientId,
                     redirectUri,
                     scope,
+                    targetAgent,
                   }),
                   new Promise<boolean>((resolve) => {
                     consentTimer = setTimeout(() => resolve(false), CONSENT_TIMEOUT_MS);
@@ -1523,6 +1755,8 @@ export class DotsBridgeServer {
             codeChallenge,
             codeChallengeMethod,
             scope,
+            resource,
+            agent: targetAgent,
             expiresAt: Date.now() + 5 * 60_000,
           });
           target.searchParams.set('code', code);
@@ -1575,19 +1809,38 @@ export class DotsBridgeServer {
             return;
           }
 
+          const tokenAgent =
+            inferCloudAgentFromMetadata({
+              resource: params.resource || rec.resource,
+              redirectUri: rec.redirectUri,
+              clientName: codeClient?.clientName,
+            }) !== 'any'
+              ? inferCloudAgentFromMetadata({
+                  resource: params.resource || rec.resource,
+                  redirectUri: rec.redirectUri,
+                  clientName: codeClient?.clientName,
+                })
+              : rec.agent ?? codeClient?.agent ?? 'any';
+
           const accessToken = `acc_at_${crypto.randomBytes(24).toString('hex')}`;
           const refreshToken = `acc_rt_${crypto.randomBytes(24).toString('hex')}`;
           const expiresIn = 30 * 24 * 3600;
+          const nowIso = new Date().toISOString();
           this.state.tokens.push({
             accessToken,
             refreshToken,
             clientId: rec.clientId,
             scope: rec.scope,
-            createdAt: new Date().toISOString(),
+            agent: tokenAgent,
+            createdAt: nowIso,
             expiresAt: Date.now() + expiresIn * 1000,
           });
           this.saveState();
-          this.lastActivityAt = new Date().toISOString();
+          if (tokenAgent === 'duet') {
+            this.duetLastActivityAt = nowIso;
+          } else {
+            this.lastActivityAt = nowIso;
+          }
           this.callbacks.onStatusChanged();
 
           this.sendJson(res, 200, {
@@ -1652,20 +1905,40 @@ export class DotsBridgeServer {
         return;
       }
 
-      // Streamable HTTP MCP endpoint (/mcp)
-      if (pathname === '/mcp') {
-        // OAuth can only be switched off for purely local use: once a tunnel or public URL is
-        // active, anyone with the address could otherwise run local agents.
+      // Streamable HTTP MCP endpoints (/mcp for OpenAI Dots, /mcp/duet for Claude Duet)
+      if (pathname === '/mcp' || pathname === '/mcp/duet') {
+        const cloudAgent: CloudBridgeAgent = pathname === '/mcp/duet' ? 'duet' : 'dots';
+
+        // OAuth (or Duet static API key) can only be switched off for purely local use:
+        // once a tunnel or public URL is active, anyone with the address could otherwise run local agents.
         if (this.settings.requireOAuth || this.isPubliclyExposed()) {
           const authHeader = String(req.headers.authorization || '');
           const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-          const valid = bearer
-            ? this.state.tokens.some((t) => t.accessToken === bearer && t.expiresAt > Date.now())
+          const apiKeyHeader = String(req.headers['x-api-key'] || '').trim();
+          const nowMs = Date.now();
+
+          const oauthValid = bearer
+            ? this.state.tokens.some((t) => {
+                if (t.expiresAt <= nowMs || !safeEqual(t.accessToken, bearer)) return false;
+                const tokScope = t.agent ?? 'dots';
+                return tokScope === 'any' || tokScope === cloudAgent;
+              })
             : false;
-          if (!valid) {
+
+          const duetKeyValid =
+            cloudAgent === 'duet' &&
+            Boolean(this.state.duetApiKey) &&
+            ((Boolean(bearer) && safeEqual(bearer, this.state.duetApiKey!)) ||
+              (Boolean(apiKeyHeader) && safeEqual(apiKeyHeader, this.state.duetApiKey!)));
+
+          if (!oauthValid && !duetKeyValid) {
+            const metaPath =
+              cloudAgent === 'duet'
+                ? '/.well-known/oauth-protected-resource/mcp/duet'
+                : '/.well-known/oauth-protected-resource';
             res.setHeader(
               'WWW-Authenticate',
-              `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`
+              `Bearer resource_metadata="${origin}${metaPath}"`
             );
             this.sendJson(res, 401, { error: 'unauthorized' });
             return;
@@ -1701,14 +1974,20 @@ export class DotsBridgeServer {
             params?: Record<string, unknown>;
           };
 
-          this.lastActivityAt = new Date().toISOString();
-          const rpcRes = await this.handleMcpJsonRpc(msg);
+          const nowIso = new Date().toISOString();
+          if (cloudAgent === 'duet') {
+            this.duetLastActivityAt = nowIso;
+          } else {
+            this.lastActivityAt = nowIso;
+          }
+          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent);
           if (rpcRes === null) {
             res.writeHead(202);
             res.end();
             return;
           }
-          res.setHeader('Mcp-Session-Id', String(req.headers['mcp-session-id'] || 'acc-dots-session'));
+          const defaultSessionId = cloudAgent === 'duet' ? 'acc-duet-session' : 'acc-dots-session';
+          res.setHeader('Mcp-Session-Id', String(req.headers['mcp-session-id'] || defaultSessionId));
           this.sendJson(res, 200, rpcRes);
           return;
         }
@@ -1722,14 +2001,21 @@ export class DotsBridgeServer {
     }
   }
 
-  private async handleMcpJsonRpc(msg: {
-    id?: string | number | null;
-    method?: string;
-    params?: Record<string, unknown>;
-  }): Promise<unknown | null> {
+  private async handleMcpJsonRpc(
+    msg: {
+      id?: string | number | null;
+      method?: string;
+      params?: Record<string, unknown>;
+    },
+    cloudAgent: CloudBridgeAgent
+  ): Promise<unknown | null> {
     const { id, method, params = {} } = msg;
 
-    if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
+    if (
+      method === 'notifications/initialized' ||
+      method === 'notifications/cancelled' ||
+      (id === undefined && typeof method === 'string' && method.startsWith('notifications/'))
+    ) {
       return null;
     }
 
@@ -1739,7 +2025,10 @@ export class DotsBridgeServer {
 
     if (method === 'initialize') {
       const clientVer = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2026-07-28';
-      const instructions = (this.settings.systemPrompt ?? DEFAULT_DOTS_SYSTEM_PROMPT).trim();
+      const instructions =
+        cloudAgent === 'duet'
+          ? (this.settings.duetSystemPrompt ?? DEFAULT_DUET_SYSTEM_PROMPT).trim()
+          : (this.settings.systemPrompt ?? DEFAULT_DOTS_SYSTEM_PROMPT).trim();
       return {
         jsonrpc: '2.0',
         id,
@@ -1750,8 +2039,8 @@ export class DotsBridgeServer {
             events: {},
           },
           serverInfo: {
-            name: 'agent-command-center',
-            version: '1.0.0',
+            name: cloudAgent === 'duet' ? 'agent-command-center-duet' : 'agent-command-center',
+            version: '1.0.1',
           },
           ...(instructions ? { instructions } : {}),
         },
@@ -1762,14 +2051,22 @@ export class DotsBridgeServer {
       return {
         jsonrpc: '2.0',
         id,
-        result: { tools: MCP_TOOLS },
+        result: { tools: getMcpToolsForAgent(cloudAgent) },
       };
+    }
+
+    if (method === 'resources/list') {
+      return { jsonrpc: '2.0', id, result: { resources: [] } };
+    }
+
+    if (method === 'prompts/list') {
+      return { jsonrpc: '2.0', id, result: { prompts: [] } };
     }
 
     if (method === 'tools/call') {
       const toolName = String(params.name || '');
       const args = (params.arguments ?? {}) as Record<string, unknown>;
-      const result = await this.executeTool(toolName, args);
+      const result = await this.executeTool(toolName, args, cloudAgent);
       return {
         jsonrpc: '2.0',
         id,
@@ -1779,19 +2076,20 @@ export class DotsBridgeServer {
       };
     }
 
-    // OpenAI MCP Events (2026-07-28)
+    // MCP Events (OpenAI 2026-07-28 / SEP-3415)
     if (method === 'events/list') {
       return {
         jsonrpc: '2.0',
         id,
-        result: { events: MCP_EVENT_CATALOG },
+        result: { events: getMcpEventCatalogForAgent(cloudAgent) },
       };
     }
 
     if (method === 'events/subscribe') {
       const eventName = String(params.name || 'app.message.created');
       const evArgs = (params.arguments ?? {}) as Record<string, unknown>;
-      const channel = String(evArgs.channel || 'default');
+      const defaultChannel = cloudAgent === 'duet' ? 'duet' : 'default';
+      const channel = String(evArgs.channel || defaultChannel);
       const delivery = (params.delivery ?? {}) as Record<string, unknown>;
       const callbackUrl = String(delivery.url || delivery.callbackUrl || '').trim();
       const secret = String(delivery.secret || '').trim();
@@ -1870,12 +2168,18 @@ export class DotsBridgeServer {
       const now = new Date();
       const refreshBefore = new Date(now.getTime() + 24 * 3600_000).toISOString();
 
-      // Replace previous subscription with same URL + eventName to avoid duplicates
+      // Replace previous subscription with same agent + URL + eventName to avoid duplicates
       this.state.subscriptions = this.state.subscriptions.filter(
-        (s) => !(s.url === callbackUrl && s.eventName === eventName)
+        (s) =>
+          !(
+            (s.agent ?? 'dots') === cloudAgent &&
+            s.url === callbackUrl &&
+            s.eventName === eventName
+          )
       );
       this.state.subscriptions.push({
         id: subId,
+        agent: cloudAgent,
         eventName,
         channel,
         url: callbackUrl,
@@ -1920,13 +2224,21 @@ export class DotsBridgeServer {
 
   private async executeTool(
     name: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    cloudAgent: CloudBridgeAgent
   ): Promise<unknown> {
+    const tag = cloudAgent === 'duet' ? '[duet]' : '[dots]';
+    const agentDisplay = cloudAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+
     if (name === 'get_connection_status') {
       const team = await this.callbacks.onGetTeamStatus();
-      const instructions = (this.settings.systemPrompt ?? DEFAULT_DOTS_SYSTEM_PROMPT).trim();
+      const instructions =
+        cloudAgent === 'duet'
+          ? (this.settings.duetSystemPrompt ?? DEFAULT_DUET_SYSTEM_PROMPT).trim()
+          : (this.settings.systemPrompt ?? DEFAULT_DOTS_SYSTEM_PROMPT).trim();
       return {
         connected: true,
+        agent: cloudAgent,
         bridge: this.getStatus(),
         team,
         ...(instructions ? { system_instructions: instructions } : {}),
@@ -1935,10 +2247,13 @@ export class DotsBridgeServer {
 
     if (name === 'get_pending_tasks') {
       const pending = Array.from(this.tasks.values()).filter(
-        (t) => t.status === 'pending' || t.status === 'in_progress'
+        (t) =>
+          t.targetAgent === cloudAgent &&
+          (t.status === 'pending' || t.status === 'in_progress')
       );
       return {
         ok: true,
+        agent: cloudAgent,
         count: pending.length,
         tasks: pending.map((t) => ({
           task_id: t.id,
@@ -1957,13 +2272,20 @@ export class DotsBridgeServer {
       const taskId = String(args.task_id || '');
       const message = String(args.message || '').trim();
       const task = this.tasks.get(taskId);
-      if (!task) return { ok: false, error: `Unknown task_id: ${taskId}` };
+      if (!task || task.targetAgent !== cloudAgent) {
+        return { ok: false, error: `Unknown task_id: ${taskId}` };
+      }
       task.status = 'in_progress';
       if (message) {
         task.progressLines.push(message);
-        this.waiters.get(taskId)?.onProgress?.(`[dots] ${message}`);
+        this.waiters.get(taskId)?.onProgress?.(`${tag} ${message}`);
       }
-      this.lastActivityAt = new Date().toISOString();
+      const nowIso = new Date().toISOString();
+      if (cloudAgent === 'duet') {
+        this.duetLastActivityAt = nowIso;
+      } else {
+        this.lastActivityAt = nowIso;
+      }
       this.callbacks.onStatusChanged();
       return { ok: true, task_id: taskId };
     }
@@ -1973,7 +2295,9 @@ export class DotsBridgeServer {
       const response = String(args.response || '').trim();
       const status = String(args.status || 'completed') === 'failed' ? 'failed' : 'completed';
       const task = this.tasks.get(taskId);
-      if (!task) return { ok: false, error: `Unknown task_id: ${taskId}` };
+      if (!task || task.targetAgent !== cloudAgent) {
+        return { ok: false, error: `Unknown task_id: ${taskId}` };
+      }
 
       task.status = status;
       task.response = response;
@@ -1986,7 +2310,12 @@ export class DotsBridgeServer {
           errorText: status === 'failed' ? response : undefined,
         });
       }
-      this.lastActivityAt = new Date().toISOString();
+      const nowIso = new Date().toISOString();
+      if (cloudAgent === 'duet') {
+        this.duetLastActivityAt = nowIso;
+      } else {
+        this.lastActivityAt = nowIso;
+      }
       this.callbacks.onStatusChanged();
       return { ok: true, task_id: taskId, delivered: true };
     }
@@ -1997,15 +2326,17 @@ export class DotsBridgeServer {
         return { ok: false, error: 'target_agent must be claude, codex, or antigravity' };
       }
       return this.callbacks.onDelegateLocal({
+        sourceAgent: cloudAgent,
         targetAgent: target,
-        taskTitle: String(args.task_title || 'Task from OpenAI Dots'),
+        taskTitle: String(args.task_title || `Task from ${agentDisplay}`),
         prompt: String(args.prompt || ''),
       });
     }
 
     if (name === 'send_report') {
       return this.callbacks.onSendReport({
-        title: String(args.title || 'Отчёт от OpenAI Dots'),
+        sourceAgent: cloudAgent,
+        title: String(args.title || `Отчёт от ${agentDisplay}`),
         summary: String(args.summary || ''),
         status: (args.status as ReportStatus) || 'done',
         filesChanged: Array.isArray(args.files_changed) ? args.files_changed.map(String) : [],

@@ -3,7 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { StateStore, normalizeProjectKey } from '../electron/orchestrator/store';
-import { DEFAULT_DOTS_SYSTEM_PROMPT } from '../electron/orchestrator/dotsBridge';
+import {
+  DEFAULT_DOTS_SYSTEM_PROMPT,
+  DEFAULT_DUET_SYSTEM_PROMPT,
+} from '../electron/orchestrator/dotsBridge';
 
 describe('StateStore persistence and recovery', () => {
   let tmpDir: string;
@@ -16,12 +19,14 @@ describe('StateStore persistence and recovery', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('hydrates default settings including Dots systemPrompt on fresh init', () => {
+  it('hydrates default settings including Dots and Duet systemPrompts on fresh init', () => {
     const store = new StateStore(tmpDir);
     const settings = store.getSettings();
     expect(settings.chiefAgent).toBe('claude');
     expect(settings.dotsBridge.port).toBe(47821);
     expect(settings.dotsBridge.systemPrompt).toBe(DEFAULT_DOTS_SYSTEM_PROMPT);
+    expect(settings.dotsBridge.duetSystemPrompt).toBe(DEFAULT_DUET_SYSTEM_PROMPT);
+    expect(settings.agents.duet.enabled).toBe(false);
   });
 
   it('recovers cleanly from corrupt JSON state file without throwing', () => {

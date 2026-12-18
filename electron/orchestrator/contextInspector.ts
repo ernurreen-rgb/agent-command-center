@@ -696,19 +696,23 @@ function inspectAgyContext(
   };
 }
 
-function inspectDotsContext(
+function inspectCloudAgentContext(
+  agent: 'dots' | 'duet',
   mission: Mission,
   settings: AppSettings,
   projectContext?: ProjectContext
 ): AgentContextBreakdown {
-  const dotsRuns = mission.runs.filter((r) => r.agent === 'dots');
+  const isDuet = agent === 'duet';
+  const defaultLabel = isDuet ? 'Claude Duet' : 'OpenAI Dots';
+  const accentColor = isDuet ? '#B25480' : '#6F5FD6';
+  const agentRuns = mission.runs.filter((r) => r.agent === agent);
   const memoryInfo = collectMemoryAndInstructions(mission.projectPath, projectContext);
-  if (dotsRuns.length === 0) {
-    return buildEmptyBreakdown('dots', settings.agents.dots?.model || 'OpenAI Dots', memoryInfo);
+  if (agentRuns.length === 0) {
+    return buildEmptyBreakdown(agent, settings.agents[agent]?.model || defaultLabel, memoryInfo);
   }
   const contextWindow = 1_000_000;
   let msgChars = 0;
-  for (const r of dotsRuns) {
+  for (const r of agentRuns) {
     msgChars += (r.prompt?.length ?? 0) + (r.outputText?.length ?? 0);
   }
   const msgTokens = Math.round(msgChars / 3.8);
@@ -720,7 +724,7 @@ function inspectDotsContext(
       label: 'Обмен сообщениями через MCP',
       tokens: msgTokens,
       percent: roundPct(msgTokens, contextWindow),
-      color: '#6F5FD6',
+      color: accentColor,
     });
   }
   if (memoryInfo.tokens > 0) {
@@ -734,9 +738,9 @@ function inspectDotsContext(
   }
   const freeTokens = Math.max(0, contextWindow - usedTokens);
   return {
-    agent: 'dots',
-    model: 'OpenAI Dots (Cloud)',
-    sessionId: mission.sessions.dots || dotsRuns[dotsRuns.length - 1]?.id,
+    agent,
+    model: `${defaultLabel} (Cloud)`,
+    sessionId: mission.sessions[agent] || agentRuns[agentRuns.length - 1]?.id,
     hasSession: true,
     source: 'agy_runs',
     contextWindow,
@@ -762,6 +766,7 @@ export function inspectMissionContext(
     claude: inspectClaudeContext(mission, settings, projectContext),
     codex: inspectCodexContext(mission, settings, projectContext),
     antigravity: inspectAgyContext(mission, settings, projectContext),
-    dots: inspectDotsContext(mission, settings, projectContext),
+    dots: inspectCloudAgentContext('dots', mission, settings, projectContext),
+    duet: inspectCloudAgentContext('duet', mission, settings, projectContext),
   };
 }

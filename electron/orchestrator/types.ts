@@ -1,4 +1,4 @@
-export type AgentId = 'claude' | 'codex' | 'antigravity' | 'dots';
+export type AgentId = 'claude' | 'codex' | 'antigravity' | 'dots' | 'duet';
 
 export type WorkspaceMode = 'worktree' | 'direct';
 
@@ -89,10 +89,14 @@ export interface DotsBridgeSettings {
   ngrokDomain?: string;
   autoStartTunnel?: boolean;
   systemPrompt?: string;
+  duetSystemPrompt?: string;
+  duetWebhookUrl?: string;
+  duetWebhookToken?: string;
 }
 
 export interface DotsSubscriptionSummary {
   id: string;
+  agent?: 'dots' | 'duet';
   eventName: string;
   channel: string;
   createdAt: string;
@@ -105,6 +109,7 @@ export interface DotsBridgeStatus {
   localUrl: string;
   publicUrl: string;
   mcpEndpointUrl: string;
+  duetEndpointUrl: string;
   tunnelActive: boolean;
   tunnelProvider?: 'ngrok' | 'cloudflared' | 'ssh' | 'custom';
   tunnelAvailable: { ngrok: boolean; cloudflared: boolean; ssh?: boolean };
@@ -113,9 +118,17 @@ export interface DotsBridgeStatus {
   tunnelError?: string;
   oauthClientsCount: number;
   activeTokensCount: number;
+  dotsTokensCount: number;
+  duetTokensCount: number;
   subscriptions: DotsSubscriptionSummary[];
+  dotsSubscriptions: DotsSubscriptionSummary[];
+  duetSubscriptions: DotsSubscriptionSummary[];
   pendingTasksCount: number;
+  duetPendingTasksCount: number;
+  duetApiKeySet: boolean;
+  duetApiKeyPreview?: string;
   lastActivityAt?: string;
+  duetLastActivityAt?: string;
 }
 
 export interface AppSettings {

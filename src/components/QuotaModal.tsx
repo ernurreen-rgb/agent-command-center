@@ -19,7 +19,7 @@ interface QuotaModalProps {
   onSelectMission?: (missionId: string) => void;
 }
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
 
 function barColorClass(pct: number): string {
   if (pct >= 50) return 'bg-[#3D8B68]';
@@ -83,6 +83,7 @@ export const QuotaModal: React.FC<QuotaModalProps> = ({
       codex: { runs: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, durationMs: 0, costUsd: 0 },
       antigravity: { runs: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, durationMs: 0, costUsd: 0 },
       dots: { runs: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, durationMs: 0, costUsd: 0 },
+      duet: { runs: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, durationMs: 0, costUsd: 0 },
     };
 
     const missionRows: Array<{
@@ -254,7 +255,7 @@ export const QuotaModal: React.FC<QuotaModalProps> = ({
                       </span>
                     </div>
 
-                    {cli.installed && id !== 'dots' && (
+                    {cli.installed && id !== 'dots' && id !== 'duet' && (
                       <button
                         type="button"
                         onClick={() => void window.commandCenter.openCliLogin(id)}

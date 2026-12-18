@@ -86,7 +86,7 @@ const SUGGESTIONS = [
   'Реализуй фичу в worktree и пришли отчёт',
 ];
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -513,7 +513,7 @@ export const DirectiveComposer: React.FC<DirectiveComposerProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {effectiveAgent !== 'dots' && (
+            {effectiveAgent !== 'dots' && effectiveAgent !== 'duet' && (
               <>
                 <CleanSelect
                   value={selectedModel}

@@ -73,7 +73,7 @@ type TimelineEntry =
       item: ApprovalRequest;
     };
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
 
 const MISSION_TEMPLATES: Array<{ label: string; prompt: string }> = [
   {
@@ -433,6 +433,7 @@ export default function App() {
       codex: 0,
       antigravity: 0,
       dots: 0,
+      duet: 0,
     };
     for (const agent of AGENTS) {
       counts[agent] = fullTimeline.filter((e) =>
@@ -495,6 +496,8 @@ export default function App() {
     activeMission?.sessions?.claude,
     activeMission?.sessions?.codex,
     activeMission?.sessions?.antigravity,
+    activeMission?.sessions?.dots,
+    activeMission?.sessions?.duet,
   ]);
 
   const handleOpenDiff = useCallback(() => setDiffOpen(true), []);
@@ -813,6 +816,12 @@ export default function App() {
           filterCounts={filterCounts}
           runningAgents={runningAgentsInMission}
           dotsVisible={Boolean(snapshot.dotsStatus?.running || settings.dotsBridge?.enabled)}
+          duetVisible={Boolean(
+            settings.agents.duet?.enabled ||
+              snapshot.dotsStatus?.duetTokensCount ||
+              snapshot.dotsStatus?.duetSubscriptions?.length ||
+              snapshot.dotsStatus?.duetApiKeySet
+          )}
           agentScopeMode={agentScopeMode}
           previewOpen={previewOpen}
           teamDrawerOpen={teamDrawerOpen}
@@ -1074,7 +1083,7 @@ export default function App() {
               projectContext={activeProjectContext}
               cliStatuses={snapshot.cliStatuses}
               availableModels={
-                snapshot.availableModels ?? { claude: [], codex: [], antigravity: [], dots: [] }
+                snapshot.availableModels ?? { claude: [], codex: [], antigravity: [], dots: [], duet: [] }
               }
               authQuotas={snapshot.authQuotas}
               contextMap={missionContext}

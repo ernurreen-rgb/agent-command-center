@@ -37,7 +37,7 @@ import {
 } from './cliDetect';
 import { LocalBridgeServer } from './bridgeServer';
 import { inspectMissionContext } from './contextInspector';
-import { DotsBridgeServer } from './dotsBridge';
+import { DotsBridgeServer, type CloudBridgeAgent } from './dotsBridge';
 import { runCliAgent, type RunAgentResult } from './runners';
 import {
   createMissionWorktree,
@@ -61,17 +61,18 @@ export interface EngineCallbacks {
     target: string,
     opts?: { revealOnly?: boolean }
   ) => Promise<{ ok: boolean; message: string }>;
-  /** Desktop confirmation for a new OpenAI Dots OAuth connection; resolve false to deny. */
+  /** Desktop confirmation for a new Cloud MCP (Dots / Duet) OAuth connection; resolve false to deny. */
   onConfirmDotsConnection?: (info: {
     clientName: string;
     clientId: string;
     redirectUri: string;
     scope: string;
+    targetAgent?: CloudBridgeAgent | 'any';
   }) => Promise<boolean>;
   onLaunchAtLoginChanged?: (enabled: boolean) => void;
 }
 
-const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
+const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
 
 export class OrchestratorEngine {
   private readonly store: StateStore;
@@ -127,6 +128,7 @@ export class OrchestratorEngine {
       codex: { id: 'codex', name: 'Codex CLI', installed: false },
       antigravity: { id: 'antigravity', name: 'Antigravity', installed: false },
       dots: { id: 'dots', name: 'OpenAI Dots', installed: false, detail: 'Cloud MCP Bridge' },
+      duet: { id: 'duet', name: 'Claude Duet', installed: false, detail: 'Cloud MCP Bridge (/mcp/duet)' },
     };
 
     this.availableModels = {
@@ -134,6 +136,7 @@ export class OrchestratorEngine {
       codex: [],
       antigravity: [],
       dots: [{ id: 'dots-cloud', label: 'OpenAI Dots (облачный агент)' }],
+      duet: [{ id: 'duet-cloud', label: 'Claude Duet (облачный агент)' }],
     };
 
     const initTs = new Date().toISOString();
@@ -142,6 +145,7 @@ export class OrchestratorEngine {
       codex: { agent: 'codex', checkedAt: initTs, loggedIn: null, quotas: [] },
       antigravity: { agent: 'antigravity', checkedAt: initTs, loggedIn: null, quotas: [] },
       dots: { agent: 'dots', checkedAt: initTs, loggedIn: null, plan: 'Cloud MCP', quotas: [] },
+      duet: { agent: 'duet', checkedAt: initTs, loggedIn: null, plan: 'Cloud MCP', quotas: [] },
     };
 
     this.liveAgents = {
@@ -149,6 +153,7 @@ export class OrchestratorEngine {
       codex: { agent: 'codex', state: 'idle' },
       antigravity: { agent: 'antigravity', state: 'idle' },
       dots: { agent: 'dots', state: 'idle' },
+      duet: { agent: 'duet', state: 'idle' },
     };
 
     this.dotsBridge = new DotsBridgeServer(dataDir, this.store.getSettings().dotsBridge, {
@@ -164,12 +169,14 @@ export class OrchestratorEngine {
         const active = this.store.getMissions()[0];
         return active ? this.getMissionDiff(active.id) : { isGitRepo: false, worktreePath: '', changedFiles: [], diff: '', canMerge: false };
       },
-      onDelegateLocal: async ({ targetAgent, taskTitle, prompt }) => {
+      onDelegateLocal: async ({ sourceAgent, targetAgent, taskTitle, prompt }) => {
+        const cloudChief: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
+        const brand = cloudChief === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
         let mission = this.store.getMissions().find((m) => !m.archived);
         if (!mission) {
           mission = this.createMission({
-            title: `OpenAI Dots: ${taskTitle.slice(0, 40)}`,
-            chiefAgent: 'dots',
+            title: `${brand}: ${taskTitle.slice(0, 40)}`,
+            chiefAgent: cloudChief,
           });
         }
         this.callbacks.onFocusMission?.(mission.id);
@@ -181,17 +188,18 @@ export class OrchestratorEngine {
           reuseSession: true,
         });
       },
-      onSendReport: async (payload) => {
+      onSendReport: async ({ sourceAgent, ...payload }) => {
+        const cloudAuthor: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
         let mission = this.store.getMissions().find((m) => !m.archived);
         if (!mission) {
           mission = this.createMission({
             title: payload.title.slice(0, 50),
-            chiefAgent: 'dots',
+            chiefAgent: cloudAuthor,
           });
         }
         return this.handleReport({
           missionId: mission.id,
-          author: 'dots',
+          author: cloudAuthor,
           ...payload,
         });
       },
@@ -320,31 +328,78 @@ export class OrchestratorEngine {
 
   private syncDotsStatusIntoAgentMaps(): void {
     const st = this.dotsBridge.getStatus();
-    const subCount = st.subscriptions.length;
+    const nowIso = new Date().toISOString();
+
+    const dotsSubCount = st.dotsSubscriptions.length;
     this.cliStatuses.dots = {
       id: 'dots',
       name: 'OpenAI Dots',
       installed: st.running,
       version:
-        subCount > 0
-          ? `MCP · ${subCount} подп.`
+        dotsSubCount > 0
+          ? `MCP · ${dotsSubCount} подп.`
           : st.running
             ? `MCP :${st.port}`
             : undefined,
       detail: st.running
         ? st.mcpEndpointUrl || st.localUrl
-        : 'Включи встроенный MCP-мост Dots в Настройках',
+        : 'Включи встроенный MCP-мост в Настройках',
     };
     this.authQuotas.dots = {
       agent: 'dots',
-      checkedAt: new Date().toISOString(),
+      checkedAt: nowIso,
       loggedIn:
-        subCount > 0 || st.activeTokensCount > 0
+        dotsSubCount > 0 || st.dotsTokensCount > 0
           ? true
           : st.running
             ? null
             : false,
-      account: subCount > 0 ? `${subCount} подписок` : st.tunnelActive ? 'Туннель активен' : undefined,
+      account:
+        dotsSubCount > 0
+          ? `${dotsSubCount} подписок`
+          : st.dotsTokensCount > 0
+            ? 'OAuth подключён'
+            : st.tunnelActive
+              ? 'Туннель активен'
+              : undefined,
+      plan: 'Cloud MCP',
+      quotas: [],
+    };
+
+    const duetSubCount = st.duetSubscriptions.length;
+    const duetConnected = duetSubCount > 0 || st.duetTokensCount > 0 || st.duetApiKeySet;
+    this.cliStatuses.duet = {
+      id: 'duet',
+      name: 'Claude Duet',
+      installed: st.running,
+      version:
+        duetSubCount > 0
+          ? `MCP · ${duetSubCount} подп.`
+          : st.duetTokensCount > 0
+            ? 'MCP · OAuth'
+            : st.duetApiKeySet
+              ? 'MCP · Key'
+              : st.running
+                ? `MCP :${st.port}`
+                : undefined,
+      detail: st.running
+        ? st.duetEndpointUrl || (st.localUrl ? `${st.localUrl}/mcp/duet` : '')
+        : 'Включи встроенный MCP-мост в Настройках',
+    };
+    this.authQuotas.duet = {
+      agent: 'duet',
+      checkedAt: nowIso,
+      loggedIn: duetConnected ? true : st.running ? null : false,
+      account:
+        duetSubCount > 0
+          ? `${duetSubCount} подписок`
+          : st.duetTokensCount > 0
+            ? 'OAuth подключён'
+            : st.duetApiKeySet
+              ? 'API-ключ активен'
+              : st.tunnelActive
+                ? 'Туннель активен'
+                : undefined,
       plan: 'Cloud MCP',
       quotas: [],
     };
@@ -475,14 +530,29 @@ export class OrchestratorEngine {
     return this.dotsBridge.configureNgrokToken(token);
   }
 
-  revokeDotsConnections(): { ok: boolean } {
-    this.dotsBridge.revokeAllConnections();
+  revokeDotsConnections(scope: 'all' | 'dots' | 'duet' = 'all'): { ok: boolean } {
+    this.dotsBridge.revokeAllConnections(scope);
     this.syncDotsStatusIntoAgentMaps();
     this.emitSnapshot();
     return { ok: true };
   }
 
-  private async runDotsAgentTurn(params: {
+  generateDuetApiKey(): { ok: boolean; apiKey: string } {
+    const apiKey = this.dotsBridge.generateDuetApiKey();
+    this.syncDotsStatusIntoAgentMaps();
+    this.emitSnapshot();
+    return { ok: true, apiKey };
+  }
+
+  revokeDuetApiKey(): { ok: boolean } {
+    this.dotsBridge.revokeDuetApiKey();
+    this.syncDotsStatusIntoAgentMaps();
+    this.emitSnapshot();
+    return { ok: true };
+  }
+
+  private async runCloudAgentTurn(params: {
+    targetAgent: CloudBridgeAgent;
     missionId: string;
     runId: string;
     from: AgentId | 'user';
@@ -493,6 +563,7 @@ export class OrchestratorEngine {
   }): Promise<RunAgentResult> {
     const startMs = Date.now();
     const { taskId, promise, abort } = this.dotsBridge.dispatchTask({
+      targetAgent: params.targetAgent,
       missionId: params.missionId,
       from: params.from,
       title: params.title,
@@ -841,6 +912,8 @@ export class OrchestratorEngine {
     const settings = this.store.getSettings();
     const candidates = ALL_AGENTS.filter(
       (a) =>
+        a !== 'dots' &&
+        a !== 'duet' &&
         !exclude.includes(a) &&
         this.cliStatuses[a]?.installed &&
         settings.agents[a]?.enabled &&
@@ -1249,8 +1322,9 @@ export class OrchestratorEngine {
     );
 
     const result =
-      target === 'dots'
-        ? await this.runDotsAgentTurn({
+      target === 'dots' || target === 'duet'
+        ? await this.runCloudAgentTurn({
+            targetAgent: target,
             missionId,
             runId,
             from: 'user',
@@ -1548,8 +1622,9 @@ ${directiveBody}`;
     );
 
     const result =
-      chief === 'dots'
-        ? await this.runDotsAgentTurn({
+      chief === 'dots' || chief === 'duet'
+        ? await this.runCloudAgentTurn({
+            targetAgent: chief,
             missionId,
             runId,
             from: 'user',
@@ -1822,8 +1897,9 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     );
 
     const result =
-      target === 'dots'
-        ? await this.runDotsAgentTurn({
+      target === 'dots' || target === 'duet'
+        ? await this.runCloudAgentTurn({
+            targetAgent: target,
             missionId: mission.id,
             runId,
             from: mission.chiefAgent,

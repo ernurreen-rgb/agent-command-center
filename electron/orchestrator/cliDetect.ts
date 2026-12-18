@@ -12,6 +12,7 @@ const DISPLAY_NAMES: Record<AgentId, string> = {
   codex: 'Codex CLI',
   antigravity: 'Antigravity',
   dots: 'OpenAI Dots',
+  duet: 'Claude Duet',
 };
 
 function getNpmGlobalDir(): string {
@@ -243,6 +244,12 @@ export async function detectAllClis(
       installed: false,
       detail: 'Подключается через встроенный MCP-мост в Настройках',
     },
+    duet: {
+      id: 'duet',
+      name: DISPLAY_NAMES.duet,
+      installed: false,
+      detail: 'Подключается через встроенный MCP-мост (/mcp/duet) в Настройках',
+    },
   };
 }
 
@@ -398,6 +405,7 @@ export async function discoverAllModels(
     codex: codexModels,
     antigravity: agyModels,
     dots: [{ id: 'dots-cloud', label: 'OpenAI Dots (облачный агент)' }],
+    duet: [{ id: 'duet-cloud', label: 'Claude Duet (облачный агент)' }],
   };
 }
 
@@ -785,6 +793,13 @@ export async function probeAllAuthQuotas(
     antigravity,
     dots: {
       agent: 'dots',
+      checkedAt: new Date().toISOString(),
+      loggedIn: null,
+      plan: 'Cloud MCP',
+      quotas: [],
+    },
+    duet: {
+      agent: 'duet',
       checkedAt: new Date().toISOString(),
       loggedIn: null,
       plan: 'Cloud MCP',

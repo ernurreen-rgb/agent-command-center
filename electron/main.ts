@@ -723,6 +723,11 @@ function registerIpcHandlers(): void {
         return { ok: true };
       }
 
+      if (run.agent === 'duet') {
+        void shell.openExternal('https://claude.ai');
+        return { ok: true };
+      }
+
       const cli = snap?.cliStatuses[run.agent];
       if (!cli?.installed || !cli.executablePath) {
         return { ok: false, message: `${run.agent} CLI не установлен.` };
@@ -848,8 +853,16 @@ function registerIpcHandlers(): void {
     return engine?.configureNgrokToken(token);
   });
 
-  ipcMain.handle('cc:revoke-dots-connections', () => {
-    return engine?.revokeDotsConnections();
+  ipcMain.handle('cc:revoke-dots-connections', (_ev, scope?: 'all' | 'dots' | 'duet') => {
+    return engine?.revokeDotsConnections(scope);
+  });
+
+  ipcMain.handle('cc:generate-duet-api-key', () => {
+    return engine?.generateDuetApiKey();
+  });
+
+  ipcMain.handle('cc:revoke-duet-api-key', () => {
+    return engine?.revokeDuetApiKey();
   });
 }
 
@@ -912,19 +925,24 @@ if (!gotLock) {
           return false;
         }
         const isOpenAiHost = /(^|\.)(chatgpt\.com|openai\.com)$/i.test(redirectHost);
+        const isAnthropicHost = /(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/i.test(redirectHost);
+        const isTrustedHost = isOpenAiHost || isAnthropicHost;
+        const isDuet = info.targetAgent === 'duet' || isAnthropicHost;
+        const serviceTitle = isDuet ? 'Подключение Claude Duet' : 'Подключение OpenAI Dots';
+        const expectedProvider = isDuet ? 'Claude / Claude Duet' : 'ChatGPT / OpenAI Dots';
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 110_000);
         try {
           const { response } = await dialog.showMessageBox(mainWindow, {
             type: 'warning',
-            title: 'Подключение OpenAI Dots',
+            title: serviceTitle,
             message: `Разрешить подключение «${info.clientName.slice(0, 80)}»?`,
             detail: [
-              `Адрес возврата: ${redirectHost}${isOpenAiHost ? '' : '  ⚠ это НЕ chatgpt.com / openai.com'}`,
+              `Адрес возврата: ${redirectHost}${isTrustedHost ? '' : '  ⚠ неизвестный домен (не claude.ai и не chatgpt.com)'}`,
               `Права: ${info.scope.slice(0, 120)}`,
               '',
               'Подключённый клиент сможет запускать ваших локальных агентов (Claude, Codex, Antigravity) с доступом к файлам и командам.',
-              'Разрешайте, только если вы сами прямо сейчас подключаете ChatGPT. Если вы этого не делали — нажмите «Отклонить» и остановите туннель.',
+              `Разрешайте, только если вы сами прямо сейчас подключаете ${expectedProvider}. Если вы этого не делали — нажмите «Отклонить» и остановите туннель.`,
             ].join('\n'),
             buttons: ['Отклонить', 'Разрешить'],
             defaultId: 0,

@@ -39,7 +39,29 @@ interface SettingsModalProps {
   onToggleAgyMcp: (enable: boolean) => Promise<{ ok: boolean; message: string }>;
 }
 
-const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots'];
+const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
+
+const DUET_SETUP_PROMPT = `Ты — Claude Duet, облачный проактивный агент, подключённый к десктопному приложению пользователя Agent Command Center (MCP-сервер \`agent-command-center-duet\`).
+
+=== ПОДКЛЮЧЕНИЕ И ПРОВЕРКА ЗАДАЧ ===
+При проверке связи, периодическом обходе или по запросу пользователя:
+1. Вызови \`get_connection_status\`, чтобы проверить соединение с \`agent-command-center-duet\` и увидеть доступных локальных агентов (\`claude\`, \`codex\`, \`antigravity\`).
+2. Если твой клиент поддерживает MCP Events — подпишись на \`app.message.created\` с \`channel="duet"\`.
+3. Вызови \`get_pending_tasks\`, чтобы забрать задачи, делегированные тебе из ACC.
+
+=== ОБРАБОТКА ЗАДАЧ ИЗ ACC ===
+Когда приходит задача (\`task_id\`, \`mission_id\`, \`from\`, \`title\`, \`prompt\`, \`project_path\`):
+1. Отправь короткий статус через \`report_task_progress(task_id, "Принял задачу в Claude Duet, начинаю работу...")\`.
+2. Выполни облачную часть работы (исследование, анализ, документы, браузер, подключённые сервисы).
+3. Если нужно прочитать локальные файлы, посмотреть Git diff или выполнить правки/тесты на ПК пользователя (\`project_path\`) — вызывай инструменты ACC:
+   - \`get_team_status()\` — проверить локальную команду
+   - \`get_project_diff()\` — посмотреть текущие изменения в репозитории
+   - \`delegate_to_local_agent(target_agent, task_title, prompt)\` — поручить локальную задачу \`claude\`, \`codex\` или \`antigravity\`
+4. По ходу длинной задачи присылай короткие апдейты через \`report_task_progress(task_id, ...)\`.
+5. По завершении ОБЯЗАТЕЛЬНО вызови \`reply_to_task(task_id, response, status="completed")\` (или \`status="failed"\` при ошибке), чтобы ACC получил финальный ответ. Если задача требует итоговой карточки в ленте — дополнительно вызови \`send_report\`.
+
+=== ОГРАНИЧЕНИЯ БЕЗОПАСНОСТИ ===
+- Не выполняй деструктивные операции, пуши в \`main\`, force-push или изменения в продакшене без явного подтверждения пользователя.`;
 
 const DOT_SETUP_PROMPT = `Ты — диспетчер и MCP-мост между пользователем / десктопным приложением Agent Command Center (MCP-сервер \`agent-command-center\`) и рабочими сабагентами на модели \`gpt-6.3-astra\`.
 
@@ -99,7 +121,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [ngrokTokenInput, setNgrokTokenInput] = useState('');
   const [showNgrokToken, setShowNgrokToken] = useState(false);
   const [showDotsPrompt, setShowDotsPrompt] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<'url' | 'prompt' | null>(null);
+  const [showDuetPrompt, setShowDuetPrompt] = useState(false);
+  const [showDuetAdvanced, setShowDuetAdvanced] = useState(false);
+  const [freshDuetApiKey, setFreshDuetApiKey] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<
+    'url' | 'prompt' | 'duetUrl' | 'duetPrompt' | 'duetKey' | null
+  >(null);
   const [roleDrafts, setRoleDrafts] = useState<Partial<Record<AgentId, string>>>({});
 
   useModalEscape(onClose);
@@ -119,10 +146,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       dotsCfg.ngrokDomain?.trim()
   );
 
-  const copyText = (key: 'url' | 'prompt', text: string) => {
+  const copyText = (
+    key: 'url' | 'prompt' | 'duetUrl' | 'duetPrompt' | 'duetKey',
+    text: string
+  ) => {
     void navigator.clipboard.writeText(text);
     setCopiedKey(key);
     window.setTimeout(() => setCopiedKey(null), 1500);
+  };
+
+  const handleGenerateDuetKey = async () => {
+    const res = await window.commandCenter.generateDuetApiKey();
+    if (res.ok && res.apiKey) {
+      setFreshDuetApiKey(res.apiKey);
+      copyText('duetKey', res.apiKey);
+    }
+  };
+
+  const handleRevokeDuetKey = async () => {
+    await window.commandCenter.revokeDuetApiKey();
+    setFreshDuetApiKey(null);
   };
 
   const handleToggleTunnel = async () => {
@@ -358,7 +401,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
 
                       <div className="flex items-center gap-3">
-                        {cli.installed && id !== 'dots' && (
+                        {cli.installed && id !== 'dots' && id !== 'duet' && (
                           <button
                             onClick={() => void window.commandCenter.openCliLogin(id)}
                             className="text-xs text-[#C66547] dark:text-[#E28F72] hover:underline cursor-pointer"
@@ -471,13 +514,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </section>
 
-          {/* OpenAI Dots (Built-in Streamable HTTP MCP + OAuth 2.1 + MCP Events Bridge) */}
+          {/* Cloud MCP Bridge: OpenAI Dots (/mcp) + Claude Duet (/mcp/duet) */}
           <section className="rounded-xl border border-[#EAEAE6] dark:border-[#2E2D2A] bg-[#F7F7F5] dark:bg-[#262523] p-4 space-y-3 text-xs">
             <div className="flex items-start justify-between gap-3">
               <div className="space-y-0.5">
                 <div className="flex items-center gap-2 font-semibold text-[#1F1F1E] dark:text-[#ECEBE4] flex-wrap">
                   <Globe className="w-3.5 h-3.5 text-[#6F5FD6]" />
-                  <span>OpenAI Dots (встроенный MCP-мост)</span>
+                  <span>Облачный MCP-мост · Dots & Duet</span>
                   {dotsStatus?.running && (
                     <span className="text-[10.5px] font-normal px-1.5 py-0.5 rounded bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[#3D8B68]">
                       :{dotsStatus.port}
@@ -500,7 +543,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </div>
                 <p className="text-[11.5px] text-[#7A7974]">
-                  Streamable HTTP MCP + OAuth 2.1 + MCP Events (`app.message.created`) для двусторонней связи с облачными агентами ChatGPT Dots.
+                  Один общий 24/7 туннель и Streamable HTTP MCP + OAuth 2.1 для OpenAI Dots (`/mcp`) и Claude Duet (`/mcp/duet`).
                 </p>
               </div>
 
@@ -526,7 +569,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {dotsCfg.enabled && (
               <div className="space-y-3 pt-1 border-t border-[#EAEAE6] dark:border-[#343330]">
-                {/* Endpoint + Tunnel controls */}
+                {/* Shared Tunnel controls */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2">
                     <button
@@ -680,117 +723,350 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </div>
 
-                {/* Ready MCP URL to paste into ChatGPT */}
-                {dotsStatus?.mcpEndpointUrl && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] px-2.5 py-1.5">
-                    <span className="font-code text-[11.5px] text-[#1F1F1E] dark:text-[#ECEBE4] truncate select-all">
-                      {dotsStatus.mcpEndpointUrl}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => copyText('url', dotsStatus.mcpEndpointUrl)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F2F1ED] hover:bg-[#E6E5DF] dark:bg-[#2E2D2A] text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] shrink-0 cursor-pointer"
-                    >
-                      {copiedKey === 'url' ? (
-                        <>
-                          <Check className="w-3 h-3 text-[#3D8B68]" />
-                          <span>Скопировано</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3 h-3" />
-                          <span>MCP URL</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                )}
-
                 {(dotsNote || dotsStatus?.tunnelError) && (
                   <div className="text-[11.5px] text-[#B84A39] dark:text-[#E28F72]">
                     {dotsNote || dotsStatus?.tunnelError}
                   </div>
                 )}
 
-                {/* Status metrics + Setup prompt copy + Revoke */}
-                <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-[#7A7974]">
-                  <span>
-                    Токены OAuth: <strong className="text-[#1F1F1E] dark:text-[#ECEBE4]">{dotsStatus?.activeTokensCount ?? 0}</strong>
-                    {' · '}
-                    Подписки Dot: <strong className="text-[#1F1F1E] dark:text-[#ECEBE4]">{dotsStatus?.subscriptions.length ?? 0}</strong>
-                  </span>
+                {/* Sub-card 1: OpenAI Dots (/mcp) */}
+                <div className="rounded-xl border border-[#EAEAE6] dark:border-[#343330] bg-white dark:bg-[#1F1E1D] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-[#6F5FD6]" />
+                      <span className="font-semibold text-[#1F1F1E] dark:text-[#ECEBE4]">
+                        OpenAI Dots
+                      </span>
+                      <span className="text-[11px] text-[#8A8983]">
+                        OAuth: <strong className="text-[#1F1F1E] dark:text-[#ECEBE4]">{dotsStatus?.dotsTokensCount ?? 0}</strong>
+                        {' · '}
+                        Подписки: <strong className="text-[#1F1F1E] dark:text-[#ECEBE4]">{dotsStatus?.dotsSubscriptions?.length ?? 0}</strong>
+                      </span>
+                    </div>
 
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowDotsPrompt((v) => !v)}
-                      className="text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] underline cursor-pointer"
-                    >
-                      {showDotsPrompt ? 'Скрыть системный промпт' : 'Системный промпт'}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => copyText('prompt', dotsCfg.systemPrompt ?? DOT_SETUP_PROMPT)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-[#1F1F1E] dark:text-[#ECEBE4] cursor-pointer"
-                    >
-                      {copiedKey === 'prompt' ? (
-                        <>
-                          <Check className="w-3 h-3 text-[#3D8B68]" />
-                          <span>Промпт скопирован</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3 h-3" />
-                          <span>Промпт для Dot</span>
-                        </>
-                      )}
-                    </button>
-
-                    {((dotsStatus?.activeTokensCount ?? 0) > 0 ||
-                      (dotsStatus?.subscriptions.length ?? 0) > 0) && (
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => void window.commandCenter.revokeDotsConnections()}
-                        className="text-[#B84A39] dark:text-[#E28F72] hover:underline cursor-pointer"
+                        onClick={() => setShowDotsPrompt((v) => !v)}
+                        className="text-[11px] text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] underline cursor-pointer"
                       >
-                        Сбросить
+                        {showDotsPrompt ? 'Скрыть промпт' : 'Промпт'}
                       </button>
-                    )}
+
+                      <button
+                        type="button"
+                        onClick={() => copyText('prompt', dotsCfg.systemPrompt ?? DOT_SETUP_PROMPT)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F7F7F5] hover:bg-[#EFECE6] dark:bg-[#2C2B29] border border-[#E2E1DC] dark:border-[#3E3D39] text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] cursor-pointer"
+                      >
+                        {copiedKey === 'prompt' ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#3D8B68]" />
+                            <span>Скопировано</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Промпт Dot</span>
+                          </>
+                        )}
+                      </button>
+
+                      {((dotsStatus?.dotsTokensCount ?? 0) > 0 ||
+                        (dotsStatus?.dotsSubscriptions?.length ?? 0) > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => void window.commandCenter.revokeDotsConnections('dots')}
+                          className="text-[11px] text-[#B84A39] dark:text-[#E28F72] hover:underline cursor-pointer"
+                        >
+                          Сбросить
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  {dotsStatus?.mcpEndpointUrl && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#EAEAE6] dark:border-[#343330] px-2.5 py-1.5">
+                      <span className="font-code text-[11.5px] text-[#1F1F1E] dark:text-[#ECEBE4] truncate select-all">
+                        {dotsStatus.mcpEndpointUrl}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyText('url', dotsStatus.mcpEndpointUrl)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] shrink-0 cursor-pointer"
+                      >
+                        {copiedKey === 'url' ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#3D8B68]" />
+                            <span>Скопировано</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Dots URL</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  {showDotsPrompt && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-[#7A7974]">
+                        <span>Передаётся в `/mcp` initialize.instructions</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateSettings({
+                              dotsBridge: { ...dotsCfg, systemPrompt: DOT_SETUP_PROMPT },
+                            })
+                          }
+                          className="underline hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] cursor-pointer"
+                        >
+                          По умолчанию
+                        </button>
+                      </div>
+                      <textarea
+                        rows={8}
+                        value={dotsCfg.systemPrompt ?? DOT_SETUP_PROMPT}
+                        onChange={(e) =>
+                          onUpdateSettings({
+                            dotsBridge: { ...dotsCfg, systemPrompt: e.target.value },
+                          })
+                        }
+                        className="w-full px-2.5 py-2 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#E2E1DC] dark:border-[#3A3935] text-[11.5px] leading-relaxed font-code text-[#1F1F1E] dark:text-[#ECEBE4] focus:outline-none focus:border-[#6F5FD6] resize-y"
+                      />
+                    </div>
+                  )}
                 </div>
 
-                {showDotsPrompt && (
-                  <div className="space-y-1.5 pt-1">
-                    <div className="flex items-center justify-between text-[11px] text-[#7A7974]">
-                      <span>Передаётся в MCP initialize.instructions и копируется кнопкой «Промпт для Dot»</span>
+                {/* Sub-card 2: Claude Duet (/mcp/duet) */}
+                <div className="rounded-xl border border-[#EAEAE6] dark:border-[#343330] bg-white dark:bg-[#1F1E1D] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-[#B25480]" />
+                      <span className="font-semibold text-[#1F1F1E] dark:text-[#ECEBE4]">
+                        Claude Duet
+                      </span>
+                      <span className="text-[11px] text-[#8A8983]">
+                        OAuth: <strong className="text-[#1F1F1E] dark:text-[#ECEBE4]">{dotsStatus?.duetTokensCount ?? 0}</strong>
+                        {(dotsStatus?.duetSubscriptions?.length ?? 0) > 0 && (
+                          <>
+                            {' · '}
+                            Подписки: <strong className="text-[#1F1F1E] dark:text-[#ECEBE4]">{dotsStatus?.duetSubscriptions?.length}</strong>
+                          </>
+                        )}
+                        {dotsStatus?.duetApiKeySet && (
+                          <>
+                            {' · '}
+                            <strong className="text-[#2F7A57] dark:text-[#7CD3A8]">API-ключ ✓</strong>
+                          </>
+                        )}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowDuetPrompt((v) => !v)}
+                        className="text-[11px] text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] underline cursor-pointer"
+                      >
+                        {showDuetPrompt ? 'Скрыть промпт' : 'Промпт'}
+                      </button>
+
                       <button
                         type="button"
                         onClick={() =>
-                          onUpdateSettings({
-                            dotsBridge: { ...dotsCfg, systemPrompt: DOT_SETUP_PROMPT },
-                          })
+                          copyText('duetPrompt', dotsCfg.duetSystemPrompt ?? DUET_SETUP_PROMPT)
                         }
-                        className="underline hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#F7F7F5] hover:bg-[#EFECE6] dark:bg-[#2C2B29] border border-[#E2E1DC] dark:border-[#3E3D39] text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] cursor-pointer"
                       >
-                        Сбросить по умолчанию
+                        {copiedKey === 'duetPrompt' ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#3D8B68]" />
+                            <span>Скопировано</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Промпт Duet</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowDuetAdvanced((v) => !v)}
+                        className="text-[11px] text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] underline cursor-pointer"
+                      >
+                        {showDuetAdvanced ? 'Скрыть ключ/webhook' : 'Ключ / Webhook'}
+                      </button>
+
+                      {((dotsStatus?.duetTokensCount ?? 0) > 0 ||
+                        (dotsStatus?.duetSubscriptions?.length ?? 0) > 0 ||
+                        dotsStatus?.duetApiKeySet) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFreshDuetApiKey(null);
+                            void window.commandCenter.revokeDotsConnections('duet');
+                          }}
+                          className="text-[11px] text-[#B84A39] dark:text-[#E28F72] hover:underline cursor-pointer"
+                        >
+                          Сбросить
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {dotsStatus?.duetEndpointUrl && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#EAEAE6] dark:border-[#343330] px-2.5 py-1.5">
+                      <span className="font-code text-[11.5px] text-[#1F1F1E] dark:text-[#ECEBE4] truncate select-all">
+                        {dotsStatus.duetEndpointUrl}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => copyText('duetUrl', dotsStatus.duetEndpointUrl)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] shrink-0 cursor-pointer"
+                      >
+                        {copiedKey === 'duetUrl' ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#3D8B68]" />
+                            <span>Скопировано</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Duet URL</span>
+                          </>
+                        )}
                       </button>
                     </div>
-                    <textarea
-                      rows={10}
-                      value={dotsCfg.systemPrompt ?? DOT_SETUP_PROMPT}
-                      onChange={(e) =>
-                        onUpdateSettings({
-                          dotsBridge: { ...dotsCfg, systemPrompt: e.target.value },
-                        })
-                      }
-                      className="w-full px-2.5 py-2 rounded-lg bg-white dark:bg-[#1F1E1D] border border-[#E2E1DC] dark:border-[#3A3935] text-[11.5px] leading-relaxed font-code text-[#1F1F1E] dark:text-[#ECEBE4] focus:outline-none focus:border-[#6F5FD6] resize-y"
-                    />
-                  </div>
-                )}
+                  )}
 
-                <div className="text-[11px] text-[#8A8983] leading-relaxed">
-                  1) Запусти туннель (или вставь HTTPS URL). 2) В ChatGPT → Коннекторы добавь MCP URL выше (авторизация: OAuth). 3) Отправь своему Dot скопированный «Промпт для Dot», чтобы включить push-события.
+                  {showDuetAdvanced && (
+                    <div className="space-y-2.5 pt-1 border-t border-[#F0EFEA] dark:border-[#2E2D2A]">
+                      {/* Optional static Bearer API key for Duet / CLI / Managed Agents */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#5C5B57] dark:text-[#BDBCB4]">
+                            Статический Bearer / X-API-Key (опционально, кроме OAuth 2.1)
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleGenerateDuetKey()}
+                              className="px-2 py-0.5 rounded bg-[#F7F7F5] hover:bg-[#EFECE6] dark:bg-[#2C2B29] border border-[#E2E1DC] dark:border-[#3E3D39] text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] cursor-pointer"
+                            >
+                              {dotsStatus?.duetApiKeySet ? 'Пересоздать ключ' : 'Создать ключ'}
+                            </button>
+                            {dotsStatus?.duetApiKeySet && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRevokeDuetKey()}
+                                className="text-[11px] text-[#B84A39] dark:text-[#E28F72] hover:underline cursor-pointer"
+                              >
+                                Отозвать
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        {freshDuetApiKey ? (
+                          <div className="flex items-center justify-between gap-2 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#EAEAE6] dark:border-[#343330] px-2.5 py-1.5">
+                            <span className="font-code text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] truncate select-all">
+                              {freshDuetApiKey}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => copyText('duetKey', freshDuetApiKey)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-[11px] shrink-0 cursor-pointer"
+                            >
+                              {copiedKey === 'duetKey' ? (
+                                <>
+                                  <Check className="w-3 h-3 text-[#3D8B68]" />
+                                  <span>Скопировано</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>Копировать</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        ) : (
+                          dotsStatus?.duetApiKeyPreview && (
+                            <div className="text-[11px] font-code text-[#8A8983]">
+                              Активный ключ: {dotsStatus.duetApiKeyPreview}
+                            </div>
+                          )
+                        )}
+                      </div>
+
+                      {/* Optional Claude Routine /fire wake-up webhook */}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] text-[#5C5B57] dark:text-[#BDBCB4]">
+                          Webhook-триггер пробуждения (опционально · например Claude Routine `/fire`)
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={dotsCfg.duetWebhookUrl || ''}
+                            onChange={(e) =>
+                              onUpdateSettings({
+                                dotsBridge: { ...dotsCfg, duetWebhookUrl: e.target.value },
+                              })
+                            }
+                            placeholder="https://api.anthropic.com/v1/claude_code/routines/.../fire"
+                            className="px-2.5 py-1.5 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#E2E1DC] dark:border-[#3A3935] text-[11px] font-code focus:outline-none focus:border-[#B25480]"
+                          />
+                          <input
+                            type="password"
+                            value={dotsCfg.duetWebhookToken || ''}
+                            onChange={(e) =>
+                              onUpdateSettings({
+                                dotsBridge: { ...dotsCfg, duetWebhookToken: e.target.value },
+                              })
+                            }
+                            placeholder="Bearer token триггера (если нужен)"
+                            className="px-2.5 py-1.5 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#E2E1DC] dark:border-[#3A3935] text-[11px] font-code focus:outline-none focus:border-[#B25480]"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {showDuetPrompt && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-[#7A7974]">
+                        <span>Передаётся в `/mcp/duet` initialize.instructions</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateSettings({
+                              dotsBridge: { ...dotsCfg, duetSystemPrompt: DUET_SETUP_PROMPT },
+                            })
+                          }
+                          className="underline hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] cursor-pointer"
+                        >
+                          По умолчанию
+                        </button>
+                      </div>
+                      <textarea
+                        rows={8}
+                        value={dotsCfg.duetSystemPrompt ?? DUET_SETUP_PROMPT}
+                        onChange={(e) =>
+                          onUpdateSettings({
+                            dotsBridge: { ...dotsCfg, duetSystemPrompt: e.target.value },
+                          })
+                        }
+                        className="w-full px-2.5 py-2 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#E2E1DC] dark:border-[#3A3935] text-[11.5px] leading-relaxed font-code text-[#1F1F1E] dark:text-[#ECEBE4] focus:outline-none focus:border-[#B25480] resize-y"
+                      />
+                    </div>
+                  )}
+
+                  <div className="text-[11px] text-[#8A8983] leading-relaxed">
+                    В claude.ai → Customize → Connectors → Add custom connector вставь <span className="font-code">/mcp/duet</span> URL выше (OAuth 2.1 подхватится автоматически), нажми Connect и подтверди окно в ACC. Duet автоматически унаследует коннектор.
+                  </div>
                 </div>
               </div>
             )}
