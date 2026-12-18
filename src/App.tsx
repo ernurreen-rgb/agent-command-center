@@ -1209,6 +1209,7 @@ export default function App() {
           dotsStatus={snapshot.dotsStatus}
           bridgePort={snapshot.bridgePort}
           agyMcpConnected={snapshot.agyMcpConnected}
+          driveSyncStatus={snapshot.driveSyncStatus}
           onClose={() => setSettingsOpen(false)}
           onUpdateSettings={handleUpdateSettings}
           onRefreshClis={async () => {

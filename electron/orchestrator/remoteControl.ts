@@ -1,0 +1,258 @@
+import type { AgentId, Mission, PermissionPreset } from './types';
+import { redactSecrets } from './driveSync';
+
+/**
+ * Helpers for control of ACC from cloud agents (Claude Duet / OpenAI Dots) through the bridge.
+ * Everything here is pure so it can be unit-tested without Electron.
+ */
+
+const PRESET_RANK: Record<PermissionPreset, number> = { safe: 0, standard: 1, autonomous: 2 };
+
+/** The weaker of the user's preset and the cap for cloud-originated runs. */
+export function capPreset(userPreset: PermissionPreset, cap: PermissionPreset): PermissionPreset {
+  return PRESET_RANK[userPreset] <= PRESET_RANK[cap] ? userPreset : cap;
+}
+
+export function effectivePresetForMission(
+  mission: Pick<Mission, 'remoteSource'> | undefined,
+  userPreset: PermissionPreset,
+  remoteCap: PermissionPreset
+): PermissionPreset {
+  return mission?.remoteSource ? capPreset(userPreset, remoteCap) : userPreset;
+}
+
+/** New tools exposed on /mcp/duet and /mcp beyond the original eight. */
+export const CLOUD_CONTROL_TOOLS = [
+  'list_missions',
+  'get_mission_feed',
+  'get_approvals',
+  'answer_approval',
+  'start_mission',
+  'send_directive',
+  'stop_mission',
+  'read_memory',
+  'remember',
+] as const;
+
+export type CloudControlTool = (typeof CLOUD_CONTROL_TOOLS)[number];
+
+/** Tools that start or steer local agents: blocked by the kill switch, optionally confirmed. */
+export const RUN_STARTING_TOOLS: ReadonlySet<string> = new Set([
+  'delegate_to_local_agent',
+  'start_mission',
+  'send_directive',
+  'answer_approval',
+]);
+
+export function isCloudControlTool(name: string): name is CloudControlTool {
+  return (CLOUD_CONTROL_TOOLS as readonly string[]).includes(name);
+}
+
+export function getCloudControlToolDefs(agentLabel: string) {
+  return [
+    {
+      name: 'list_missions',
+      description: `List Agent Command Center missions with status, chief agent and pending approvals count (newest first). Use to see what is running for the user.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          include_archived: { type: 'boolean', default: false },
+          limit: { type: 'number', default: 20 },
+        },
+      },
+    },
+    {
+      name: 'get_mission_feed',
+      description:
+        'Read one mission feed: directives, agent messages, reports, approvals and (optionally) run outputs, newest last. Pass since (ISO time) to get only new items.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mission_id: { type: 'string' },
+          since: { type: 'string', description: 'ISO timestamp; only items after it' },
+          include_run_output: { type: 'boolean', default: false },
+          max_chars: { type: 'number', default: 20000 },
+        },
+        required: ['mission_id'],
+      },
+    },
+    {
+      name: 'get_approvals',
+      description: 'List approval requests that local agents are waiting on, across all missions.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'answer_approval',
+      description: `Answer a pending approval on behalf of the user. Only call this when the user told ${agentLabel} which option to pick.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          approval_id: { type: 'string' },
+          option: { type: 'string', description: 'Exactly one of the options listed for the approval' },
+          comment: { type: 'string' },
+        },
+        required: ['approval_id', 'option'],
+      },
+    },
+    {
+      name: 'start_mission',
+      description:
+        'Start a new mission in ACC: the chief agent plans and delegates to the local team. Returns mission_id; follow progress with get_mission_feed.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string', description: 'The task for the chief agent' },
+          title: { type: 'string' },
+          chief_agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
+          project_path: { type: 'string', description: 'Local project folder; defaults to the ACC project' },
+        },
+        required: ['prompt'],
+      },
+    },
+    {
+      name: 'send_directive',
+      description: 'Send a follow-up instruction to an existing mission (it must not be running right now).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mission_id: { type: 'string' },
+          text: { type: 'string' },
+        },
+        required: ['mission_id', 'text'],
+      },
+    },
+    {
+      name: 'stop_mission',
+      description: 'Stop all running agents of a mission. Always allowed, even when remote tasks are paused.',
+      inputSchema: {
+        type: 'object',
+        properties: { mission_id: { type: 'string' } },
+        required: ['mission_id'],
+      },
+    },
+    {
+      name: 'read_memory',
+      description:
+        'Read the shared memory: global MEMORY.md plus the instructions and memory of one project (or the active project).',
+      inputSchema: {
+        type: 'object',
+        properties: { project_path: { type: 'string' } },
+      },
+    },
+    {
+      name: 'remember',
+      description:
+        'Add one durable fact or convention to the shared memory (global or for a project). Never include secrets, tokens or keys.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          text: { type: 'string' },
+          project_path: { type: 'string', description: 'Project folder, or "global"' },
+        },
+        required: ['text'],
+      },
+    },
+  ];
+}
+
+export interface MissionSummary {
+  mission_id: string;
+  title: string;
+  status: string;
+  chief_agent: AgentId;
+  project_path: string;
+  updated_at: string;
+  pending_approvals: number;
+  remote_source?: string;
+}
+
+export function summarizeMissions(missions: Mission[], includeArchived: boolean, limit: number): MissionSummary[] {
+  return missions
+    .filter((m) => includeArchived || !m.archived)
+    .slice(0, Math.max(1, Math.min(limit || 20, 100)))
+    .map((m) => ({
+      mission_id: m.id,
+      title: redactSecrets(m.title),
+      status: m.status,
+      chief_agent: m.chiefAgent,
+      project_path: m.projectPath,
+      updated_at: m.updatedAt,
+      pending_approvals: m.approvals.filter((a) => a.status === 'pending').length,
+      remote_source: m.remoteSource,
+    }));
+}
+
+export interface FeedEntry {
+  at: string;
+  kind: 'directive' | 'message' | 'report' | 'approval' | 'run';
+  text: string;
+}
+
+export function buildFeedEntries(
+  m: Mission,
+  opts: { since?: string; includeRunOutput?: boolean; maxChars?: number }
+): { entries: FeedEntry[]; truncated: boolean } {
+  const entries: FeedEntry[] = [];
+  for (const d of m.directives) {
+    entries.push({ at: d.createdAt, kind: 'directive', text: `[${d.source ?? 'user'} → ${d.targetAgent ?? d.chiefAgent}] ${d.text}` });
+  }
+  for (const msg of m.messages ?? []) {
+    entries.push({
+      at: msg.createdAt,
+      kind: 'message',
+      text: `[${msg.from} → ${msg.to}, ${msg.kind}${msg.status ? `, ${msg.status}` : ''}] ${msg.title}\n${msg.body}`,
+    });
+  }
+  for (const r of m.reports) {
+    entries.push({ at: r.createdAt, kind: 'report', text: `[report ${r.author}, ${r.status}] ${r.title}\n${r.summary}` });
+  }
+  for (const a of m.approvals) {
+    entries.push({
+      at: a.createdAt,
+      kind: 'approval',
+      text: `[approval ${a.id}, ${a.status}${a.selectedOption ? `: ${a.selectedOption}` : ''}] ${a.title}\n${a.description}\nOptions: ${a.options.join(' | ')}`,
+    });
+  }
+  for (const run of m.runs) {
+    const head = `[run ${run.id} ${run.agent}${run.isChief ? ' chief' : ''}, ${run.status}] ${run.taskTitle}`;
+    entries.push({
+      at: run.finishedAt || run.startedAt,
+      kind: 'run',
+      text: opts.includeRunOutput ? `${head}\n${run.outputText || run.errorText || ''}` : head,
+    });
+  }
+  let list = entries
+    .filter((e) => !opts.since || e.at > opts.since)
+    .sort((a, b) => a.at.localeCompare(b.at))
+    .map((e) => ({ ...e, text: redactSecrets(e.text) }));
+
+  const max = Math.max(1000, Math.min(opts.maxChars || 20_000, 200_000));
+  let total = 0;
+  let truncated = false;
+  // Keep the newest entries that fit.
+  const kept: FeedEntry[] = [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const len = list[i].text.length;
+    if (total + len > max) {
+      truncated = true;
+      if (kept.length === 0) {
+        kept.push({ ...list[i], text: list[i].text.slice(-max) });
+      }
+      break;
+    }
+    total += len;
+    kept.push(list[i]);
+  }
+  list = kept.reverse();
+  return { entries: list, truncated };
+}
+
+/** Resolve the option text the cloud agent sent against the approval's real options. */
+export function matchApprovalOption(options: string[], requested: string): string | null {
+  const want = requested.trim().toLowerCase();
+  if (!want) return null;
+  const exact = options.find((o) => o.trim().toLowerCase() === want);
+  if (exact) return exact;
+  const partial = options.filter((o) => o.toLowerCase().includes(want));
+  return partial.length === 1 ? partial[0] : null;
+}

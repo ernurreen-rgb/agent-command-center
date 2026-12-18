@@ -131,6 +131,28 @@ export interface DotsBridgeStatus {
   duetLastActivityAt?: string;
 }
 
+export interface DriveSyncSettings {
+  /** Mirror shared memory, mission journal and status into a Google Drive for desktop folder. */
+  enabled: boolean;
+  /** Local path of the synced folder, e.g. G:\\My Drive\\ACC. Secrets never go here. */
+  rootPath: string;
+  /** How often agent inbox files are merged into shared memory. */
+  inboxPollSeconds: number;
+  /** Write full agent output into missions/<id>/feed.md (after redaction), not only summaries. */
+  fullJournal: boolean;
+}
+
+export interface RemoteControlSettings {
+  /** Kill switch: refuse every run started from Claude Duet / OpenAI Dots. */
+  paused: boolean;
+  /** Ask at the desktop before a cloud-originated run starts. */
+  requireDesktopConfirm: boolean;
+  /** Strongest permission preset a cloud-originated run may use. */
+  maxPreset: PermissionPreset;
+  /** Fire the Duet wake-up webhook when an approval is needed or a mission finishes. */
+  wakeDuetOnEvents: boolean;
+}
+
 export interface AppSettings {
   projectPath: string;
   chiefAgent: AgentId;
@@ -144,6 +166,8 @@ export interface AppSettings {
   quotaWarningThreshold: number;
   autoQuotaFallback: boolean;
   dotsBridge: DotsBridgeSettings;
+  driveSync: DriveSyncSettings;
+  remoteControl: RemoteControlSettings;
   agents: Record<AgentId, AgentRoleConfig>;
   customPaths: Partial<Record<AgentId, string>>;
 }
@@ -174,6 +198,8 @@ export interface DirectiveItem {
   isDirect?: boolean;
   workspaceMode: WorkspaceMode;
   attachments?: AttachmentItem[];
+  /** Who sent it: the person at the desktop, or a cloud agent through the bridge. */
+  source?: 'user' | 'duet' | 'dots';
 }
 
 export interface ReportItem {
@@ -261,6 +287,8 @@ export interface Mission {
   messages?: AgentMessage[];
   runs: AgentRunLog[];
   queue?: QueuedMessage[];
+  /** Set while the latest instruction came from a cloud agent; caps the permission preset. */
+  remoteSource?: 'duet' | 'dots';
 }
 
 export interface LiveAgentState {
@@ -310,6 +338,12 @@ export interface OrchestratorSnapshot {
   dotsStatus: DotsBridgeStatus;
   bridgePort: number;
   agyMcpConnected: boolean;
+  driveSyncStatus?: {
+    enabled: boolean;
+    rootPath: string;
+    lastSyncAt?: string;
+    lastError?: string;
+  };
 }
 
 export interface StreamEvent {

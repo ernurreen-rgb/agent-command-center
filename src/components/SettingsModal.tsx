@@ -33,6 +33,7 @@ interface SettingsModalProps {
   dotsStatus?: DotsBridgeStatus;
   bridgePort: number;
   agyMcpConnected: boolean;
+  driveSyncStatus?: { enabled: boolean; rootPath: string; lastSyncAt?: string; lastError?: string };
   onClose: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onRefreshClis: () => Promise<void>;
@@ -108,12 +109,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   dotsStatus,
   bridgePort,
   agyMcpConnected,
+  driveSyncStatus,
   onClose,
   onUpdateSettings,
   onRefreshClis,
   onToggleAgyMcp,
 }) => {
   const [refreshing, setRefreshing] = useState(false);
+  const driveCfg = settings.driveSync ?? { enabled: false, rootPath: '', inboxPollSeconds: 30, fullJournal: true };
+  const remoteCfg = settings.remoteControl ?? {
+    paused: false,
+    requireDesktopConfirm: false,
+    maxPreset: 'standard' as PermissionPreset,
+    wakeDuetOnEvents: true,
+  };
+  const [drivePathInput, setDrivePathInput] = useState(driveCfg.rootPath);
   const [mcpMsg, setMcpMsg] = useState<string | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
@@ -1070,6 +1080,112 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
             )}
+          </section>
+
+          {/* Google Drive shared memory + remote control */}
+          <section className="rounded-xl border border-[#EAEAE6] dark:border-[#2E2D2A] bg-[#F7F7F5] dark:bg-[#262523] p-4 space-y-3 text-xs">
+            <div className="space-y-0.5">
+              <div className="text-xs font-medium text-[#1F1F1E] dark:text-[#ECEBE4]">
+                Общая память в Google Drive и управление из облака
+              </div>
+              <p className="text-[11.5px] text-[#7A7974]">
+                ACC пишет общую память, ленту миссий и status.md в папку Google Drive for desktop. Токены и ключи туда не попадают.
+              </p>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={driveCfg.enabled}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    driveSync: { ...driveCfg, enabled: e.target.checked, rootPath: drivePathInput.trim() },
+                  })
+                }
+              />
+              <span>Синхронизировать с Google Drive</span>
+            </label>
+            <input
+              type="text"
+              value={drivePathInput}
+              onChange={(e) => setDrivePathInput(e.target.value)}
+              onBlur={() => {
+                if (drivePathInput.trim() !== driveCfg.rootPath) {
+                  onUpdateSettings({ driveSync: { ...driveCfg, rootPath: drivePathInput.trim() } });
+                }
+              }}
+              placeholder={'G:\\Мой диск\\ACC'}
+              className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#191817] border border-[#E2E1DC] dark:border-[#3A3935] text-[11px] font-code focus:outline-none focus:border-[#B25480]"
+            />
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={driveCfg.fullJournal}
+                onChange={(e) => onUpdateSettings({ driveSync: { ...driveCfg, fullJournal: e.target.checked } })}
+              />
+              <span>Полная лента миссий (с выводом агентов)</span>
+            </label>
+            {driveSyncStatus?.enabled && (
+              <div className={`text-[11px] ${driveSyncStatus.lastError ? 'text-[#B5483B]' : 'text-[#3D8B68]'}`}>
+                {driveSyncStatus.lastError
+                  ? `Ошибка: ${driveSyncStatus.lastError}`
+                  : driveSyncStatus.lastSyncAt
+                    ? `Синхронизировано: ${new Date(driveSyncStatus.lastSyncAt).toLocaleString()}`
+                    : 'Подготовка папки…'}
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-[#EAEAE6] dark:border-[#2E2D2A] space-y-2">
+              <div className="text-[11px] font-medium text-[#5C5B57] dark:text-[#BDBCB4]">Задачи из Claude Duet / OpenAI Dots</div>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={remoteCfg.paused}
+                  onChange={(e) => onUpdateSettings({ remoteControl: { ...remoteCfg, paused: e.target.checked } })}
+                />
+                <span className={remoteCfg.paused ? 'text-[#B5483B] font-medium' : ''}>
+                  Пауза: не запускать задачи из облака
+                </span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={remoteCfg.requireDesktopConfirm}
+                  onChange={(e) =>
+                    onUpdateSettings({ remoteControl: { ...remoteCfg, requireDesktopConfirm: e.target.checked } })
+                  }
+                />
+                <span>Спрашивать на ПК перед каждой задачей из облака</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={remoteCfg.wakeDuetOnEvents}
+                  onChange={(e) =>
+                    onUpdateSettings({ remoteControl: { ...remoteCfg, wakeDuetOnEvents: e.target.checked } })
+                  }
+                />
+                <span>Будить Claude Duet webhook-ом, когда нужно решение или миссия завершена</span>
+              </label>
+              <div className="flex items-center gap-2">
+                <span>Максимальный уровень прав для облачных задач:</span>
+                <select
+                  value={remoteCfg.maxPreset}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      remoteControl: { ...remoteCfg, maxPreset: e.target.value as PermissionPreset },
+                    })
+                  }
+                  className="px-2 py-1 rounded-lg bg-white dark:bg-[#191817] border border-[#E2E1DC] dark:border-[#3A3935] text-[11px]"
+                >
+                  <option value="safe">Safe</option>
+                  <option value="standard">Standard</option>
+                  <option value="autonomous">Autonomous</option>
+                </select>
+              </div>
+              <div className="text-[11px] text-[#8A8983] leading-relaxed">
+                Каждое действие из облака записывается в remote-log/ в папке Drive.
+              </div>
+            </div>
           </section>
 
           {/* Antigravity MCP */}

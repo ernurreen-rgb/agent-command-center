@@ -47,6 +47,14 @@ import {
   removeMissionWorktree,
 } from './worktree';
 import { decideLocalOpen, isNetworkPath } from './safeOpen';
+import { DriveSync, redactSecrets } from './driveSync';
+import {
+  RUN_STARTING_TOOLS,
+  buildFeedEntries,
+  effectivePresetForMission,
+  matchApprovalOption,
+  summarizeMissions,
+} from './remoteControl';
 
 export interface EngineCallbacks {
   onSnapshotChanged: (snapshot: OrchestratorSnapshot) => void;
@@ -70,6 +78,15 @@ export interface EngineCallbacks {
     targetAgent?: CloudBridgeAgent | 'any';
   }) => Promise<boolean>;
   onLaunchAtLoginChanged?: (enabled: boolean) => void;
+  /**
+   * Optional desktop confirmation before a run started by a cloud agent (Duet / Dots).
+   * Only used when settings.remoteControl.requireDesktopConfirm is on; missing callback = deny.
+   */
+  onConfirmRemoteRun?: (info: {
+    sourceAgent: CloudBridgeAgent;
+    action: string;
+    summary: string;
+  }) => Promise<boolean>;
 }
 
 const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
@@ -100,6 +117,12 @@ export class OrchestratorEngine {
     }
   >();
   private reportSubmittedInTurn = new Set<string>();
+  private driveSync: DriveSync | null = null;
+  private driveSyncKey = '';
+  private driveSyncTimer: NodeJS.Timeout | null = null;
+  private driveSyncFirstPendingAt = 0;
+  private inboxTimer: NodeJS.Timeout | null = null;
+  private inboxBusy = false;
   private workersUsedInTurn = new Map<string, Set<AgentId>>();
 
   constructor(
@@ -170,8 +193,16 @@ export class OrchestratorEngine {
         return active ? this.getMissionDiff(active.id) : { isGitRepo: false, worktreePath: '', changedFiles: [], diff: '', canMerge: false };
       },
       onDelegateLocal: async ({ sourceAgent, targetAgent, taskTitle, prompt }) => {
-        const cloudChief: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
+        const cloudChief: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
         const brand = cloudChief === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+        const gate = await this.gateRemoteRun(
+          cloudChief,
+          'delegate_to_local_agent',
+          `${targetAgent}: ${taskTitle}\n\n${prompt.slice(0, 600)}`
+        );
+        if (!gate.ok) {
+          return { ok: false, agent: targetAgent, output: '', error: gate.error };
+        }
         let mission = this.store.getMissions().find((m) => !m.archived);
         if (!mission) {
           mission = this.createMission({
@@ -180,6 +211,8 @@ export class OrchestratorEngine {
           });
         }
         this.callbacks.onFocusMission?.(mission.id);
+        mission.remoteSource = cloudChief;
+        this.store.upsertMission(mission);
         return this.handleDelegate({
           missionId: mission.id,
           targetAgent,
@@ -188,6 +221,8 @@ export class OrchestratorEngine {
           reuseSession: true,
         });
       },
+      onCloudControl: ({ sourceAgent, name, args }) =>
+        this.handleCloudControl(sourceAgent, name, args),
       onSendReport: async ({ sourceAgent, ...payload }) => {
         const cloudAuthor: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
         let mission = this.store.getMissions().find((m) => !m.archived);
@@ -315,9 +350,14 @@ export class OrchestratorEngine {
       }
     }
     await this.refreshCliStatuses();
+    this.configureDriveSync();
   }
 
   shutdown(): void {
+    if (this.driveSyncTimer) clearTimeout(this.driveSyncTimer);
+    if (this.inboxTimer) clearInterval(this.inboxTimer);
+    this.driveSyncTimer = null;
+    this.inboxTimer = null;
     for (const missionId of Array.from(this.activeKillers.keys())) {
       this.abortMission(missionId);
     }
@@ -418,11 +458,305 @@ export class OrchestratorEngine {
       dotsStatus: this.dotsBridge.getStatus(),
       bridgePort: this.bridge.port,
       agyMcpConnected: this.agyMcpConnected,
+      driveSyncStatus: {
+        enabled: Boolean(this.driveSync),
+        rootPath: this.driveSync?.rootPath ?? '',
+        lastSyncAt: this.driveSync?.lastSyncAt,
+        lastError: this.driveSync?.lastError,
+      },
     };
   }
 
   private emitSnapshot(): void {
     this.callbacks.onSnapshotChanged(this.getSnapshot());
+    this.scheduleDriveSync();
+  }
+
+  // -------------------------------------------------------------------------
+  // Google Drive shared memory & journal
+  // -------------------------------------------------------------------------
+
+  private configureDriveSync(): void {
+    const cfg = this.store.getSettings().driveSync;
+    const key = cfg?.enabled ? `${cfg.rootPath}|${cfg.fullJournal}|${cfg.inboxPollSeconds}` : '';
+    if (key === this.driveSyncKey) return;
+    this.driveSyncKey = key;
+    if (this.inboxTimer) clearInterval(this.inboxTimer);
+    this.inboxTimer = null;
+    this.driveSync = null;
+    if (!cfg?.enabled || !cfg.rootPath?.trim()) return;
+
+    const sync = new DriveSync({ rootPath: cfg.rootPath.trim(), fullJournal: cfg.fullJournal !== false });
+    this.driveSync = sync;
+    void sync
+      .ensureLayout()
+      .then(async () => {
+        for (const [projectPath, ctx] of Object.entries(this.store.getProjectContexts())) {
+          await sync.writeProject(projectPath, ctx);
+        }
+        await sync.scanConflicts();
+        this.scheduleDriveSync(true);
+      })
+      .catch((err) => {
+        sync.lastError = err instanceof Error ? err.message : String(err);
+        this.callbacks.onSnapshotChanged(this.getSnapshot());
+      });
+    const seconds = Math.max(5, Math.min(cfg.inboxPollSeconds || 30, 3600));
+    this.inboxTimer = setInterval(() => void this.collectDriveInbox(), seconds * 1000);
+  }
+
+  /** Debounced mirror of missions + status into Drive (3 s debounce, at most 15 s delay). */
+  private scheduleDriveSync(immediate = false): void {
+    if (!this.driveSync) return;
+    const now = Date.now();
+    if (!this.driveSyncFirstPendingAt) this.driveSyncFirstPendingAt = now;
+    if (this.driveSyncTimer) clearTimeout(this.driveSyncTimer);
+    const waited = now - this.driveSyncFirstPendingAt;
+    const delay = immediate ? 0 : waited > 15_000 ? 0 : 3_000;
+    this.driveSyncTimer = setTimeout(() => {
+      this.driveSyncTimer = null;
+      this.driveSyncFirstPendingAt = 0;
+      const sync = this.driveSync;
+      if (!sync) return;
+      void sync.sync({
+        missions: this.store.getMissions(),
+        liveAgents: this.liveAgents,
+        remotePaused: Boolean(this.store.getSettings().remoteControl?.paused),
+      });
+    }, delay);
+  }
+
+  private async collectDriveInbox(): Promise<void> {
+    const sync = this.driveSync;
+    if (!sync || this.inboxBusy) return;
+    this.inboxBusy = true;
+    try {
+      const entries = await sync.readInbox();
+      for (const entry of entries) {
+        await this.applyMemoryEntry(entry.project, entry.text, entry.author, entry.createdAt);
+        await sync.markProcessed(entry);
+      }
+      await sync.scanConflicts();
+      if (entries.length) this.emitSnapshot();
+    } catch (err) {
+      sync.lastError = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.inboxBusy = false;
+    }
+  }
+
+  /** Add one fact to global memory (Drive MEMORY.md) or a project's memory. */
+  private async applyMemoryEntry(
+    project: string,
+    text: string,
+    author: string,
+    createdAt = new Date().toISOString()
+  ): Promise<{ ok: boolean; scope: string; error?: string }> {
+    const clean = redactSecrets(text.trim()).replace(/\n{3,}/g, '\n\n');
+    if (!clean) return { ok: false, scope: '', error: 'Empty text.' };
+    const target = project.trim();
+    if (!target || target.toLowerCase() === 'global') {
+      if (!this.driveSync) {
+        return { ok: false, scope: 'global', error: 'Google Drive sync is off; global memory lives in the Drive folder.' };
+      }
+      await this.driveSync.appendGlobalMemory({ file: '', author, project: 'global', text: clean, createdAt });
+      return { ok: true, scope: 'global' };
+    }
+    const existing = this.store.getProjectContext(target);
+    const line = `- ${createdAt.slice(0, 10)} (${author}): ${clean.replace(/\n+/g, ' ')}`;
+    const memory = existing?.memory?.trim() ? `${existing.memory.trim()}\n${line}` : line;
+    const updated = this.store.updateProjectContext(target, { memory });
+    await this.driveSync?.writeProject(target, updated);
+    return { ok: true, scope: target };
+  }
+
+  // -------------------------------------------------------------------------
+  // Remote control from Claude Duet / OpenAI Dots
+  // -------------------------------------------------------------------------
+
+  /** Kill switch, optional desktop confirmation, and the remote log for every run-starting call. */
+  private async gateRemoteRun(
+    source: AgentId,
+    action: string,
+    summary: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const rc = this.store.getSettings().remoteControl;
+    const who = source === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+    if (rc?.paused) {
+      void this.driveSync?.logRemote(`${who} · ${action} · ОТКЛОНЕНО (пауза) · ${summary.slice(0, 200)}`);
+      return { ok: false, error: 'Remote tasks are paused in Agent Command Center (kill switch is on).' };
+    }
+    if (rc?.requireDesktopConfirm) {
+      const approved = this.callbacks.onConfirmRemoteRun
+        ? await this.callbacks
+            .onConfirmRemoteRun({ sourceAgent: source as CloudBridgeAgent, action, summary })
+            .catch(() => false)
+        : false;
+      if (!approved) {
+        void this.driveSync?.logRemote(`${who} · ${action} · ОТКЛОНЕНО на ПК · ${summary.slice(0, 200)}`);
+        return { ok: false, error: 'The user declined this remote task at the desktop.' };
+      }
+    }
+    void this.driveSync?.logRemote(`${who} · ${action} · ${summary.slice(0, 300)}`);
+    return { ok: true };
+  }
+
+  private presetFor(mission: Mission | undefined) {
+    const settings = this.store.getSettings();
+    return effectivePresetForMission(
+      mission,
+      settings.permissionPreset,
+      settings.remoteControl?.maxPreset ?? 'standard'
+    );
+  }
+
+  private async handleCloudControl(
+    sourceAgent: CloudBridgeAgent,
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<unknown> {
+    const source: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
+    const str = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : String(v));
+
+    if (RUN_STARTING_TOOLS.has(name)) {
+      const summary =
+        name === 'answer_approval'
+          ? `${str(args.approval_id)} → ${str(args.option)}`
+          : name === 'send_directive'
+            ? `${str(args.mission_id)}: ${str(args.text).slice(0, 600)}`
+            : `${str(args.title) || 'mission'}: ${str(args.prompt).slice(0, 600)}`;
+      const gate = await this.gateRemoteRun(source, name, summary);
+      if (!gate.ok) return { ok: false, error: gate.error };
+    }
+
+    switch (name) {
+      case 'list_missions':
+        return {
+          ok: true,
+          remote_paused: Boolean(this.store.getSettings().remoteControl?.paused),
+          missions: summarizeMissions(this.store.getMissions(), Boolean(args.include_archived), Number(args.limit) || 20),
+        };
+
+      case 'get_mission_feed': {
+        const mission = this.store.getMission(str(args.mission_id));
+        if (!mission) return { ok: false, error: 'Mission not found.' };
+        const { entries, truncated } = buildFeedEntries(mission, {
+          since: str(args.since) || undefined,
+          includeRunOutput: Boolean(args.include_run_output),
+          maxChars: Number(args.max_chars) || 20_000,
+        });
+        return {
+          ok: true,
+          mission_id: mission.id,
+          title: redactSecrets(mission.title),
+          status: mission.status,
+          updated_at: mission.updatedAt,
+          truncated,
+          entries,
+        };
+      }
+
+      case 'get_approvals':
+        return {
+          ok: true,
+          approvals: this.store
+            .getMissions()
+            .flatMap((m) =>
+              m.approvals
+                .filter((a) => a.status === 'pending')
+                .map((a) => ({
+                  approval_id: a.id,
+                  mission_id: m.id,
+                  mission_title: redactSecrets(m.title),
+                  author: a.author,
+                  title: redactSecrets(a.title),
+                  description: redactSecrets(a.description),
+                  options: a.options,
+                  created_at: a.createdAt,
+                }))
+            ),
+        };
+
+      case 'answer_approval': {
+        const approvalId = str(args.approval_id);
+        const mission = this.store.getMissions().find((m) => m.approvals.some((a) => a.id === approvalId));
+        const approval = mission?.approvals.find((a) => a.id === approvalId);
+        if (!mission || !approval || approval.status !== 'pending') {
+          return { ok: false, error: 'No pending approval with this id.' };
+        }
+        const option = matchApprovalOption(approval.options, str(args.option));
+        if (!option) {
+          return { ok: false, error: `Option must be one of: ${approval.options.join(' | ')}` };
+        }
+        const who = source === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+        const comment = [str(args.comment).trim(), `(ответ передан через ${who})`].filter(Boolean).join(' ');
+        mission.remoteSource = sourceAgent;
+        this.store.upsertMission(mission);
+        return { ...this.resolveApproval(approvalId, option, comment), selected_option: option };
+      }
+
+      case 'start_mission': {
+        const prompt = str(args.prompt).trim();
+        if (!prompt) return { ok: false, error: 'prompt is required.' };
+        const chief = str(args.chief_agent) as AgentId;
+        const chiefAgent = (['claude', 'codex', 'antigravity'] as AgentId[]).includes(chief) ? chief : undefined;
+        const projectPath = str(args.project_path).trim() || undefined;
+        if (projectPath && !fs.existsSync(projectPath)) {
+          return { ok: false, error: `Project folder not found on the PC: ${projectPath}` };
+        }
+        const title = str(args.title).trim();
+        const res = await this.sendDirective({ text: prompt, chiefAgent, projectPath, source });
+        const created = res.ok ? this.store.getMission(res.missionId) : undefined;
+        if (created && title) {
+          created.title = title.slice(0, 80);
+          this.store.upsertMission(created);
+          this.emitSnapshot();
+        }
+        return { ...res, mission_id: res.missionId };
+      }
+
+      case 'send_directive': {
+        const mission = this.store.getMission(str(args.mission_id));
+        if (!mission) return { ok: false, error: 'Mission not found.' };
+        const res = await this.sendDirective({ missionId: mission.id, text: str(args.text), source });
+        return { ...res, mission_id: res.missionId };
+      }
+
+      case 'stop_mission': {
+        const mission = this.store.getMission(str(args.mission_id));
+        if (!mission) return { ok: false, error: 'Mission not found.' };
+        void this.driveSync?.logRemote(`${source} · stop_mission · ${mission.id}`);
+        this.abortMission(mission.id);
+        return { ok: true, mission_id: mission.id, status: this.store.getMission(mission.id)?.status };
+      }
+
+      case 'read_memory': {
+        const settings = this.store.getSettings();
+        const active = this.store.getMissions().find((m) => !m.archived);
+        const projectPath = str(args.project_path).trim() || active?.projectPath || settings.projectPath;
+        const ctx = this.store.getProjectContext(projectPath);
+        return {
+          ok: true,
+          drive_sync: Boolean(this.driveSync),
+          global_memory: this.driveSync ? redactSecrets(this.driveSync.readGlobalMemorySync()) : '',
+          project_path: projectPath,
+          project_instructions: redactSecrets(ctx?.instructions ?? ''),
+          project_memory: redactSecrets(ctx?.memory ?? ''),
+        };
+      }
+
+      case 'remember': {
+        const res = await this.applyMemoryEntry(str(args.project_path), str(args.text), source);
+        if (res.ok) {
+          void this.driveSync?.logRemote(`${source} · remember · ${res.scope}`);
+          this.emitSnapshot();
+        }
+        return res;
+      }
+
+      default:
+        return { ok: false, error: `Unknown tool: ${name}` };
+    }
   }
 
   async refreshCliStatuses(): Promise<Record<AgentId, CliStatus>> {
@@ -490,6 +824,9 @@ export class OrchestratorEngine {
     const updated = this.store.updateSettings(patch);
     if (patch.dotsBridge) {
       void this.dotsBridge.applySettings(updated.dotsBridge);
+    }
+    if (patch.driveSync) {
+      this.configureDriveSync();
     }
     this.emitSnapshot();
     return updated;
@@ -619,6 +956,7 @@ export class OrchestratorEngine {
     patch: { instructions?: string; memory?: string }
   ): ProjectContext {
     const updated = this.store.updateProjectContext(projectPath, patch);
+    void this.driveSync?.writeProject(projectPath, updated);
     this.emitSnapshot();
     return updated;
   }
@@ -874,8 +1212,20 @@ export class OrchestratorEngine {
 
   private buildProjectContextBlock(projectPath: string): string {
     const ctx = this.store.getProjectContext(projectPath);
-    if (!ctx) return '';
     const sections: string[] = [];
+    const globalMemory = this.driveSync?.readGlobalMemorySync().trim();
+    if (globalMemory) {
+      sections.push(`SHARED GLOBAL MEMORY (Google Drive MEMORY.md, shared by all agents):\n${globalMemory}`);
+    }
+    if (this.driveSync) {
+      sections.push(
+        `To add a durable fact or convention to the shared memory, create a new .md file in ${path.join(
+          this.driveSync.rootPath,
+          'inbox'
+        )}${path.sep}<your agent id>${path.sep} with "project: ${projectPath}" (or "project: global") in a --- front matter block. Never write secrets there.`
+      );
+    }
+    if (!ctx) return sections.length ? `\n\n${sections.join('\n\n')}` : '';
     if (ctx.instructions?.trim()) {
       sections.push(`SHARED PROJECT INSTRUCTIONS (applies to Claude, Codex, and Antigravity):\n${ctx.instructions.trim()}`);
     }
@@ -1077,6 +1427,8 @@ export class OrchestratorEngine {
     workspaceMode?: WorkspaceMode;
     projectPath?: string;
     attachments?: AttachmentItem[];
+    /** 'duet' / 'dots' when a cloud agent sent it through the bridge. */
+    source?: 'user' | 'duet' | 'dots';
   }): Promise<{ ok: boolean; missionId: string; error?: string }> {
     const attachments = params.attachments ?? [];
     const cleanText = params.text.trim();
@@ -1159,8 +1511,11 @@ export class OrchestratorEngine {
       chiefAgent: chosenChief,
       workspaceMode: mission.workspaceMode,
       attachments: attachments.length > 0 ? attachments : undefined,
+      source: params.source ?? 'user',
     };
 
+    mission.remoteSource =
+      params.source === 'duet' || params.source === 'dots' ? params.source : undefined;
     mission.directives.push(directive);
     mission.status = 'running';
     mission.updatedAt = new Date().toISOString();
@@ -1247,8 +1602,10 @@ export class OrchestratorEngine {
       isDirect: true,
       workspaceMode: mission.workspaceMode,
       attachments: attachments.length > 0 ? attachments : undefined,
+      source: 'user',
     };
 
+    mission.remoteSource = undefined;
     mission.directives.push(directive);
     mission.status = 'running';
     mission.updatedAt = new Date().toISOString();
@@ -1339,7 +1696,7 @@ export class OrchestratorEngine {
             prompt,
             cwd,
             isChief: false,
-            permissionPreset: settings.permissionPreset,
+            permissionPreset: this.presetFor(mission),
             model: resolved.model,
             effort: resolved.effort,
             sessionId: existingSession,
@@ -1639,7 +1996,7 @@ ${directiveBody}`;
             prompt,
             cwd,
             isChief: true,
-            permissionPreset: settings.permissionPreset,
+            permissionPreset: this.presetFor(mission),
             model: resolved.model,
             effort: resolved.effort,
             sessionId: existingSession,
@@ -1914,7 +2271,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
             prompt: workerPrompt,
             cwd,
             isChief: false,
-            permissionPreset: settings.permissionPreset,
+            permissionPreset: this.presetFor(mission),
             model: resolved.model,
             effort: resolved.effort,
             sessionId: existingSession,
@@ -2269,8 +2626,17 @@ Be thorough, verify your changes when possible, and return a clear technical sum
   }
 
   private notifyIfEnabled(title: string, body: string, missionId?: string): void {
-    if (this.store.getSettings().notificationsEnabled) {
+    const settings = this.store.getSettings();
+    if (settings.notificationsEnabled) {
       this.callbacks.onNotify(title, body, missionId);
+    }
+    // Attention events also refresh the Drive status page right away and wake Claude Duet.
+    this.scheduleDriveSync(true);
+    if (settings.remoteControl?.wakeDuetOnEvents) {
+      void this.dotsBridge.fireDuetWake(redactSecrets(title).slice(0, 200), {
+        mission_id: missionId,
+        summary: redactSecrets(body).slice(0, 500),
+      });
     }
   }
 }
