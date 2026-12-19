@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import { StateStore } from '../electron/orchestrator/store';
 import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
-import type { AgentId, Mission, PipelineRoles } from '../electron/orchestrator/types';
+import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
 import * as cli from '../electron/orchestrator/cliDetect';
 import * as runners from '../electron/orchestrator/runners';
 
@@ -17,7 +17,11 @@ const success = (outputText: string): runners.RunAgentResult => ({
 });
 const localRoles: PipelineRoles = { workerAgent: 'codex', reviewerAgent: 'claude' };
 
-describe('mission pipeline (public engine entry points, actual Git, MCP and local HTTP)', () => {
+// A stage can include several sequential git.exe launches on Windows.
+const stageWait = { timeout: 15_000 };
+const eventWait = { timeout: 5_000 };
+
+describe('mission pipeline (public engine entry points, actual Git, MCP and local HTTP)', { timeout: 45_000 }, () => {
   let dir: string, state: string, project: string, base: string, duetKey: string;
   let engine: OrchestratorEngine;
   let hook: http.Server | undefined;
@@ -31,7 +35,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
   }
   const mission = (id: string) => engine.getSnapshot().missions.find((m) => m.id === id)!;
   async function finishAt(id: string, stage: NonNullable<Mission['pipeline']>['stage']) {
-    await vi.waitFor(() => expect(mission(id).pipeline?.stage).toBe(stage));
+    await vi.waitFor(() => expect(mission(id).pipeline?.stage).toBe(stage), stageWait);
     return mission(id);
   }
   beforeEach(async () => {
@@ -145,7 +149,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     const [gate] = (await tool('duet', duetKey, 'get_approvals')).approvals;
     expect(gate.description).toContain(review); expect(gate.description).toContain(m.worktreeBranch);
     expect(gate.description).toContain('+mission-only'); expect(gate.description).toContain('Проверь образец');
-    await vi.waitFor(() => expect(events).toHaveLength(1));
+    await vi.waitFor(() => expect(events).toHaveLength(1), eventWait);
     expect(events[0]).toMatchObject({ approval_id: gate.approval_id, mission_id: m.id, event: 'approval_needed' });
     expect(m.status).toBe('waiting_approval'); expect((await tool('dots', dots, 'get_approvals')).approvals).toEqual([]);
     const decide = (option: string) => tool('duet', duetKey, 'answer_approval', { approval_id: gate.approval_id, option });
@@ -185,7 +189,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       delivery: { url, secret: 'whsec_' + crypto.randomBytes(32).toString('base64') } });
     const { missionId } = await engine.sendDirective({ text: 'проверка подписки' });
     const m = await finishAt(missionId, 'duet_acceptance');
-    await vi.waitFor(() => expect(events).toHaveLength(1));
+    await vi.waitFor(() => expect(events).toHaveLength(1), eventWait);
     expect(events[0].data.prompt).toContain(m.pipeline!.approvalId);
     const [notice] = (await tool('duet', duetKey, 'get_pending_tasks')).tasks;
     await tool('duet', duetKey, 'reply_to_task', { task_id: notice.task_id, response: 'получено' });
@@ -234,8 +238,47 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect((await engine.sendDirective({ missionId, text: 'не перекрывать старый процесс' })).ok).toBe(false);
     release(success('late'));
     const m = mission(missionId);
-    await vi.waitFor(() => expect(m.runs.at(-1)?.status).toBe('aborted'));
+    await vi.waitFor(() => expect(m.runs.at(-1)?.status).toBe('aborted'), eventWait);
     expect(m.pipeline?.stage).toBe('aborted'); expect(m.approvals).toHaveLength(0);
+  });
+
+  it.each(['worker', 'reviewer'] as const)('does not advance after shutdown while the %s diff is pending', async (phase) => {
+    engine.updateSettings({ pipeline: localRoles });
+    const diff: WorktreeDiffInfo = { isGitRepo: true, worktreePath: project, changedFiles: [], diff: '', canMerge: false };
+    let release!: (value: WorktreeDiffInfo) => void;
+    const pending = new Promise<WorktreeDiffInfo>((resolve) => { release = resolve; });
+    const getDiff = vi.spyOn(engine, 'getMissionDiff').mockReturnValue(pending);
+    if (phase === 'reviewer') getDiff.mockResolvedValueOnce(diff);
+    const expectedAgents = phase === 'worker' ? ['codex'] : ['codex', 'claude'];
+
+    const { missionId } = await engine.sendDirective({ text: 'проверка остановки' });
+    await vi.waitFor(() => expect(getDiff).toHaveBeenCalledTimes(expectedAgents.length), eventWait);
+    const m = mission(missionId);
+    expect(m.status).toBe('running');
+    expect(m.runs.map(({ agent, status }) => [agent, status])).toEqual(expectedAgents.map((agent) => [agent, 'completed']));
+
+    engine.shutdown();
+    release(diff);
+    // Let the continuation awaiting this exact diff finish before checking for a late dispatch.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(cliRun.mock.calls.map(([opts]) => opts.agent)).toEqual(expectedAgents);
+    expect(m.runs.map((run) => run.agent)).toEqual(expectedAgents);
+    expect(m).toMatchObject({ status: 'aborted', pipeline: { stage: 'aborted' }, approvals: [] });
+    expect(m.reports.some((report) => report.status === 'needs_approval')).toBe(false);
+    expect((await engine.sendDirective({ missionId, text: 'поздняя директива' })).ok).toBe(false);
+    expect(m.status).toBe('aborted');
+  });
+
+  it('does not dispatch a worker after shutdown during initial worktree setup', async () => {
+    engine.updateSettings({ pipeline: localRoles });
+    // sendDirective reserves the mission synchronously, then yields for the real git worktree.
+    const start = engine.sendDirective({ text: 'проверка подготовки', workspaceMode: 'worktree' });
+    const [m] = engine.getSnapshot().missions;
+    expect(m.status).toBe('running');
+    engine.shutdown();
+    expect(await start).toMatchObject({ ok: false, missionId: m.id });
+    expect(cliRun).not.toHaveBeenCalled();
+    expect(m).toMatchObject({ status: 'aborted', pipeline: { stage: 'aborted' }, runs: [], approvals: [] });
   });
 
   it('flags a changed working tree rather than presenting an old verdict as a review of the final diff', async () => {

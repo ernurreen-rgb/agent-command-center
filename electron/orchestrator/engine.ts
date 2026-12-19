@@ -105,6 +105,7 @@ export class OrchestratorEngine {
   private authQuotas: Record<AgentId, AgentAuthQuota>;
   private agyMcpConnected = false;
   private liveAgents: Record<AgentId, LiveAgentState>;
+  private isShutdown = false;
   private activeKillers = new Map<string, Set<() => void>>();
   private runKillers = new Map<string, () => void>();
   private pendingApprovals = new Map<
@@ -363,13 +364,19 @@ export class OrchestratorEngine {
   }
 
   shutdown(): void {
+    this.isShutdown = true;
     if (this.driveSyncTimer) clearTimeout(this.driveSyncTimer);
     if (this.inboxTimer) clearInterval(this.inboxTimer);
     this.driveSyncTimer = null;
     this.inboxTimer = null;
     for (const close of this.acceptanceNotices.values()) close();
     this.acceptanceNotices.clear();
-    for (const missionId of Array.from(this.activeKillers.keys())) {
+    // Worktree setup and both pipeline diff reads run between agent process handles.
+    const toAbort = new Set(this.activeKillers.keys());
+    for (const mission of this.store.getMissions()) {
+      if (mission.status === 'running') toAbort.add(mission.id);
+    }
+    for (const missionId of toAbort) {
       this.abortMission(missionId);
     }
     this.dotsBridge.shutdown();
@@ -518,7 +525,7 @@ export class OrchestratorEngine {
 
   /** Debounced mirror of missions + status into Drive (3 s debounce, at most 15 s delay). */
   private scheduleDriveSync(immediate = false): void {
-    if (!this.driveSync) return;
+    if (this.isShutdown || !this.driveSync) return;
     const now = Date.now();
     if (!this.driveSyncFirstPendingAt) this.driveSyncFirstPendingAt = now;
     if (this.driveSyncTimer) clearTimeout(this.driveSyncTimer);
@@ -1391,6 +1398,10 @@ export class OrchestratorEngine {
       this.activeKillers.delete(missionId);
     }
 
+    const mission = this.store.getMission(missionId);
+    // Stop any remaining process on exit without cancelling an owner's durable decision.
+    if (this.isShutdown && mission?.approvals.some((a) => isOpenAcceptance(mission, a))) return;
+
     // Cancel any pending approvals for this mission
     for (const [approvalId, entry] of Array.from(this.pendingApprovals.entries())) {
       if (entry.missionId === missionId) {
@@ -1403,7 +1414,6 @@ export class OrchestratorEngine {
       }
     }
 
-    const mission = this.store.getMission(missionId);
     if (mission) {
       for (const app of mission.approvals) {
         if (app.status === 'pending') {
@@ -1415,7 +1425,7 @@ export class OrchestratorEngine {
         mission.status = 'aborted';
         if (mission.pipeline) {
           mission.pipeline.stage = 'aborted';
-          mission.pipeline.detail = 'Остановлено пользователем.';
+          mission.pipeline.detail = this.isShutdown ? 'Остановлено при закрытии ACC.' : 'Остановлено пользователем.';
           this.closeAcceptanceNotice(mission.pipeline.approvalId);
         }
         mission.updatedAt = new Date().toISOString();
@@ -1526,6 +1536,7 @@ export class OrchestratorEngine {
     /** 'duet' / 'dots' when a cloud agent sent it through the bridge. */
     source?: 'user' | 'duet' | 'dots';
   }): Promise<{ ok: boolean; missionId: string; error?: string }> {
+    if (this.isShutdown) return { ok: false, missionId: params.missionId ?? '', error: 'ACC завершает работу.' };
     const attachments = params.attachments ?? [];
     const cleanText = params.text.trim();
     if (!cleanText && attachments.length === 0) {
@@ -2066,7 +2077,7 @@ ${directiveBody}`;
 
   /** An old runner may settle after Stop, delete or a new directive. It must not advance that turn. */
   private pipelineActive(m: Mission, turn: MissionPipeline): boolean {
-    return this.store.getMission(m.id) === m && m.pipeline === turn && m.status === 'running';
+    return !this.isShutdown && this.store.getMission(m.id) === m && m.pipeline === turn && m.status === 'running';
   }
 
   private stopPipeline(m: Mission, status: 'failed' | 'aborted', detail: string): void {

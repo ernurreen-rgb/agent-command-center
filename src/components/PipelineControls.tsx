@@ -1,5 +1,5 @@
 import React from 'react';
-import { AGENT_META, type AppSettings, type MissionMode, type MissionPipeline, type PipelineRoles, type PipelineStage } from '../types';
+import { AGENT_META, type AgentId, type AppSettings, type MissionMode, type MissionPipeline, type PipelineRoles, type PipelineStage } from '../types';
 
 const selectClass = 'rounded-md border border-[#E2E1DC] dark:border-[#3A3935] bg-white dark:bg-[#282725] text-[#575651] dark:text-[#ECEBE4] px-2 py-1 text-xs disabled:opacity-65';
 const stageText: Record<PipelineStage, string> = {
@@ -38,7 +38,7 @@ export const PipelineSettings = ({ settings, onUpdate }: {
       {role === 'workerAgent' ? 'Исполнитель' : 'Рецензент'}
       <select aria-label={role === 'workerAgent' ? 'Исполнитель' : 'Рецензент'}
         className={selectClass} value={settings.pipeline[role]} onChange={(e) =>
-        onUpdate({ pipeline: { ...settings.pipeline, [role]: e.target.value } })}>
+        onUpdate({ pipeline: { ...settings.pipeline, [role]: e.target.value as AgentId } })}>
         {roleAgents.map((a) => <option key={a} value={a}
           disabled={settings.pipeline[role === 'workerAgent' ? 'reviewerAgent' : 'workerAgent'] === a}>
           {AGENT_META[a].label}{!settings.agents[a].enabled ? ' (выключен)' : ''}
