@@ -8,10 +8,18 @@ import { DEFAULT_DOTS_SYSTEM_PROMPT, DEFAULT_DUET_SYSTEM_PROMPT } from './cloudP
  * everything a client uses to decide whether its cached tool list is still valid:
  *  - `instructions` came from a saved copy of the pre-PR #1 prompt that only named the old 8 tools;
  *  - every client and every app build got the same `Mcp-Session-Id: acc-duet-session`;
- *  - `serverInfo.version` was a constant '1.0.1' before and after new tools were added;
- *  - `server/discover` (MCP 2026-07-28 probe, sent by current Claude clients) failed with -32601,
- *    and clients MAY keep serving a stale cached tools/list when a refresh fails.
+ *  - `serverInfo.version` was a constant '1.0.1' before and after new tools were added.
  * The helpers below make all of that stable and self-consistent, and tied to the actual tool set.
+ *
+ * Protocol era. This is an initialize-based (2025-11-25 and earlier) server. Current Claude and OpenAI
+ * clients first probe with the MCP 2026-07-28 `server/discover` (header `MCP-Protocol-Version: 2026-07-28`).
+ * Answering that probe with a successful DiscoverResult whose `supportedVersions` omits 2026-07-28 is
+ * self-contradictory (only a 2026-07-28 server implements server/discover), and the OpenAI client
+ * (Dots) rejects it with "MCP server/discover response was inconsistent" and never falls back to
+ * initialize. So a request that declares a revision this server does not implement gets exactly what
+ * the reference TypeScript SDK's legacy servers send (HTTP 400, JSON-RPC -32000, id null). Per the
+ * 2026-07-28 Streamable HTTP transport, a 400 whose body is not a modern -32022 error means
+ * "legacy server": clients fall back to initialize + tools/list, which both Dots and Duet already use.
  */
 
 export type CloudMcpAgent = 'dots' | 'duet';
@@ -20,13 +28,77 @@ export type CloudMcpAgent = 'dots' | 'duet';
 export const CLOUD_MCP_BASE_VERSION = '1.0.1';
 
 /**
- * Streamable-HTTP protocol revisions this server actually implements (initialize-based).
- * 2026-07-28 (stateless, no initialize) is deliberately NOT listed, so discovering clients keep
- * using the initialize + tools/list flow that this server supports.
+ * Protocol revisions this server implements, newest first: the initialize-based ones, the same list
+ * the reference TypeScript SDK accepts. 2026-07-28 (stateless: server/discover, no initialize) is
+ * deliberately NOT listed, so clients keep using the initialize + tools/list flow.
  */
-export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'] as const;
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = [
+  '2025-11-25',
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+  '2024-10-07',
+] as const;
 
-/** Freshness hint for cacheable results (tools/list, server/discover): MCP caching `ttlMs`. */
+/** JSON-RPC code the reference SDK uses for transport-level "Bad Request" errors (not the modern -32022). */
+export const MCP_LEGACY_BAD_REQUEST_CODE = -32000;
+
+export function isSupportedProtocolVersion(version: string): boolean {
+  return (MCP_SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(version);
+}
+
+/**
+ * initialize version negotiation (2025-11-25 lifecycle): the client's version if supported,
+ * otherwise our latest. It used to echo any string, so a client asking for 2026-07-28 was told it
+ * got 2026-07-28 while server/discover said the server does not support it.
+ */
+export function negotiateProtocolVersion(requested: unknown): string {
+  return typeof requested === 'string' && isSupportedProtocolVersion(requested)
+    ? requested
+    : MCP_SUPPORTED_PROTOCOL_VERSIONS[0];
+}
+
+/**
+ * Protocol version a (non-initialize) request declares: the MCP-Protocol-Version header, else the
+ * 2026-07-28 per-request `_meta["io.modelcontextprotocol/protocolVersion"]`. Undefined when neither
+ * is present (older clients omit the header; that means the negotiated/default version).
+ */
+export function requestedProtocolVersion(
+  header: string | string[] | undefined,
+  params: unknown
+): string | undefined {
+  const fromHeader = (Array.isArray(header) ? header[0] : header)?.trim();
+  if (fromHeader) return fromHeader;
+  const meta =
+    params && typeof params === 'object' ? (params as { _meta?: unknown })._meta : undefined;
+  const fromMeta =
+    meta && typeof meta === 'object'
+      ? (meta as Record<string, unknown>)['io.modelcontextprotocol/protocolVersion']
+      : undefined;
+  return typeof fromMeta === 'string' && fromMeta.trim() ? fromMeta.trim() : undefined;
+}
+
+/**
+ * HTTP response for a request that declares a revision this server does not implement, e.g. the
+ * 2026-07-28 `server/discover` probe. Byte-for-byte the shape of the reference TypeScript SDK legacy
+ * server (`validateProtocolVersion`): 400 + JSON-RPC -32000 + id null, which 2026-07-28 clients treat
+ * as "legacy server, fall back to initialize".
+ */
+export function buildUnsupportedProtocolVersionResponse(requested: string) {
+  return {
+    status: 400 as const,
+    body: {
+      jsonrpc: '2.0' as const,
+      error: {
+        code: MCP_LEGACY_BAD_REQUEST_CODE,
+        message: `Bad Request: Unsupported protocol version: ${requested} (supported versions: ${MCP_SUPPORTED_PROTOCOL_VERSIONS.join(', ')})`,
+      },
+      id: null,
+    },
+  };
+}
+
+/** Freshness hint for cacheable results (tools/list): MCP caching `ttlMs`. */
 export const CLOUD_MCP_CACHE_TTL_MS = 60_000;
 
 /** Results depend on the authorization context (per-user instructions), so never share caches. */
@@ -107,7 +179,7 @@ export function buildServerInfo(agent: CloudMcpAgent, tools: readonly ToolDef[])
   };
 }
 
-/** Same object for initialize and server/discover. */
+/** initialize capabilities (identical for every session and both endpoints). */
 export function buildServerCapabilities() {
   return {
     tools: { listChanged: false },
@@ -121,21 +193,6 @@ const BOOT_ID = crypto.randomBytes(4).toString('hex');
 /** Unique, unguessable Mcp-Session-Id minted on each initialize. */
 export function newMcpSessionId(agent: CloudMcpAgent): string {
   return `acc-${agent}-${BOOT_ID}-${crypto.randomBytes(12).toString('hex')}`;
-}
-
-/** MCP `server/discover` result (2026-07-28 draft shape) describing this initialize-based server. */
-export function buildDiscoverResult(agent: CloudMcpAgent, instructions: string, tools: readonly ToolDef[]) {
-  const serverInfo = buildServerInfo(agent, tools);
-  return {
-    resultType: 'complete' as const,
-    supportedVersions: [...MCP_SUPPORTED_PROTOCOL_VERSIONS],
-    capabilities: buildServerCapabilities(),
-    serverInfo,
-    _meta: { 'io.modelcontextprotocol/serverInfo': serverInfo },
-    ...(instructions ? { instructions } : {}),
-    ttlMs: CLOUD_MCP_CACHE_TTL_MS,
-    cacheScope: CLOUD_MCP_CACHE_SCOPE,
-  };
 }
 
 /** tools/list result: the full static list plus MCP caching hints. */

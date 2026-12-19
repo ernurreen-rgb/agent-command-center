@@ -37,7 +37,7 @@ import {
 } from './cliDetect';
 import { LocalBridgeServer } from './bridgeServer';
 import { inspectMissionContext } from './contextInspector';
-import { DotsBridgeServer, type CloudBridgeAgent } from './dotsBridge';
+import { DotsBridgeServer, projectNameFromPath, type CloudBridgeAgent } from './dotsBridge';
 import { runCliAgent, type RunAgentResult } from './runners';
 import {
   createMissionWorktree,
@@ -714,7 +714,19 @@ export class OrchestratorEngine {
           this.store.upsertMission(created);
           this.emitSnapshot();
         }
-        return { ...res, mission_id: res.missionId };
+        // Echo the project the mission actually got, so a caller that omitted project_path sees
+        // when it fell back to the ACC settings project (not necessarily the repo it meant).
+        return {
+          ...res,
+          mission_id: res.missionId,
+          ...(created
+            ? {
+                project_path: created.projectPath,
+                project_name: projectNameFromPath(created.projectPath),
+                project_path_source: projectPath ? 'argument' : 'acc_settings_default',
+              }
+            : {}),
+        };
       }
 
       case 'send_directive': {
@@ -898,17 +910,22 @@ export class OrchestratorEngine {
     from: AgentId | 'user';
     title: string;
     prompt: string;
-    projectPath: string;
     runLog: AgentRunLog;
   }): Promise<RunAgentResult> {
     const startMs = Date.now();
+    // The task names the mission's project (repo root) as its project, and the mission worktree
+    // separately as the workspace. project_path used to be the worktree
+    // ("…\worktrees\<Project>-<hash>\mission-…"), leaving cloud agents to guess the repo from it.
+    const mission = this.store.getMission(params.missionId);
+    const workspacePath = mission ? this.getMissionCwd(mission) : this.store.getSettings().projectPath;
     const { taskId, promise, abort } = this.dotsBridge.dispatchTask({
       targetAgent: params.targetAgent,
       missionId: params.missionId,
       from: params.from,
       title: params.title,
       prompt: params.prompt,
-      projectPath: params.projectPath,
+      projectPath: mission?.projectPath || workspacePath,
+      workspacePath,
       onProgress: (line) => {
         this.pushStreamLine(params.missionId, params.runLog, line);
       },
@@ -1690,7 +1707,6 @@ export class OrchestratorEngine {
             from: 'user',
             title: runLog.taskTitle,
             prompt,
-            projectPath: cwd,
             runLog,
           })
         : await runCliAgent({
@@ -1996,7 +2012,6 @@ ${directiveBody}`;
             from: 'user',
             title: runLog.taskTitle,
             prompt,
-            projectPath: cwd,
             runLog,
           })
         : await runCliAgent({
@@ -2302,7 +2317,6 @@ Be thorough, verify your changes when possible, and return a clear technical sum
             from: mission.chiefAgent,
             title: effectiveTaskTitle,
             prompt: workerPrompt,
-            projectPath: cwd,
             runLog,
           })
         : await runCliAgent({

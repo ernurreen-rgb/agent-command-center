@@ -97,14 +97,18 @@ export function getCloudControlToolDefs(agentLabel: string) {
     {
       name: 'start_mission',
       description:
-        'Start a new mission in ACC: the chief agent plans and delegates to the local team. Returns mission_id; follow progress with get_mission_feed.',
+        'Start a new mission in ACC: the chief agent plans and delegates to the local team. Returns mission_id and the project_path the mission works in; follow progress with get_mission_feed.',
       inputSchema: {
         type: 'object',
         properties: {
           prompt: { type: 'string', description: 'The task for the chief agent' },
           title: { type: 'string' },
           chief_agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
-          project_path: { type: 'string', description: 'Local project folder; defaults to the ACC project' },
+          project_path: {
+            type: 'string',
+            description:
+              "Absolute path of the local project (repository) folder on the user's PC, e.g. as listed by list_missions. If omitted, the project currently selected in the ACC app settings is used, which is not necessarily the Agent Command Center repo or the last mission's project; pass it whenever the task is about a specific repo.",
+          },
         },
         required: ['prompt'],
       },

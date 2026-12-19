@@ -13,7 +13,6 @@ import {
   CLOUD_MCP_CACHE_SCOPE,
   CLOUD_MCP_CACHE_TTL_MS,
   isLegacyDefaultPrompt,
-  MCP_SUPPORTED_PROTOCOL_VERSIONS,
   resolveCloudPrompt,
   withToolCatalogue,
 } from '../electron/orchestrator/cloudMcp';
@@ -183,28 +182,9 @@ describe('Duet /mcp/duet tool list is stable', () => {
     expect(a.json.result.protocolVersion).toBe('2025-11-25');
   });
 
-  it('answers server/discover consistently with initialize (no more -32601), and only when authenticated', async () => {
-    const init = await initialize();
-    const disc = await rpc('server/discover', {
-      _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
-    });
-    expect(disc.status).toBe(200);
-    expect(disc.json.error).toBeUndefined();
-    const r = disc.json.result;
-    expect(r.resultType).toBe('complete');
-    expect(r.supportedVersions).toEqual([...MCP_SUPPORTED_PROTOCOL_VERSIONS]);
-    expect(r.capabilities).toEqual(init.json.result.capabilities);
-    expect(r.serverInfo).toEqual(init.json.result.serverInfo);
-    expect(r._meta['io.modelcontextprotocol/serverInfo']).toEqual(init.json.result.serverInfo);
-    expect(r.instructions).toBe(init.json.result.instructions);
-    expect(r.ttlMs).toBe(CLOUD_MCP_CACHE_TTL_MS);
-    expect(r.cacheScope).toBe('private');
-    // Discovery does not mint a session.
-    expect(disc.sessionId).toBeNull();
-
-    const unauth = await rpc('server/discover', {}, { auth: 'none' });
-    expect(unauth.status).toBe(401);
-  });
+  // server/discover (MCP 2026-07-28 probe) is covered for both endpoints in
+  // mcpDiscoverConsistency.test.ts: answered as a legacy server (400 / -32000) so clients fall back
+  // to initialize + tools/list, instead of a DiscoverResult that contradicted the probe's version.
 
   it('instructions name every tool, even when the saved prompt is the pre-PR #1 default or custom', async () => {
     const instructionsFor = async (duetSystemPrompt: string | undefined) => {

@@ -2,12 +2,14 @@ import { getCloudControlToolDefs, isCloudControlTool } from './remoteControl';
 import { redactSecrets } from './driveSync';
 import {
   buildCloudInstructions,
-  buildDiscoverResult,
   buildServerCapabilities,
   buildServerInfo,
   buildToolsListResult,
-  MCP_SUPPORTED_PROTOCOL_VERSIONS,
+  buildUnsupportedProtocolVersionResponse,
+  isSupportedProtocolVersion,
+  negotiateProtocolVersion,
   newMcpSessionId,
+  requestedProtocolVersion,
 } from './cloudMcp';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -84,7 +86,10 @@ export interface DotsTaskRecord {
   from: AgentId | 'user';
   title: string;
   prompt: string;
+  /** The mission's project (repository root), e.g. E:\AgentCommandCenter — never a mission worktree. */
   projectPath: string;
+  /** Folder the local agents work in for this mission: its git worktree, or the project itself. */
+  workspacePath: string;
   createdAt: string;
   status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'aborted';
   progressLines: string[];
@@ -544,6 +549,26 @@ export function getMcpToolsForAgent(agent: CloudBridgeAgent) {
   ];
 }
 
+/** Folder name of a Windows or POSIX path ("E:\\AgentCommandCenter\\" -> "AgentCommandCenter"). */
+export function projectNameFromPath(p: string): string {
+  const trimmed = String(p || '').trim().replace(/[\\/]+$/, '');
+  return trimmed.split(/[\\/]/).pop() || trimmed;
+}
+
+/**
+ * Project fields of a cloud task, shared by get_pending_tasks, the app.message.created event and
+ * the Duet wake webhook. project_path / project_name are the mission's repository (what a task
+ * card shows as the project); workspace_path is the mission worktree the local agents edit, whose
+ * folder name ("<Project>-<hash>\\mission-…") must not be mistaken for the project.
+ */
+export function cloudTaskProjectFields(task: Pick<DotsTaskRecord, 'projectPath' | 'workspacePath'>) {
+  return {
+    project_path: task.projectPath,
+    project_name: projectNameFromPath(task.projectPath),
+    workspace_path: task.workspacePath || task.projectPath,
+  };
+}
+
 function getMcpEventCatalogForAgent(agent: CloudBridgeAgent) {
   const agentLabel = agent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
   const defaultChannel = agent === 'duet' ? 'duet' : 'default';
@@ -571,7 +596,9 @@ function getMcpEventCatalogForAgent(agent: CloudBridgeAgent) {
           from: { type: 'string' },
           title: { type: 'string' },
           prompt: { type: 'string' },
-          project_path: { type: 'string' },
+          project_path: { type: 'string', description: "The mission's project (repository root) on the user's PC" },
+          project_name: { type: 'string', description: 'Folder name of project_path (show this as the project)' },
+          workspace_path: { type: 'string', description: 'Git worktree / folder the local agents work in for this mission' },
           created_at: { type: 'string' },
         },
         required: ['task_id', 'prompt'],
@@ -1293,7 +1320,10 @@ export class DotsBridgeServer {
     from: AgentId | 'user';
     title: string;
     prompt: string;
+    /** The mission's project (repository root). */
     projectPath: string;
+    /** Where the local agents work for this mission (its worktree); defaults to projectPath. */
+    workspacePath?: string;
     onProgress?: (line: string) => void;
   }): {
     taskId: string;
@@ -1311,6 +1341,7 @@ export class DotsBridgeServer {
       title: params.title,
       prompt: params.prompt,
       projectPath: params.projectPath,
+      workspacePath: params.workspacePath || params.projectPath,
       createdAt: new Date().toISOString(),
       status: 'pending',
       progressLines: [],
@@ -1356,12 +1387,14 @@ export class DotsBridgeServer {
         task.targetAgent === 'duet' ? (this.settings.duetWebhookUrl || '').trim() : '';
       if (duetHookUrl && isAllowedRedirectUri(duetHookUrl)) {
         const hookTok = (this.settings.duetWebhookToken || '').trim();
+        const project = cloudTaskProjectFields(task);
         const wakeText = [
           `New task from Agent Command Center (task_id: ${task.id}, mission_id: ${task.missionId}).`,
           `Connect to MCP server agent-command-center-duet, call get_pending_tasks(), handle the task, and call reply_to_task(task_id="${task.id}", response=...).`,
           '',
           `Title: ${task.title}`,
-          `Project: ${task.projectPath}`,
+          `Project: ${project.project_name} (${project.project_path})`,
+          ...(project.workspace_path !== project.project_path ? [`Workspace: ${project.workspace_path}`] : []),
           `Prompt:\n${task.prompt}`,
         ].join('\n');
         const reqSpec = buildDuetWakeRequest(duetHookUrl, hookTok, wakeText, {
@@ -1370,7 +1403,7 @@ export class DotsBridgeServer {
           from: task.from,
           title: task.title,
           prompt: task.prompt,
-          project_path: task.projectPath,
+          ...project,
           created_at: task.createdAt,
         });
         if (reqSpec.isAnthropicRoutine && !reqSpec.hasToken) {
@@ -1461,7 +1494,7 @@ export class DotsBridgeServer {
           from: task.from,
           title: task.title,
           prompt: task.prompt,
-          project_path: task.projectPath,
+          ...cloudTaskProjectFields(task),
           created_at: task.createdAt,
         },
         cursor: null,
@@ -2144,6 +2177,20 @@ export class DotsBridgeServer {
           } else {
             this.lastActivityAt = nowIso;
           }
+
+          // A request that declares a protocol revision we do not implement — in practice the
+          // MCP 2026-07-28 `server/discover` probe (`MCP-Protocol-Version: 2026-07-28`) that OpenAI Dots
+          // and Claude send first — gets the reference SDK's legacy-server answer (400 / -32000), so
+          // the client falls back to initialize + tools/list. initialize itself negotiates instead.
+          if (msg.method !== 'initialize') {
+            const requested = requestedProtocolVersion(req.headers['mcp-protocol-version'], msg.params);
+            if (requested && !isSupportedProtocolVersion(requested)) {
+              const rejection = buildUnsupportedProtocolVersionResponse(requested);
+              this.sendJson(res, rejection.status, rejection.body);
+              return;
+            }
+          }
+
           const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent);
           if (rpcRes === null) {
             res.writeHead(202);
@@ -2196,14 +2243,12 @@ export class DotsBridgeServer {
     }
 
     if (method === 'initialize') {
-      const clientVer =
-        typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_SUPPORTED_PROTOCOL_VERSIONS[0];
       const instructions = this.getInstructions(cloudAgent);
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: clientVer,
+          protocolVersion: negotiateProtocolVersion(params.protocolVersion),
           capabilities: buildServerCapabilities(),
           serverInfo: buildServerInfo(cloudAgent, getMcpToolsForAgent(cloudAgent)),
           ...(instructions ? { instructions } : {}),
@@ -2211,15 +2256,10 @@ export class DotsBridgeServer {
       };
     }
 
-    // MCP 2026-07-28 discovery probe. Current Claude clients send it before (or instead of)
-    // initialize; answering -32601 made them fall back to a stale cached tool list.
-    if (method === 'server/discover') {
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: buildDiscoverResult(cloudAgent, this.getInstructions(cloudAgent), getMcpToolsForAgent(cloudAgent)),
-      };
-    }
+    // No `server/discover` handler on purpose: it only exists in MCP 2026-07-28, which this
+    // initialize-based server does not implement. A 2026-07-28 probe is rejected with 400 before it
+    // gets here (see the protocol-version check in handleHttp); a discover without a modern version
+    // is an unknown method in the older revisions and falls through to -32601 below.
 
     if (method === 'tools/list') {
       return {
@@ -2432,7 +2472,7 @@ export class DotsBridgeServer {
           from: t.from,
           title: t.title,
           prompt: t.prompt,
-          project_path: t.projectPath,
+          ...cloudTaskProjectFields(t),
           created_at: t.createdAt,
           status: t.status,
         })),
