@@ -158,6 +158,8 @@ export interface DriveSyncSettings {
 }
 
 export interface RemoteControlSettings {
+  /** Exact folders explicitly shared in desktop Settings. Mission creation never grants access. */
+  readonlyProjectRoots?: string[];
   /** Kill switch: refuse every run started from Claude Duet / OpenAI Dots. */
   paused: boolean;
   /** Ask at the desktop before a cloud-originated run starts. */
