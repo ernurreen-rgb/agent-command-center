@@ -92,9 +92,11 @@ beforeAll(async () => {
     try {
       base = candidate();
       if (!base) continue;
-      if (!fs.existsSync(base)) {
+      try {
         fs.mkdirSync(base);
         created = true;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; // may be another run's
       }
       // The accepted probe stays as this run's own suite directory, so a concurrent run sharing
       // the base never sees it empty.
