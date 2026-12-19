@@ -29,6 +29,7 @@ import type {
   WorktreeDiffInfo,
 } from './types';
 import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
+import { missionNotice } from './missionNotice';
 import { RunLogger } from './runLogger';
 import { StateStore } from './store';
 import {
@@ -122,6 +123,8 @@ export class OrchestratorEngine {
     }
   >();
   // Only transient delivery receipts live here; acceptance itself is persisted.
+  private readonly cancelledRuns = new WeakSet<AgentRunLog>();
+  private readonly terminalNotices = new WeakMap<Mission,string>();
   private readonly acceptanceNotices = new Map<string, () => void>();
   private reportSubmittedInTurn = new Set<string>();
   private readonly runLogger: RunLogger;
@@ -196,6 +199,7 @@ export class OrchestratorEngine {
         this.syncDotsStatusIntoAgentMaps();
         this.emitSnapshot();
       },
+      onWakeAttempt: (line) => { void this.driveSync?.logRemote(line); },
       onGetTeamStatus: async () => {
         const active = this.store.getMissions()[0];
         return this.handleGetTeamStatus(active?.id || '');
@@ -1444,6 +1448,7 @@ export class OrchestratorEngine {
         }
       }
       if (mission.status === 'running' || mission.status === 'waiting_approval') {
+        for (const r of mission.runs) if (r.status === 'running') this.cancelledRuns.add(r);
         mission.status = 'aborted';
         if (mission.pipeline) {
           mission.pipeline.stage = 'aborted';
@@ -1451,6 +1456,7 @@ export class OrchestratorEngine {
           this.closeAcceptanceNotice(mission.pipeline.approvalId);
         }
         mission.updatedAt = new Date().toISOString();
+        this.notifyTerminal(mission);
       }
       this.store.upsertMission(mission);
     }
@@ -1500,6 +1506,7 @@ export class OrchestratorEngine {
       this.store.upsertMission(owner);
       this.store.flushSync();
       this.closeAcceptanceNotice(approvalId);
+      if (source !== 'duet') this.notifyTerminal(owner);
       this.emitSnapshot();
       if (owner.status === 'completed') void this.drainMissionQueue(owner.id);
       return { ok: true };
@@ -1907,9 +1914,10 @@ export class OrchestratorEngine {
     runLog.errorText = result.errorText;
     runLog.usage = result.usage;
     runLog.sessionId = result.sessionId || runLog.sessionId;
+    if (this.cancelledRuns.has(runLog)) result.aborted = true;
     runLog.status = result.aborted ? 'aborted' : result.ok ? 'completed' : 'failed';
     this.runLogger.finish(runLog);
-    if (!freshMission) return;
+    if (!freshMission || (this.cancelledRuns.has(runLog) && freshMission.status !== 'aborted')) return;
     if (result.sessionId) {
       freshMission.sessions[target] = result.sessionId;
     }
@@ -1955,12 +1963,13 @@ export class OrchestratorEngine {
         directive.text.slice(0, 90),
         missionId,
         {
-          event: result.ok ? 'direct_reply' : 'direct_failed',
+          skipDuetWake: true,
           status: freshMission.status,
           remoteSource: freshMission.remoteSource,
         }
       );
     }
+    if (!anyRunning) this.notifyTerminal(freshMission);
     void this.refreshQuotas(false);
     if (!result.aborted && !anyRunning) {
       void this.drainMissionQueue(missionId);
@@ -2118,6 +2127,7 @@ ${directiveBody}`;
       summary: detail, status: 'blocked', filesChanged: [], workersUsed: [], risks: [], nextSteps: [],
     });
     this.store.upsertMission(m);
+    this.notifyTerminal(m);
     this.emitSnapshot();
   }
 
@@ -2194,22 +2204,22 @@ ${directiveBody}`;
     const settings = this.store.getSettings();
     const bridge = this.dotsBridge.getStatus();
     const canWake = settings.dotsBridge.enabled && bridge.running && settings.remoteControl.wakeDuetOnEvents;
-    const subscribed = canWake && bridge.duetSubscriptions.some((s) => s.eventName === 'app.message.created');
-    // Subscription delivery and Routine-only delivery are alternatives. An HTTP success or a
-    // reply_to_task receipt is NOT acceptance; answer_approval or the desktop card is required.
-    this.notifyIfEnabled(approval.title, 'Ожидается решение владельца. Материалы доступны в карточке приёмки.', m.id, {
-      skipDuetWake: !canWake || subscribed, event: 'approval_needed', approvalId: approval.id, status: m.status,
-      remoteSource: m.remoteSource, forceDuetWake: true,
-    });
-    if (!subscribed || !isOpenAcceptance(m, approval)) return;
-    const notice = this.dotsBridge.dispatchTask({
-      targetAgent: 'duet', from: approval.author, missionId: m.id, title: approval.title,
-      projectPath: m.projectPath, workspacePath: this.getMissionCwd(m),
-      prompt: `Приёмка ${approval.id}. Открой get_approvals(), представь материалы владельцу. Передай его явный выбор через answer_approval. Ответ на это уведомление не принимает работу.`,
-    });
-    this.acceptanceNotices.set(approval.id, notice.dismiss);
-    void notice.promise.finally(() => this.acceptanceNotices.delete(approval.id));
-    if (!isOpenAcceptance(m, approval)) this.closeAcceptanceNotice(approval.id);
+    const subscribed = canWake && bridge.duetSubscriptions.some(s => s.eventName === 'app.message.created' && Date.parse(s.refreshBefore!) > Date.now());
+    // This is only a receipt for older clients. Delivery uses the same bounded path as other notices.
+    let taskId: string | undefined;
+    if (subscribed && isOpenAcceptance(m, approval)) {
+      const notice = this.dotsBridge.dispatchTask({
+        targetAgent: 'duet', from: approval.author, missionId: m.id, title: approval.title,
+        projectPath: m.projectPath, workspacePath: this.getMissionCwd(m), receiptOnly: true,
+        prompt: 'Приёмка ' + approval.id + '. Решение принимает только владелец.',
+      });
+      taskId = notice.taskId;
+      this.acceptanceNotices.set(approval.id, notice.dismiss);
+      void notice.promise.finally(() => this.acceptanceNotices.delete(approval.id));
+      if (!isOpenAcceptance(m, approval)) this.closeAcceptanceNotice(approval.id);
+    }
+    this.notifyIfEnabled(approval.title, 'Ожидается решение владельца.', m.id, { skipDuetWake: !canWake,
+      event: 'approval_needed', approvalId: approval.id, taskId, status: m.status, forceDuetWake:true });
   }
 
   private async executeChiefTurn(missionId: string, directive: DirectiveItem): Promise<void> {
@@ -2327,9 +2337,10 @@ ${directiveBody}`;
     runLog.errorText = result.errorText;
     runLog.usage = result.usage;
     runLog.sessionId = result.sessionId || runLog.sessionId;
+    if (this.cancelledRuns.has(runLog)) result.aborted = true;
     runLog.status = result.aborted ? 'aborted' : result.ok ? 'completed' : 'failed';
     this.runLogger.finish(runLog);
-    if (!freshMission) return;
+    if (!freshMission || (this.cancelledRuns.has(runLog) && freshMission.status !== 'aborted')) return;
     if (result.sessionId) {
       freshMission.sessions[chief] = result.sessionId;
     }
@@ -2384,38 +2395,10 @@ ${directiveBody}`;
     this.reportSubmittedInTurn.delete(missionId);
     this.emitSnapshot();
 
-    // Notify and wake Claude Duet AFTER mission.status is persisted as completed/failed so
-    // cloud agents waking up immediately see the finished mission state and final report.
-    if (!result.aborted) {
-      const wakeEvent = result.ok ? 'mission_completed' : 'mission_failed';
-      if (fallbackReport) {
-        this.notifyIfEnabled(
-          `Главный AI (${this.cliStatuses[chief].name})`,
-          fallbackReport.title,
-          missionId,
-          {
-            event: wakeEvent,
-            status: freshMission.status,
-            remoteSource: freshMission.remoteSource,
-          }
-        );
-      } else {
-        const lastRep = freshMission.reports[freshMission.reports.length - 1];
-        this.scheduleDriveSync(true);
-        const chiefName = this.cliStatuses[chief]?.name || chief;
-        this.wakeDuetIfEnabled(
-          result.ok ? `Миссия завершена (${chiefName})` : `Ошибка миссии (${chiefName})`,
-          lastRep ? lastRep.title : directive.text.slice(0, 120),
-          missionId,
-          {
-            event: wakeEvent,
-            status: freshMission.status,
-            remoteSource: freshMission.remoteSource,
-          }
-        );
-      }
+    if (fallbackReport && !result.aborted) {
+      this.notifyIfEnabled('Главный AI (' + this.cliStatuses[chief].name + ')', fallbackReport.title, missionId, { skipDuetWake: true });
     }
-
+    this.notifyTerminal(freshMission);
     void this.refreshQuotas(false);
     if (!result.aborted) {
       void this.drainMissionQueue(missionId);
@@ -2652,7 +2635,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     runLog.errorText = result.errorText;
     runLog.usage = result.usage;
     runLog.sessionId = result.sessionId || runLog.sessionId;
-    const stopped = result.aborted || Boolean(step &&
+    const stopped = result.aborted || this.cancelledRuns.has(runLog) || Boolean(step &&
       (mission.pipeline?.directiveId !== step.directive.id || mission.status === 'aborted'));
     runLog.status = stopped ? 'aborted' : result.ok ? 'completed' : 'failed';
     this.runLogger.finish(runLog);
@@ -3000,6 +2983,18 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     this.runKillers.delete(runId);
   }
 
+  private notifyTerminal(m: Mission): void {
+    if (!['completed', 'aborted', 'failed'].includes(m.status) || this.isShutdown) return;
+    const key = (m.pipeline?.directiveId ?? m.directives.at(-1)?.id ?? '') + ':' + m.status;
+    if (this.terminalNotices.get(m) === key) return;
+    this.terminalNotices.set(m, key);
+    this.scheduleDriveSync(true);
+    this.wakeDuetIfEnabled('Изменился статус миссии', '', m.id, {
+      event: 'mission_' + m.status,
+      transition: key,
+    });
+  }
+
   private wakeDuetIfEnabled(
     title: string,
     body: string,
@@ -3010,21 +3005,34 @@ Be thorough, verify your changes when possible, and return a clear technical sum
       remoteSource?: 'duet' | 'dots';
       approvalId?: string;
       forceDuetWake?: boolean;
+      taskId?: string;
+      transition?: string;
     }
   ): void {
-    const settings = this.store.getSettings();
-    if (!settings.remoteControl?.wakeDuetOnEvents) return;
+    if (this.isShutdown || !this.store.getSettings().remoteControl?.wakeDuetOnEvents || !missionId) return;
+    const mission = this.store.getMission(missionId);
+    if (!mission) return;
+    const event = opts?.event || 'report_submitted';
+    const fallback =
+      event === 'approval_needed'
+        ? 'Ожидается решение владельца.'
+        : event === 'mission_aborted'
+          ? 'Задание остановлено.'
+          : event === 'mission_failed'
+            ? 'Не удалось завершить задание.'
+            : 'Откройте карточку миссии в ACC.';
+    const details = missionNotice(mission, event, fallback, (value) => this.cleanPublicText(value));
     void this.dotsBridge.fireDuetWake(
-      redactSecrets(title).slice(0, 200),
+      'Обновление ACC',
       {
-        mission_id: missionId,
-        summary: redactSecrets(body).slice(0, 500),
-        ...(opts?.event ? { event: opts.event } : {}),
-        ...(opts?.status ? { status: opts.status } : {}),
-        ...(opts?.remoteSource ? { remote_source: opts.remoteSource } : {}),
+        ...details,
         ...(opts?.approvalId ? { approval_id: opts.approvalId } : {}),
+        ...(opts?.taskId ? { task_id: opts.taskId } : {}),
       },
-      { force: opts?.forceDuetWake }
+      {
+        force: opts?.forceDuetWake,
+        transition: opts?.transition || opts?.approvalId || mission.reports.at(-1)?.id,
+      }
     );
   }
 
@@ -3039,6 +3047,8 @@ Be thorough, verify your changes when possible, and return a clear technical sum
       remoteSource?: 'duet' | 'dots';
       approvalId?: string;
       forceDuetWake?: boolean;
+      taskId?: string;
+      transition?: string;
     }
   ): void {
     const settings = this.store.getSettings();

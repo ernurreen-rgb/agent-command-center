@@ -11,6 +11,8 @@ import {
   newMcpSessionId,
   requestedProtocolVersion,
 } from './cloudMcp';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { STATE_EVENTS, shortPublic } from './missionNotice';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -97,6 +99,7 @@ export interface DotsTaskRecord {
 }
 
 export interface DotsBridgeCallbacks {
+  onWakeAttempt?: (safeLine: string) => void;
   onStatusChanged: () => void;
   onGetTeamStatus: () => Promise<unknown>;
   onGetProjectDiff: () => Promise<unknown>;
@@ -223,7 +226,7 @@ export function classifyDuetWebhookResponse(
 function sanitizeWebhookTarget(targetUrl: string): string {
   try {
     const parsed = new URL(targetUrl);
-    return `${parsed.origin}${parsed.pathname}`;
+    return redactSecrets(parsed.origin); // Path segments as well as queries can be credentials.
   } catch {
     return '<invalid-url>';
   }
@@ -310,7 +313,8 @@ function postWebhookJson(
   targetUrl: string,
   headers: Record<string, string>,
   rawBody: string,
-  timeoutMs = 15_000
+  timeoutMs = 15_000,
+  signal?: AbortSignal
 ): Promise<{ status: number; text: string; retryAfter?: string }> {
   return new Promise((resolve, reject) => {
     const parsed = new URL(targetUrl);
@@ -321,6 +325,7 @@ function postWebhookJson(
         port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
         path: parsed.pathname + parsed.search,
         method: 'POST',
+        signal,
         timeout: timeoutMs,
         headers: {
           'Content-Type': 'application/json',
@@ -331,7 +336,11 @@ function postWebhookJson(
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        let kept = 0;
+        res.on('data', c => {
+          if (kept >= 4096) return;
+          const part = Buffer.from(c).subarray(0,4096-kept); kept += part.length; chunks.push(part);
+        });
         res.on('end', () => {
           const rawRetryAfter = res.headers['retry-after'];
           const retryAfter = Array.isArray(rawRetryAfter)
@@ -602,7 +611,7 @@ function getMcpEventCatalogForAgent(agent: CloudBridgeAgent) {
           workspace_path: { type: 'string', description: 'Git worktree / folder the local agents work in for this mission' },
           created_at: { type: 'string' },
         },
-        required: ['task_id', 'prompt'],
+        required: ['prompt'], // Informational status notices are not executable tasks.
       },
     },
   ];
@@ -632,6 +641,10 @@ export class DotsBridgeServer {
 
   /** Only one desktop consent dialog at a time; short cooldown after a denial/timeout. */
   private consentPending = false;
+  private readonly wakeAbort = new AbortController();
+  private readonly wakeInFlight = new Set<string>();
+  private readonly recentlyWoken = new Map<string,number>();
+  private rateLimitedUntil = 0;
   private lastDuetWakeAt = 0;
   private lastDuetWakeRateLimited = false;
   private consentCooldownUntil = 0;
@@ -648,7 +661,8 @@ export class DotsBridgeServer {
   constructor(
     dataDir: string,
     initialSettings: DotsBridgeSettings,
-    private readonly callbacks: DotsBridgeCallbacks
+    private readonly callbacks: DotsBridgeCallbacks,
+    private readonly wakeOptions: { backoffMs?: readonly number[] } = {}
   ) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.statePath = path.join(dataDir, 'dots-bridge-state.json');
@@ -667,23 +681,30 @@ export class DotsBridgeServer {
     reason?: string;
     missionId?: string;
     detail?: string;
+    channel?: 'webhook' | 'mcp_event';
+    event?: string;
+    attempts?: number;
   }): void {
     const safeTarget = sanitizeWebhookTarget(entry.targetUrl);
-    const safeDetail = entry.detail ? redactSecrets(entry.detail).replace(/\s+/g, ' ').trim().slice(0, 300) : undefined;
-    const safeReason = entry.reason ? redactSecrets(entry.reason).replace(/\s+/g, ' ').trim().slice(0, 160) : undefined;
+    const safeDetail = entry.detail ? this.redactForSharing(entry.detail).replace(/\s+/g, ' ').trim().slice(0, 300) : undefined;
+    const safeReason = entry.reason ? this.redactForSharing(entry.reason).replace(/\s+/g, ' ').trim().slice(0, 160) : undefined;
     const record = {
       at: new Date().toISOString(),
       trigger: entry.trigger,
+      channel: entry.channel ?? 'webhook',
+      event: entry.event || 'task',
+      attempts: entry.attempts ?? 1,
       outcome: entry.outcome,
       target: safeTarget,
       anthropicRoutine: entry.isAnthropicRoutine,
       ...(entry.status !== undefined ? { status: entry.status } : {}),
       ...(entry.retryAfter ? { retryAfter: entry.retryAfter } : {}),
-      ...(entry.missionId ? { missionId: entry.missionId } : {}),
+      ...(entry.missionId ? { missionId: this.redactForSharing(entry.missionId) } : {}),
       ...(safeReason ? { reason: safeReason } : {}),
       ...(safeDetail ? { detail: safeDetail } : {}),
     };
     const line = JSON.stringify(record);
+    if (entry.trigger === 'wake') this.callbacks.onWakeAttempt?.(line);
     if (entry.outcome === 'fired') {
       console.info(`[duet-webhook] fired HTTP ${entry.status} (${entry.trigger}) -> ${safeTarget}`);
     } else if (entry.outcome === 'rate_limited') {
@@ -818,6 +839,7 @@ export class DotsBridgeServer {
 
   shutdown(): void {
     this.isShuttingDown = true;
+    this.wakeAbort.abort();
     this.clearReconnectTimer();
     for (const [taskId, waiter] of Array.from(this.waiters.entries())) {
       waiter.resolve({ ok: false, outputText: '', errorText: 'App closed', aborted: true });
@@ -1334,6 +1356,7 @@ export class DotsBridgeServer {
     projectPath: string;
     /** Where the local agents work for this mission (its worktree); defaults to projectPath. */
     workspacePath?: string;
+    receiptOnly?: boolean;
     onProgress?: (line: string) => void;
   }): {
     taskId: string;
@@ -1379,7 +1402,7 @@ export class DotsBridgeServer {
         }
       };
 
-      void this.emitAppMessageEvent(record, params.onProgress);
+      if (!params.receiptOnly) void this.emitAppMessageEvent(record, params.onProgress);
     });
 
     const dismiss = () => {
@@ -1453,7 +1476,7 @@ export class DotsBridgeServer {
             retryAfter: res.retryAfter,
             missionId: task.missionId,
             reason: task.title,
-            detail: verdict.ok ? undefined : res.text,
+            detail: verdict.ok ? undefined : 'HTTP ' + res.status,
           });
           if (verdict.ok) {
             this.duetLastActivityAt = new Date().toISOString();
@@ -2597,6 +2620,7 @@ export class DotsBridgeServer {
   resetDuetWakeCooldownIfNotRateLimited(): void {
     if (!this.lastDuetWakeRateLimited) {
       this.lastDuetWakeAt = 0;
+      this.recentlyWoken.clear();
     }
   }
 
@@ -2608,121 +2632,205 @@ export class DotsBridgeServer {
   async fireDuetWake(
     reason: string,
     details: Record<string, unknown> = {},
-    options?: { force?: boolean }
+    options?: { force?: boolean; transition?: string }
   ): Promise<DuetWakeResult> {
-    const url = (this.settings.duetWebhookUrl || '').trim();
-    if (!url || !isAllowedRedirectUri(url)) return { ok: false, skipped: 'no webhook configured' };
-
-    const isAnthropic = isAnthropicRoutineWebhook(url);
+    const clean = (v: unknown, n = 200) => shortPublic(v, n, (s) => this.redactForSharing(s));
+    const event = clean(details.event, 64) || 'attention';
+    const id = clean(details.mission_id, 140);
+    const stateEvent = STATE_EVENTS.has(event);
+    const key = JSON.stringify([id, stateEvent ? event : '', options?.transition || '']);
     const now = Date.now();
-    if (!options?.force && now - this.lastDuetWakeAt < DUET_WAKE_COOLDOWN_MS) {
-      return { ok: false, skipped: 'cooldown', isAnthropicRoutine: isAnthropic };
-    }
-
-    const detailLines: string[] = [];
-    const missionId = typeof details.mission_id === 'string' && details.mission_id.trim() ? details.mission_id.trim() : undefined;
-    if (typeof details.event === 'string' && details.event.trim()) {
-      detailLines.push(`Event: ${details.event.trim()}`);
-    }
-    if (missionId) {
-      detailLines.push(`Mission ID: ${missionId}`);
-    }
-    if (typeof details.status === 'string' && details.status.trim()) {
-      detailLines.push(`Mission status: ${details.status.trim()}`);
-    }
-    if (typeof details.remote_source === 'string' && details.remote_source.trim()) {
-      detailLines.push(`Remote source: ${details.remote_source.trim()}`);
-    }
-    if (typeof details.approval_id === 'string' && details.approval_id.trim()) {
-      detailLines.push(`Approval ID: ${details.approval_id.trim()}`);
-    }
-    if (typeof details.summary === 'string' && details.summary.trim()) {
-      detailLines.push(`Summary: ${details.summary.trim()}`);
-    }
-
+    const cooldown = { ok: false, skipped: 'cooldown' };
+    if (this.isShuttingDown) return { ok: false, skipped: 'shutdown' };
+    if (this.wakeInFlight.has(key) || now < this.rateLimitedUntil) return cooldown;
+    for (const [k, at] of this.recentlyWoken)
+      if (now - at >= DUET_WAKE_COOLDOWN_MS) this.recentlyWoken.delete(k);
+    if (
+      !options?.force &&
+      (this.recentlyWoken.has(key) || (!stateEvent && now - this.lastDuetWakeAt < DUET_WAKE_COOLDOWN_MS))
+    )
+      return cooldown;
+    const info = {
+      event,
+      mission_id: id,
+      title: clean(details.title),
+      status: clean(details.status, 80),
+      last_report_summary: clean(details.last_report_summary ?? details.summary, 500),
+      ...(details.report_title ? { report_title: clean(details.report_title) } : {}),
+      ...(details.approval_id ? { approval_id: clean(details.approval_id, 140) } : {}),
+      ...(details.remote_source ? { remote_source: clean(details.remote_source, 32) } : {}),
+      ...(details.task_id ? { task_id: clean(details.task_id, 140) } : {}),
+    };
     const text = [
-      `Agent Command Center needs attention: ${reason}.`,
-      ...detailLines,
-      'Connect to MCP server agent-command-center-duet, call get_approvals() and list_missions(),',
-      'read the mission feed with get_mission_feed(), then tell the user what happened and what is waiting on them.',
+      clean(reason),
+      'Event: ' + info.event,
+      'Mission ID: ' + id,
+      'Mission title: ' + info.title,
+      'Mission status: ' + info.status,
+      'Last report summary: ' + info.last_report_summary,
+      ...(info.report_title ? ['Report: ' + info.report_title] : []),
+      ...(info.approval_id ? ['Approval ID: ' + info.approval_id] : []),
+      ...(info.remote_source ? ['Remote source: ' + info.remote_source] : []),
+      'Read get_approvals() and list_missions() for details.',
     ].join('\n');
-
-    const hookTok = (this.settings.duetWebhookToken || '').trim();
-    const reqSpec = buildDuetWakeRequest(url, hookTok, text, {
-      reason,
-      ...details,
-      created_at: new Date().toISOString(),
-    });
-    if (reqSpec.isAnthropicRoutine && !reqSpec.hasToken) {
-      this.appendDuetWebhookLog({
-        trigger: 'wake',
-        outcome: 'missing_token',
-        targetUrl: url,
-        isAnthropicRoutine: true,
-        missionId,
-        reason,
-        detail: 'Anthropic Routine /fire requires a Bearer token',
-      });
-      return { ok: false, skipped: 'missing webhook token', isAnthropicRoutine: true };
-    }
-
+    const created_at = new Date(now).toISOString();
+    const eventId = 'evt_' + crypto.randomBytes(12).toString('hex');
+    const signal = this.wakeAbort.signal;
+    const accepted = (r: DuetWakeResult) => {
+      this.recentlyWoken.set(key, Date.now());
+      this.lastDuetWakeAt = Date.now();
+      if (Date.now() >= this.rateLimitedUntil) this.lastDuetWakeRateLimited = false;
+      this.duetLastActivityAt = new Date().toISOString();
+      this.callbacks.onStatusChanged();
+      return r;
+    };
+    const deliver = async (
+      url: string,
+      channel: 'mcp_event' | 'webhook',
+      spec: () => { headers: Record<string, string>; body: string },
+      permitted: () => boolean
+    ): Promise<DuetWakeResult> => {
+      const isAnthropicRoutine = channel === 'webhook' && isAnthropicRoutineWebhook(url);
+      const delays = this.wakeOptions.backoffMs ?? [1000, 3000];
+      for (let i = 0; i < 3; i++) {
+        if (signal.aborted || !permitted())
+          return { ok: false, skipped: signal.aborted ? 'shutdown' : 'revoked' };
+        if (Date.now() < this.rateLimitedUntil) return cooldown;
+        const req = spec();
+        let result: DuetWakeResult, outcome: DuetWebhookOutcome;
+        try {
+          const res = await postWebhookJson(
+            url,
+            req.headers,
+            req.body,
+            15_000,
+            AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+          );
+          const verdict = classifyDuetWebhookResponse(res.status, res.text);
+          outcome = verdict.outcome;
+          const retryAfter = res.retryAfter && /^\d{1,9}$/.test(res.retryAfter) ? res.retryAfter : undefined;
+          result = {
+            ok: verdict.ok,
+            status: res.status,
+            isAnthropicRoutine,
+            ...(!verdict.ok ? { error: 'HTTP ' + res.status } : {}),
+            ...(verdict.rateLimited ? { rateLimited: true, retryAfter } : {}),
+          };
+          if (verdict.rateLimited) {
+            this.lastDuetWakeRateLimited = true;
+            this.rateLimitedUntil = Math.max(
+              this.rateLimitedUntil,
+              Date.now() + Math.max(DUET_WAKE_COOLDOWN_MS, Math.min(86400, Number(retryAfter) || 0) * 1000)
+            );
+          }
+        } catch {
+          result = {
+            ok: false,
+            isAnthropicRoutine,
+            error: signal.aborted ? 'shutdown' : 'network or timeout',
+          };
+          outcome = 'network_error';
+        }
+        this.appendDuetWebhookLog({
+          trigger: 'wake',
+          channel,
+          event,
+          missionId: id,
+          outcome,
+          attempts: i + 1,
+          targetUrl: url,
+          isAnthropicRoutine,
+          status: result.status,
+          retryAfter: result.retryAfter,
+          detail: result.error || 'delivered',
+        });
+        if (
+          result.ok ||
+          result.rateLimited ||
+          (result.status !== undefined && result.status < 500) ||
+          i === 2 ||
+          signal.aborted
+        )
+          return result;
+        try {
+          await sleep(Math.max(0, delays[i] ?? 0), undefined, { signal });
+        } catch {
+          return { ok: false, skipped: 'shutdown' };
+        }
+      }
+      return { ok: false };
+    };
+    this.wakeInFlight.add(key);
     try {
-      const res = await postWebhookJson(url, reqSpec.headers, reqSpec.body, 15_000);
-      const verdict = classifyDuetWebhookResponse(res.status, res.text);
-      const safeErr = verdict.ok ? undefined : redactSecrets(res.text).replace(/\s+/g, ' ').trim().slice(0, 240);
-      this.appendDuetWebhookLog({
-        trigger: 'wake',
-        outcome: verdict.outcome,
-        targetUrl: url,
-        isAnthropicRoutine: reqSpec.isAnthropicRoutine,
-        status: res.status,
-        retryAfter: res.retryAfter,
-        missionId,
-        reason,
-        detail: safeErr,
-      });
-      if (verdict.ok) {
-        this.lastDuetWakeAt = Date.now();
-        this.lastDuetWakeRateLimited = false;
-        this.duetLastActivityAt = new Date().toISOString();
-        this.callbacks.onStatusChanged();
-        return { ok: true, status: res.status, isAnthropicRoutine: reqSpec.isAnthropicRoutine };
+      const subs = stateEvent
+        ? this.state.subscriptions.filter(
+            (s) =>
+              s.agent === 'duet' &&
+              s.eventName === 'app.message.created' &&
+              Date.parse(s.refreshBefore) > Date.now() &&
+              isAllowedRedirectUri(s.url)
+          )
+        : [];
+      let success: DuetWakeResult | undefined, last: DuetWakeResult | undefined;
+      for (const sub of subs) {
+        const body = JSON.stringify({
+          eventId,
+          name: 'app.message.created',
+          timestamp: created_at,
+          cursor: null,
+          data: { ...info, channel: clean(sub.channel, 80) || 'duet', from: 'acc', prompt: text, created_at },
+        });
+        last = await deliver(
+          sub.url,
+          'mcp_event',
+          () => {
+            const ts = Math.floor(Date.now() / 1000);
+            return {
+              body,
+              headers: {
+                'webhook-id': eventId,
+                'webhook-timestamp': String(ts),
+                'webhook-signature': signStandardWebhook(sub.secret, eventId, ts, body),
+                'X-MCP-Subscription-Id': sub.id,
+              },
+            };
+          },
+          () => this.state.subscriptions.includes(sub) && Date.parse(sub.refreshBefore) > Date.now()
+        );
+        if (last.ok) success = last;
       }
-      if (verdict.rateLimited) {
-        // Cooldown prevents hammering Anthropic while Claude Code quota is exhausted
-        this.lastDuetWakeAt = Date.now();
-        this.lastDuetWakeRateLimited = true;
-        return {
-          ok: false,
-          status: res.status,
-          rateLimited: true,
-          retryAfter: res.retryAfter,
-          error: safeErr || `Rate/usage limit (HTTP ${res.status})`,
-          isAnthropicRoutine: reqSpec.isAnthropicRoutine,
-        };
+      if (success) return accepted(success);
+      const url = (this.settings.duetWebhookUrl || '').trim();
+      if (!url || !isAllowedRedirectUri(url) || signal.aborted)
+        return last ?? { ok: false, skipped: signal.aborted ? 'shutdown' : 'no webhook configured' };
+      if (Date.now() < this.rateLimitedUntil) return last ?? cooldown;
+      const token = (this.settings.duetWebhookToken || '').trim();
+      const spec = buildDuetWakeRequest(url, token, text, { ...info, created_at });
+      if (spec.isAnthropicRoutine && !spec.hasToken) {
+        this.appendDuetWebhookLog({
+          trigger: 'wake',
+          channel: 'webhook',
+          event,
+          missionId: id,
+          outcome: 'missing_token',
+          attempts: 0,
+          targetUrl: url,
+          isAnthropicRoutine: true,
+          detail: 'No webhook credential configured',
+        });
+        return { ok: false, skipped: 'missing webhook token', isAnthropicRoutine: true };
       }
-      return {
-        ok: false,
-        status: res.status,
-        error: safeErr || `HTTP ${res.status}`,
-        isAnthropicRoutine: reqSpec.isAnthropicRoutine,
-      };
-    } catch (err) {
-      const errMsg = redactSecrets(err instanceof Error ? err.message : String(err));
-      this.appendDuetWebhookLog({
-        trigger: 'wake',
-        outcome: 'network_error',
-        targetUrl: url,
-        isAnthropicRoutine: reqSpec.isAnthropicRoutine,
-        missionId,
-        reason,
-        detail: errMsg,
-      });
-      return {
-        ok: false,
-        error: errMsg,
-        isAnthropicRoutine: reqSpec.isAnthropicRoutine,
-      };
+      const res = await deliver(
+        url,
+        'webhook',
+        () => spec,
+        () =>
+          this.settings.duetWebhookUrl?.trim() === url &&
+          (this.settings.duetWebhookToken || '').trim() === token
+      );
+      return res.ok ? accepted(res) : res;
+    } finally {
+      this.wakeInFlight.delete(key);
     }
   }
 }

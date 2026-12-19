@@ -230,6 +230,18 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(engine.resolveApproval(id, ACCEPT)).toEqual({ ok: false });
   });
 
+  it.each([[ACCEPT,'completed'],[REJECT,'failed']] as const)('notifies once on desktop pipeline decision %s',async(option,status)=>{
+    engine.updateSettings({pipeline:localRoles});
+    const {url,events}=await receiver();
+    engine.updateSettings({dotsBridge:{...engine.getSnapshot().settings.dotsBridge,duetWebhookUrl:url}});
+    const {missionId}=await engine.sendDirective({text:'fixture decision'});
+    const m=await finishAt(missionId,'duet_acceptance');
+    await vi.waitFor(()=>expect(events).toHaveLength(1),eventWait);
+    expect(engine.resolveApproval(m.pipeline!.approvalId!,option).ok).toBe(true);
+    await vi.waitFor(()=>expect(events).toHaveLength(2),eventWait);
+    expect(events[1]).toMatchObject({event:'mission_'+status,mission_id:m.id,status});
+  });
+
   it('delivers a Duet subscription notice without also firing a Routine; acknowledging it never decides acceptance', async () => {
     const { events, url } = await receiver();
     const settings = engine.getSnapshot().settings;
@@ -265,8 +277,10 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     engine.updateSettings({ pipeline: localRoles });
     if (phase === 'reviewer') cliRun.mockResolvedValueOnce(success('готово'));
     cliRun.mockRejectedValueOnce(new Error('fixture runner error'));
+    const notice=vi.spyOn((engine as any).dotsBridge, 'fireDuetWake').mockResolvedValue({ok:true});
     const { missionId } = await engine.sendDirective({ text: 'fixture' });
     const m = await finishAt(missionId, 'failed');
+    expect(notice.mock.calls.filter(c=>(c[1] as {event:string})?.event==='mission_failed')).toHaveLength(1);
     expect(m.runs).toHaveLength(phase === 'worker' ? 1 : 2);
     expect(m.runs.at(-1)).toMatchObject({ status: 'failed', errorText: 'fixture runner error' });
     expect(m.approvals).toEqual([]); expect(m.reports.at(-1)?.status).toBe('blocked');
@@ -281,6 +295,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     await finishAt(missionId, phase);
     expect((await engine.sendDirectMessage({ missionId, targetAgent: 'claude', text: 'direct' })).ok).toBe(false);
     expect((await engine.sendDirective({ missionId, text: 'overlap' })).ok).toBe(false);
+    const notice = vi.spyOn((engine as any).dotsBridge,'fireDuetWake').mockResolvedValue({ok:true});
     const active = mission(missionId).runs.at(-1)!;
     if (phase === 'reviewer') engine.abortRun(active.id);
     else engine.abortMission(missionId);
@@ -288,6 +303,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     release(success('late'));
     const m = mission(missionId);
     await vi.waitFor(() => expect(m.runs.at(-1)?.status).toBe('aborted'), eventWait);
+    expect(notice.mock.calls.filter(c=>(c[1] as {event:string})?.event==='mission_aborted')).toHaveLength(1);
     expect(m.pipeline?.stage).toBe('aborted'); expect(m.approvals).toHaveLength(0);
   });
 

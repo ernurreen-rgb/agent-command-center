@@ -359,7 +359,8 @@ describe('Anthropic Claude Code Routine /fire webhook', () => {
         onGetProjectDiff: async () => ({}),
         onDelegateLocal: async () => ({ ok: true, agent: 'claude', output: '' }),
         onSendReport: async () => ({ ok: true, reportId: 'r' }),
-      }
+      },
+      { backoffMs: [0, 0] }
     );
 
     try {
@@ -391,7 +392,7 @@ describe('Anthropic Claude Code Routine /fire webhook', () => {
       const retryRes = await bridge.fireDuetWake('Second attempt', { mission_id: 'm_err' });
       expect(retryRes.ok).toBe(true);
       expect(retryRes.status).toBe(200);
-      expect(capturedCalls).toHaveLength(2);
+      expect(capturedCalls).toHaveLength(4);
     } finally {
       bridge.shutdown();
     }
