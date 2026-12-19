@@ -1153,8 +1153,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="space-y-1 text-[11px]">
                 <div>Папки для проверки Claude Duet (по умолчанию нет доступа)</div>
                 <div>
-                  Разрешайте только доверенный локальный проект с данными, которыми можно делиться. Это
-                  отдельное разрешение: создание миссии не открывает её папку.
+                  Разрешайте только доверенный локальный проект с данными, которыми можно делиться.
+                  Рабочая копия ACC наследует доступ только от разрешённого проекта после проверки связи.
                 </div>
                 {(remoteCfg.readonlyProjectRoots ?? []).map((root) => (
                   <div key={root} className="flex gap-2 items-center break-all">

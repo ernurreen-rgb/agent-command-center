@@ -111,7 +111,7 @@ export const CLOUD_MCP_CACHE_SCOPE = 'private' as const;
  */
 export const LEGACY_DEFAULT_PROMPT_SHA256: Record<CloudMcpAgent, readonly string[]> = {
   // Supplied release fingerprint plus the independently measured 28b0f21 checkout default.
-  duet: ['b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590', '3c924851f168a08bf46a8290dced25e937ab8965d1e768cef936a415f74ff2fe', 'ec64e15cc34df6d2a33300f369337701281d32817d4c1d94272854ec50f463fe'],
+  duet: ['0059cbbf4b03c7e33cc8a4e6d4d326096e7b9a8653af169dda5e75dd6aba574f', 'b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590', '3c924851f168a08bf46a8290dced25e937ab8965d1e768cef936a415f74ff2fe', 'ec64e15cc34df6d2a33300f369337701281d32817d4c1d94272854ec50f463fe'],
   dots: ['44c9b64ab7be2b608f92d6ec4b36f59e776a14dcbd2296778b737f0c039b6bbb'],
 };
 

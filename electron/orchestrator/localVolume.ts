@@ -1,11 +1,10 @@
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
-// Classify the OS mount/drive via LOCAL metadata, before lstat/open touches that volume.
-// No project path or credential is supplied to an external process. Unknown mounts fail closed.
-type Mount = { at: string; local: boolean };
-let cache: { until: number; mounts: Mount[] } | undefined;
+type Mount = { at: string; kind: 'local' | 'removable' | 'other' };
+const run = promisify(execFile);
 const localFs = new Set([
   'ext2',
   'ext3',
@@ -31,78 +30,110 @@ const localFs = new Set([
   'reiserfs',
   'bcachefs',
 ]);
-const unescape = (s: string) =>
+let cache: { until: number; mounts: Mount[] } | undefined;
+let pending: Promise<Mount[]> | undefined;
+const unescapeMount = (s: string) =>
   s.replace(/\\([0-7]{3})/g, (_, n: string) => String.fromCharCode(parseInt(n, 8)));
-function table(): Mount[] {
-  if (cache && Date.now() < cache.until) return cache.mounts;
-  let mounts: Mount[] = [];
+
+export function parseWindowsVolumes(text: string): Mount[] {
+  return text.split(/\r?\n/).flatMap((line) => {
+    const m = /^([a-z]:\\)\|(Fixed|Ram|Removable|Network|CDRom|Unknown|NoRootDirectory)$/i.exec(line.trim());
+    if (!m) return [];
+    const k = m[2].toLowerCase();
+    return [
+      {
+        at: m[1].toLowerCase(),
+        kind: k === 'fixed' || k === 'ram' ? 'local' : k === 'removable' ? 'removable' : 'other',
+      },
+    ];
+  });
+}
+
+async function discover(): Promise<Mount[]> {
   try {
     if (process.platform === 'linux') {
-      const text = fs.readFileSync('/proc/self/mountinfo', 'utf8');
+      // The kernel mount table is consulted, not stat of an unknown network mount.
+      const text = await fs.readFile('/proc/self/mountinfo', 'utf8');
       if (text.length > 2 * 1024 * 1024) return [];
-      mounts = text
+      return text
         .trim()
         .split('\n')
         .flatMap((line) => {
           const [left, right] = line.split(' - '),
             at = left.split(' ')[4];
-          return at && right ? [{ at: unescape(at), local: localFs.has(right.split(' ')[0]) }] : [];
+          return at && right
+            ? [{ at: unescapeMount(at), kind: localFs.has(right.split(' ')[0]) ? 'local' : 'other' }]
+            : [];
         });
-    } else if (process.platform === 'darwin') {
-      const text = execFileSync('/sbin/mount', [], {
+    }
+    if (process.platform === 'darwin') {
+      const { stdout } = await run('/sbin/mount', [], {
         encoding: 'utf8',
         cwd: '/',
         env: { LC_ALL: 'C' },
-        timeout: 1500,
+        timeout: 3000,
         maxBuffer: 512 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
       });
-      mounts = text
+      return stdout
         .trim()
         .split('\n')
         .flatMap((line) => {
           const m = / on (\/.*?) \(([^, )]+)/.exec(line);
-          return m ? [{ at: unescape(m[1]), local: localFs.has(m[2]) }] : [];
+          return m ? [{ at: unescapeMount(m[1]), kind: localFs.has(m[2]) ? 'local' : 'other' }] : [];
         });
-    } else if (process.platform === 'win32') {
+    }
+    if (process.platform === 'win32') {
       const win = process.env.SystemRoot || 'C:\\Windows';
       if (!/^[a-z]:[\\/]/i.test(win)) return [];
       const system = path.join(win, 'System32');
-      // DriveInfo.DriveType (GetDriveType) distinguishes a mapped share from a fixed local disk.
+      // DriveType (GetDriveType) consumes volume metadata instead of touching a requested path.
+      // No request/path interpolation, startup profile, or synchronous child process.
       const script =
-        'foreach ($d in [IO.DriveInfo]::GetDrives()) { if ($d.DriveType -eq [IO.DriveType]::Fixed) { [Console]::WriteLine($d.Name) } }';
-      const text = execFileSync(
+        "foreach ($d in [IO.DriveInfo]::GetDrives()) { [Console]::WriteLine($d.Name + '|' + $d.DriveType) }";
+      const { stdout } = await run(
         path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
         ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
         {
           encoding: 'utf8',
           cwd: system,
           env: { SystemRoot: win, WINDIR: win, PATH: system },
-          timeout: 3000,
-          maxBuffer: 4096,
+          timeout: 8000,
+          maxBuffer: 8192,
           windowsHide: true,
-          stdio: ['ignore', 'pipe', 'ignore'],
         }
       );
-      mounts = text
-        .trim()
-        .split(/\r?\n/)
-        .map((s) => s.trim().toLowerCase())
-        .filter((s) => /^[a-z]:\\$/.test(s))
-        .map((at) => ({ at, local: true }));
+      return parseWindowsVolumes(stdout);
     }
   } catch {
-    return [];
+    /* an unknown volume is not treated as local */
   }
-  mounts.sort((a, b) => b.at.length - a.at.length);
-  cache = { until: Date.now() + 5000, mounts };
-  return mounts;
+  return [];
 }
-export function onLocalVolume(target: string) {
-  if (!path.isAbsolute(target) || /^[\\/]{2}/.test(target)) return false;
+
+async function table(): Promise<Mount[]> {
+  if (cache && Date.now() < cache.until) return cache.mounts;
+  if (pending) return pending;
+  pending = discover()
+    .then((result) => {
+      const mounts = result.sort((a, b) => b.at.length - a.at.length);
+      cache = { mounts, until: Date.now() + (mounts.length ? 15_000 : 1000) };
+      return mounts;
+    })
+    .finally(() => {
+      pending = undefined;
+    });
+  return pending;
+}
+export function isAbsoluteLocalSyntax(target: string, platform = process.platform) {
+  if (/^[\\/]{2}/.test(target) || target.includes('\0')) return false;
+  if (platform === 'win32') return /^[a-z]:[\\/]/i.test(target) && !target.slice(2).includes(':');
+  return path.posix.isAbsolute(target);
+}
+export async function onLocalVolume(target: string, sink: 'project' | 'audit' = 'project') {
+  if (!isAbsoluteLocalSyntax(target)) return false;
   const t = process.platform === 'win32' ? target.toLowerCase() : target;
-  return (
-    table().find((m) => m.at === t || t.startsWith(m.at.endsWith(path.sep) ? m.at : m.at + path.sep))
-      ?.local === true
+  const m = (await table()).find(
+    ({ at }) => at === t || t.startsWith(at.endsWith(path.sep) ? at : at + path.sep)
   );
+  return m?.kind === 'local' || (sink === 'audit' && m?.kind === 'removable');
 }

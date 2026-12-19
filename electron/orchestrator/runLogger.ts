@@ -3,7 +3,6 @@ import path from 'node:path';
 import type { FileHandle } from 'node:fs/promises';
 import { redactSecrets } from './driveSync';
 import { ensureLocalDir, safeId } from './localAudit';
-import { isNetworkPath } from './safeOpen';
 import { isPrivateStreamLine } from './streamPrivacy';
 import type { AgentRunLog, DriveSyncSettings } from './types';
 
@@ -89,7 +88,6 @@ export class RunLogger {
       if (!a.file) {
         const dir = path.join(a.root, safeId(this.clean(a.mission)));
         const file = path.join(dir, safeId(this.clean(a.run)) + '.jsonl');
-        if (isNetworkPath(a.root)) throw new Error('Сетевой путь журнала запрещён.');
         await ensureLocalDir(dir);
         const relativeDir = path.relative(await fs.realpath(a.root), await fs.realpath(dir));
         if (relativeDir !== path.basename(dir)) throw new Error('Папка журнала за пределами корня.');

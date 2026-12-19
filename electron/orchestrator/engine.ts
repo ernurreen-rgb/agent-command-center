@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AgentAuthQuota,
@@ -36,6 +37,7 @@ import {
 } from './projectReadonlyTools';
 import { resolveAllowedProjectRoot, type ProjectRoot } from './projectReadonlyPaths';
 import { auditArgs, writeReadonlyAudit } from './projectReadonlyAudit';
+import { withPrivatePaths } from './projectReadonlyText';
 import { RunLogger } from './runLogger';
 import { clipVisible, isPrivateStreamLine } from './streamPrivacy';
 import { StateStore } from './store';
@@ -674,8 +676,7 @@ export class OrchestratorEngine {
     raw: Record<string, unknown>,
     credential: boolean
   ) {
-    const at = Date.now(),
-      clean = (v: string) => this.cleanPublicText(v);
+    const at = Date.now();
     const missions = this.store.getMissions(), policy = this.readonlyPolicyVersion;
     const args = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     let mission =
@@ -704,6 +705,9 @@ export class OrchestratorEngine {
         ],
       };
     };
+    const privateRoots = context().privateTrees;
+    const cleanBase = (text: string) => this.cleanPublicText(text);
+    let clean = withPrivatePaths(cleanBase, [os.homedir(), ...privateRoots]);
     const auditLogs = () =>
       this.store.getSettings().driveSync?.agentLogsEnabled === false
         ? null
@@ -715,8 +719,10 @@ export class OrchestratorEngine {
       else if (this.isShutdown) result = { ok: false, error: 'Agent Command Center is shutting down.' };
       else if (args !== raw) result = { ok: false, error: 'Expected an argument object.' };
       else if (!validReadonlyArgs(name, args)) result = { ok: false, error: 'Unknown tool argument.' };
+      else if (this.pendingProjectReads.size >= 6) result={ok:false,busy:true,error:'Read-only verification capacity reached.'};
       else {
-        root = resolveAllowedProjectRoot(context(), args);
+        root = await resolveAllowedProjectRoot(context(), args);
+        clean = withPrivatePaths(cleanBase, [os.homedir(), ...privateRoots, root.dir]);
         mission = missions.find((m) => m.id === root?.missionId);
         if (name === 'run_project_check') result = { ...(await this.projectChecks.run(root, args, clean)) };
         else if (this.activeFileReads >= 2)
@@ -735,7 +741,7 @@ export class OrchestratorEngine {
           }
         }
         if (paused()) result = pauseResult;
-        else if (this.isShutdown || resolveAllowedProjectRoot(context(), args).label !== root.label)
+        else if (this.isShutdown || (await resolveAllowedProjectRoot(context(), args)).label !== root.label)
           result = { ok: false, error: 'Project selection changed.' };
       }
     } catch (e) {
@@ -747,7 +753,7 @@ export class OrchestratorEngine {
       source,
       tool: name,
       mission_id: mission?.id,
-      args: auditArgs(args, clean),
+      args: auditArgs(args, clean, mission?.id, root?.label),
       duration_ms: Date.now() - at,
     };
     const rec = (r: Record<string, unknown>) => ({

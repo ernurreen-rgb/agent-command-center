@@ -1,5 +1,4 @@
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -7,6 +6,9 @@ import { StringDecoder } from 'node:string_decoder';
 import {
   checkedTarget,
   inside,
+  linkedGitDirs,
+  PublicError,
+  validateRelative,
   key,
   localPath,
   openRegular,
@@ -16,6 +18,9 @@ import {
 } from './projectReadonlyPaths';
 import { publicText, safeError, type Args, type Clean } from './projectReadonlyTools';
 import { redactSecrets } from './driveSync';
+import { onLocalVolume } from './localVolume';
+import { isUnlinkedRegular } from './localAudit';
+import { systemGit } from './systemGit';
 
 export const CHECK_NAMES = ['typecheck', 'test', 'build', 'git_status', 'git_log', 'git_diff_stat'] as const;
 const aliases = new Map<string, string>([
@@ -44,6 +49,7 @@ interface Job {
   entries: number;
   bytes: number;
   hidden: Set<string>;
+  dirs: Set<string>;
 }
 function ready(j: Job) {
   if (j.signal.aborted) reject('Check cancelled.');
@@ -69,13 +75,44 @@ async function fileBytes(p: string, cap: number) {
     await file.close();
   }
 }
+async function makeScratchParent(dst: string, j: Job) {
+  const d = path.dirname(dst);
+  if (!j.dirs.has(d)) {
+    await fs.mkdir(d, { recursive: true, mode: 0o700 });
+    j.dirs.add(d);
+  }
+}
 async function copyOne(src: string, dst: string, j: Job) {
   ready(j);
-  const { data, mode } = await fileBytes(src, Math.min(fileLimit, budgetLimit - j.bytes));
-  ready(j);
-  j.bytes += data.length;
-  await fs.mkdir(path.dirname(dst), { recursive: true, mode: 0o700 });
-  await fs.writeFile(dst, data, { flag: 'wx', mode: mode & 0o100 ? 0o700 : 0o600 });
+  const { file, stat } = await openRegular(src);
+  try {
+    if (stat.size > Math.min(fileLimit, budgetLimit - j.bytes))
+      reject('Repository exceeds the bounded Git view.');
+    j.bytes += stat.size;
+    await makeScratchParent(dst, j);
+    const out = await fs.open(dst, 'wx', stat.mode & 0o100 ? 0o700 : 0o600);
+    try {
+      const buffer = Buffer.allocUnsafe(Math.min(256 * 1024, Math.max(1, stat.size)));
+      for (let offset = 0; offset < stat.size; ) {
+        ready(j);
+        const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, stat.size - offset), offset);
+        if (!bytesRead) reject('Repository changed during snapshot.');
+        for (let at = 0; at < bytesRead; ) {
+          const { bytesWritten } = await out.write(buffer, at, bytesRead - at, offset + at);
+          if (!bytesWritten) reject('Temporary Git view could not be written.');
+          at += bytesWritten;
+        }
+        offset += bytesRead;
+      }
+      const after = await file.stat();
+      if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs)
+        reject('Repository changed during snapshot.');
+    } finally {
+      await out.close();
+    }
+  } finally {
+    await file.close();
+  }
 }
 const missing = (e: unknown) => (e as NodeJS.ErrnoException)?.code === 'ENOENT';
 async function copyIfPresent(a: string, b: string, j: Job) {
@@ -85,85 +122,36 @@ async function copyIfPresent(a: string, b: string, j: Job) {
     if (!missing(e)) throw e;
   }
 }
-async function walkCopy(
-  src: string,
-  dst: string,
-  j: Job,
-  kind: 'work' | 'refs' | 'objects',
-  rel = '',
-  depth = 0
-) {
+async function walkMetadata(src: string, dst: string, j: Job, kind: 'refs' | 'objects', rel = '', depth = 0) {
   if (depth > 48) reject('Repository exceeds the bounded Git view.');
-  const directory = path.join(src, rel);
-  if (!localPath(directory).stat.isDirectory()) reject('Unsupported repository layout.');
-  const d = await fs.opendir(directory);
-  for await (const e of d) {
+  const dir = await checkedTarget(src, rel);
+  if (!dir.stat.isDirectory()) reject('Unsupported repository layout.');
+  const entries = await fs.opendir(dir.path);
+  for await (const e of entries) {
     tick(j);
     const r = rel ? rel + '/' + e.name : e.name;
-    if (r.length > 2048 || e.name.includes('\\') || e.name.includes(':')) continue;
-    if (kind === 'work') {
-      // These two files affect the meaning of status; this scratch repo has NO configured drivers.
-      if (
-        skipped(r) &&
-        !(e.isFile() && ['.gitignore', '.gitattributes'].includes(e.name) && (!rel || !skipped(rel)))
-      )
-        continue;
-    } else if (kind === 'refs') {
-      if (
-        !/^(?:heads|tags|remotes)(?:\/[a-z0-9_.-]+)*$/i.test(r) ||
-        r.split('/').some((s) => s === '.' || s === '..')
-      )
-        continue;
-    } else {
-      if (!/^(?:[0-9a-f]{2}(?:\/[0-9a-f]{38})?|pack(?:\/pack-[0-9a-f]{40}\.(?:pack|idx))?)$/.test(r))
-        continue;
-    }
-    if (e.isSymbolicLink()) {
-      if (kind !== 'work') reject('Unsupported linked Git metadata.');
-      j.hidden.add(r);
+    if (
+      kind === 'refs'
+        ? !/^(?:heads|tags|remotes)(?:\x2f[a-z0-9_.-]+)*$/i.test(r) ||
+          r.split('/').some((s) => s === '.' || s === '..')
+        : !/^(?:[0-9a-f]{2}(?:\x2f[0-9a-f]{38})?|pack(?:\x2fpack-[0-9a-f]{40}\.(?:pack|idx))?)$/.test(r)
+    )
       continue;
-    }
-    const st = checkedTarget(src, r).stat;
-    if (st.isDirectory()) {
-      await walkCopy(src, dst, j, kind, r, depth + 1);
-    } else if (st.isFile() && st.nlink === 1) {
-      await copyOne(path.join(src, r), path.join(dst, r), j);
-    } else if (kind !== 'work') reject('Unsupported linked Git metadata.');
-    else j.hidden.add(r);
+    if (e.isSymbolicLink()) reject('Unsupported linked Git metadata.');
+    if (e.isDirectory()) await walkMetadata(src, dst, j, kind, r, depth + 1);
+    else if (e.isFile()) await copyOne(path.join(src, r), path.join(dst, r), j);
+    else reject('Unsupported linked Git metadata.');
   }
 }
 async function gitDirs(root: ProjectRoot) {
   const own = path.join(root.dir, '.git'),
-    target = localPath(own);
-  if (target.stat.isDirectory()) return { admin: own, common: own };
-  const pointer = (await fileBytes(own, 4096)).data.toString().trim();
-  if (!pointer.startsWith('gitdir: ')) reject('Unsupported Git worktree.');
-  const hint = pointer.slice(8);
-  if (!hint || /^[\\/]{2}/.test(hint) || hint.includes('\0')) reject('Unsupported Git worktree.');
-  const admin = path.resolve(root.dir, hint),
-    common = path.dirname(path.dirname(admin));
-  // Accept an indirect .git *only* below a second explicit owner grant, at the standard layout.
-  if (
-    path.basename(path.dirname(admin)) !== 'worktrees' ||
-    path.basename(common) !== '.git' ||
-    !root.approved.some((g) => key(path.join(g, '.git')) === key(common)) ||
-    !/^[a-z0-9._-]{1,150}$/i.test(path.basename(admin))
-  )
-    reject('Worktree and its parent repository must both be approved.');
-  localPath(admin);
-  const back = (await fileBytes(path.join(admin, 'gitdir'), 4096)).data.toString().trim();
-  if (
-    key(path.resolve(admin, back)) !== key(own) ||
-    path.resolve(admin, (await fileBytes(path.join(admin, 'commondir'), 256)).data.toString().trim()) !==
-      common
-  )
-    reject('Unsupported Git worktree.');
-  return { admin, common };
+    target = await localPath(own);
+  return target.stat.isDirectory() ? { admin: own, common: own } : linkedGitDirs(root.dir, root.approved);
 }
-// Never execute Git in a project-supplied worktree or with its config, hooks, environment,
-// alternates, includes, helpers or filters. Only inert data enters this private disposable view.
-// Missing objects, linked metadata and large repositories fail closed; no lazy fetch.
-async function snapshot(root: ProjectRoot, tmp: string, j: Job, work: boolean) {
+// Only inert metadata enters this private disposable view. Git never reads the live
+// repo's config, alternates, includes, filters or hooks. The working files are staged
+// selectively below, after obtaining the scratch index's path set.
+async function snapshotData(root: ProjectRoot, tmp: string, j: Job, index: boolean) {
   const { admin, common } = await gitDirs(root),
     wt = path.join(tmp, 'work'),
     git = path.join(tmp, 'repository');
@@ -171,28 +159,87 @@ async function snapshot(root: ProjectRoot, tmp: string, j: Job, work: boolean) {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   await copyOne(path.join(admin, 'HEAD'), path.join(git, 'HEAD'), j);
   for (const f of ['packed-refs', 'shallow']) await copyIfPresent(path.join(common, f), path.join(git, f), j);
-  if (work) await copyIfPresent(path.join(admin, 'index'), path.join(git, 'index'), j);
-  await walkCopy(path.join(common, 'refs'), path.join(git, 'refs'), j, 'refs');
-  await walkCopy(path.join(common, 'objects'), path.join(git, 'objects'), j, 'objects');
-  if (work) await walkCopy(root.dir, wt, j, 'work');
+  if (index) await copyIfPresent(path.join(admin, 'index'), path.join(git, 'index'), j);
+  await walkMetadata(path.join(common, 'refs'), path.join(git, 'refs'), j, 'refs');
+  await walkMetadata(path.join(common, 'objects'), path.join(git, 'objects'), j, 'objects');
   return { wt, git };
 }
-function systemGit(): string {
-  // Fixed system installation, never cwd, repository node_modules, env PATH or a batch file.
-  const options =
-    process.platform === 'win32'
-      ? [
-          path.join(
-            process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files',
-            'Git',
-            'cmd',
-            'git.exe'
-          ),
-        ]
-      : ['/usr/bin/git', '/usr/local/bin/git', '/opt/homebrew/bin/git'];
-  const exe = options.find((p) => path.isAbsolute(p) && !/^[\\/]{2}/.test(p) && existsSync(p));
-  if (!exe) reject('A supported system Git installation is required.');
-  return exe;
+const trackedKey = key;
+async function addTracked(src: string, dst: string, j: Job, rel: string) {
+  tick(j);
+  try {
+    const entry = await checkedTarget(src, rel);
+    if (isUnlinkedRegular(entry.stat)) await copyOne(entry.path, path.join(dst, rel), j);
+    else j.hidden.add(rel);
+  } catch (e) {
+    if (missing(e)) return;
+    if (e instanceof PublicError && e.message === 'Links are not shared.') {
+      j.hidden.add(rel);
+      return;
+    }
+    throw e;
+  }
+}
+async function snapshotWork(
+  root: ProjectRoot,
+  dst: string,
+  j: Job,
+  tracked: Set<string>,
+  withUntracked: boolean
+) {
+  const attrs = new Set<string>(['.gitattributes']);
+  const trackedCanonical = new Set([...tracked].map(trackedKey));
+  for (const r of tracked) {
+    await addTracked(root.dir, dst, j, r);
+    let d = path.posix.dirname(r);
+    while (d !== '.') {
+      attrs.add(d + '/.gitattributes');
+      d = path.posix.dirname(d);
+    }
+  }
+  for (const r of attrs) if (!tracked.has(r)) await addTracked(root.dir, dst, j, r);
+  if (!withUntracked) return;
+  const attrsCanonical = new Set([...attrs].map(trackedKey));
+  const visit = async (rel: string, depth: number) => {
+    if (depth > 48) reject('Repository exceeds the bounded Git view.');
+    const dir = await checkedTarget(root.dir, rel);
+    if (!dir.stat.isDirectory()) return;
+    const entries = await fs.opendir(dir.path);
+    for await (const e of entries) {
+      tick(j);
+      const r = rel ? rel + '/' + e.name : e.name,
+        name = e.name.toLowerCase();
+      if (r.length > 2048 || e.name.includes('\\') || skipped(r)) continue;
+      const source = path.join(dir.path, e.name);
+      if (!(await onLocalVolume(source))) {
+        j.hidden.add(r);
+        continue;
+      }
+      if (e.isSymbolicLink()) {
+        j.hidden.add(r);
+        continue;
+      }
+      if (e.isDirectory()) {
+        await visit(r, depth + 1);
+        continue;
+      }
+      if (!e.isFile() || trackedCanonical.has(trackedKey(r))) continue;
+      const st = await fs.lstat(source);
+      if (!isUnlinkedRegular(st)) {
+        j.hidden.add(r);
+        continue;
+      }
+      if (name === '.gitignore' || name === '.gitattributes') {
+        if (!attrsCanonical.has(trackedKey(r))) await copyOne(source, path.join(dst, r), j);
+      } else {
+        // Porcelain only needs untracked names, not their contents or size, for these entries.
+        const file = path.join(dst, r);
+        await makeScratchParent(file, j);
+        await fs.writeFile(file, '', { flag: 'wx', mode: 0o600 });
+      }
+    }
+  };
+  await visit('', 0);
 }
 const safeEnv = (tmp: string): NodeJS.ProcessEnv => ({
   ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot || 'C:\\Windows' } : {}),
@@ -227,12 +274,16 @@ function stop(child: ChildProcess) {
       cwd: path.dirname(taskkill),
       env: { SystemRoot: process.env.SystemRoot || 'C:\\Windows', PATH: path.dirname(taskkill) },
     });
-    killer.once('error', () => {
+    const fallback = () => {
       try {
         child.kill('SIGKILL');
       } catch {
         /* closed */
       }
+    };
+    killer.once('error', fallback);
+    killer.once('close', (code) => {
+      if (code !== 0 && child.exitCode === null) fallback();
     });
   } else {
     try {
@@ -279,6 +330,7 @@ export class RecordTail {
   }
 }
 async function gitRun(
+  exe: string,
   tmp: string,
   view: { wt: string; git: string },
   argv: string[],
@@ -289,7 +341,6 @@ async function gitRun(
   onGitSpawn?: (pid: number) => void
 ) {
   ready(j);
-  const exe = systemGit();
   const flags = [
     '--no-pager',
     '--git-dir=' + view.git,
@@ -380,6 +431,7 @@ export interface CheckResult {
   busy?: boolean;
   base_ref?: string;
   merge_base?: string;
+  requires_local_approval?: true;
   error?: string;
 }
 export class ProjectCheckRunner {
@@ -413,7 +465,19 @@ export class ProjectCheckRunner {
     if (!fixedChecks.has(check)) return refuse('Check is not on the allowlist.');
     if (a.base !== undefined && (check !== 'git_diff_stat' || !validRef(a.base)))
       return refuse('Invalid base ref.');
-    if (check === 'typecheck' || check === 'test' || check === 'build') return refuse(deniedScripts);
+    if (check === 'typecheck' || check === 'test' || check === 'build') {
+      // Preflight only. A package script and its hooks are project code, not read-only
+      // operations. There is no verified isolated runner provisioned on the desktop.
+      try {
+        const { data } = await fileBytes(path.join(root.dir, 'package.json'), 512 * 1024);
+        const { scripts } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
+        if (!scripts || typeof scripts[check] !== 'string' || !scripts[check].trim())
+          return refuse('The requested package script is not declared.');
+        return { ...refuse(deniedScripts), requires_local_approval: true };
+      } catch {
+        return refuse('No readable local package manifest declares this script.');
+      }
+    }
     const k = key(root.dir);
     if (this.jobs.has(k)) return { ...refuse('A check is already running for this project.'), busy: true };
     if (this.jobs.size >= 2) return { ...refuse('Check capacity reached.'), busy: true };
@@ -423,7 +487,7 @@ export class ProjectCheckRunner {
       done = resolve;
     });
     this.jobs.set(k, { controller: ctl, finished });
-    const j: Job = { signal: ctl.signal, bytes: 0, entries: 0, hidden: new Set() };
+    const j: Job = { signal: ctl.signal, bytes: 0, entries: 0, hidden: new Set(), dirs: new Set() };
     let timedOut = false,
       tmp: string | undefined;
     const expire = () => {
@@ -440,13 +504,15 @@ export class ProjectCheckRunner {
     try {
       const tempRoot =
         process.platform === 'darwin' ? os.tmpdir().replace(/^\/var\//, '/private/var/') : os.tmpdir();
-      const localTemp = localPath(path.resolve(tempRoot)).path;
+      const localTemp = (await localPath(path.resolve(tempRoot))).path;
       if (inside(root.dir, localTemp)) reject('Project contains the temporary directory.');
       tmp = await fs.mkdtemp(path.join(localTemp, 'acc-ro-git-'));
-      const view = await snapshot(root, tmp, j, check !== 'git_log'),
+      const exe = await systemGit(root);
+      const view = await snapshotData(root, tmp, j, check !== 'git_log'),
         temp = tmp;
       const run = (args: string[], sep: string, f: (s: string) => void) =>
         gitRun(
+          exe,
           temp,
           view,
           args,
@@ -474,6 +540,29 @@ export class ProjectCheckRunner {
         }
       );
       if (headCode !== 0 || !hex.test(verified)) reject('Unborn, incomplete or unsupported Git history.');
+      if (check !== 'git_log') {
+        let incomplete = false;
+        const tracked = new Set<string>();
+        const byKey = new Set<string>();
+        const code = await run(['ls-files', '--cached', '-z'], '\x00', (raw) => {
+          if (tracked.size >= 30_000) {
+            incomplete = true;
+            return;
+          }
+          try {
+            const rel = validateRelative(raw, false),
+              k = trackedKey(rel);
+            if (rel !== raw || byKey.has(k)) return;
+            tracked.add(rel);
+            byKey.add(k);
+          } catch {
+            /* a nonpublic path is not copied */
+          }
+        });
+        if (code !== 0 || incomplete || tail.truncated)
+          reject('Git index could not be verified within the local view.');
+        await snapshotWork(root, view.wt, j, tracked, check === 'git_status');
+      }
       if (check === 'git_status') {
         result.exit_code = await run(
           [

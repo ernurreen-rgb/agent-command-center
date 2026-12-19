@@ -33,7 +33,7 @@ const selection = {
   mission_id: { type: 'string', description: 'Registered mission; does not grant access.' },
   project_path: {
     type: 'string',
-    description: 'Exactly one desktop-approved project path or returned opaque project handle.',
+    description: 'Registered project with desktop approval or validated managed worktree of an approved project. Use its path or the returned project handle; omitted selects the authorized active workspace/current project.',
   },
 };
 function readonlyDefs() {
@@ -87,7 +87,7 @@ function readonlyDefs() {
     ),
     def(
       'run_project_check',
-      'Verify local Git status, log or diff statistics in a bounded detached snapshot. Project scripts require a separately approved local run; no package code is executed by this tool.',
+      'Verify local Git status, log or diff statistics in a bounded detached snapshot. For typecheck, test and build, checks package metadata only and returns requires_local_approval when declared. No remote package code is executed.',
       {
         check: {
           type: 'string',

@@ -1,8 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { stripVTControlCharacters } from 'node:util';
 import { redactSecrets } from './driveSync';
-import { isPrivateStreamLine } from './streamPrivacy';
 import {
   checkedTarget,
   openRegular,
@@ -13,6 +11,9 @@ import {
   PublicError,
   type ProjectRoot,
 } from './projectReadonlyPaths';
+import { clipBytes, publicText, redactedLines, type Clean } from './projectReadonlyText';
+import { isUnlinkedRegular } from './localAudit';
+export { clipBytes, publicText, type Clean } from './projectReadonlyText';
 export { resolveAllowedProjectRoot, isSensitivePath } from './projectReadonlyPaths';
 export { ProjectCheckRunner } from './projectReadonlyChecks';
 
@@ -29,7 +30,6 @@ export function validReadonlyArgs(name: string, a: Args) {
     !!fields && Object.keys(a).every((k) => k === 'mission_id' || k === 'project_path' || fields.includes(k))
   );
 }
-export type Clean = (s: string) => string;
 const KiB = 1024,
   MiB = 1024 * KiB;
 export const FILE_LIMITS = {
@@ -53,29 +53,6 @@ function numberArg(v: unknown, def: number, max: number) {
 function booleanArg(v: unknown) {
   if (v !== undefined && typeof v !== 'boolean') reject('Expected a boolean.');
   return v === true;
-}
-export function publicText(raw: string, clean: Clean = redactSecrets): string {
-  // Also redact incidental absolute workstation paths and terminal controls, including in Git subjects.
-  return clean(stripVTControlCharacters(raw))
-    .replace(/(?:[a-z]:[\\/]|\\\\)[^\s"'<>]+/gi, '[LOCAL PATH]')
-    .replace(/file:\/\/[^\s"'<>]+/gi, '[LOCAL PATH]')
-    .replace(/(^|[\s"'(=])\/(?!\/)[a-z0-9_.~%-]+\/[^\s"'<>]*/gi, '$1[LOCAL PATH]')
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '');
-}
-export function clipBytes(s: string, cap: number): string {
-  if (Buffer.byteLength(s) <= cap) return s;
-  const raw = Buffer.from(s);
-  let end = Math.max(0, cap);
-  while (end > 0 && (raw[end] & 0xc0) === 0x80) end--;
-  let prefix = raw.subarray(0, end).toString();
-  // A clipped marker is not a useful result. It must never become an apparent partial secret.
-  prefix = prefix.replace(/\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D[^\]]*)?)?)?)?)?)?)?)?$/, '');
-  return prefix;
-}
-function cleanLine(line: string, clean: Clean): string {
-  // Do not try to redact a prefix of a credential or a provider protocol record.
-  if (line.length > 512 * KiB || isPrivateStreamLine(line)) return '[OMITTED]';
-  return publicText(line, clean);
 }
 async function readBounded(p: string, cap: number, whole = false) {
   const { file, stat } = await openRegular(p);
@@ -115,43 +92,9 @@ async function readBounded(p: string, cap: number, whole = false) {
     } catch {
       reject('Only UTF-8 text is shared.');
     }
-    // Do not paginate or search inside multiline secrets or internal role/protocol records.
-    if (
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|<(?:system-reminder|thinking|analysis|developer_message|system_message)\b/i.test(
-        text
-      )
-    )
-      reject('Private content is not shared.');
-    // Multiline credential values must not become visible by starting the page on line two.
-    // No unbounded regex over project data: inspect only lines that could begin such a field.
-    for (const row of lines(text)) {
-      if (
-        !/[:=]/.test(row) ||
-        !/(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)/i.test(row)
-      )
-        continue;
-      if (row.length > 512 * KiB) reject('Private overlong content is not shared.');
-      const field =
-        /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)["']?\s*[:=]\s*(.*)$/i.exec(
-          row
-        );
-      if (!field) continue;
-      const v = field[1].trim();
-      if (!v || /^[|>\\\x60]/.test(v) || (/^["']/.test(v) && !v.slice(1).includes(v[0])))
-        reject('Private multiline content is not shared.');
-    }
     return { text, size: stat.size, partial };
   } finally {
     await file.close();
-  }
-}
-function* lines(text: string) {
-  let i = 0;
-  while (i < text.length) {
-    const j = text.indexOf('\n', i),
-      end = j < 0 ? text.length : j;
-    yield text.slice(i, end > i && text[end - 1] === '\r' ? end - 1 : end);
-    i = end + 1;
   }
 }
 export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clean = redactSecrets) {
@@ -159,23 +102,26 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
     start = numberArg(args.start_line, 1, Number.MAX_SAFE_INTEGER),
     max = numberArg(args.max_lines, 2000, 2000);
   if (isBinaryName(rel)) reject('Binary files are not shared.');
-  const { text, size, partial } = await readBounded(checkedTarget(root.dir, rel).path, FILE_LIMITS.read);
+  const { text, size, partial } = await readBounded(
+    (await checkedTarget(root.dir, rel)).path,
+    FILE_LIMITS.read
+  );
   const out: string[] = [];
   let n = 0,
     bytes = 0,
     reason: 'max_lines' | 'max_bytes' | 'scan_limit' | undefined;
-  for (const line of lines(text)) {
+  for (const line of redactedLines(text, clean)) {
     if (++n < start) continue;
     if (out.length === max) {
       reason = 'max_lines';
       break;
     }
-    if (line.length > 512 * KiB) {
+    if (line.tooLong) {
       if (bytes + 10 <= FILE_LIMITS.returned) out.push('[OMITTED]');
       reason = 'max_bytes';
       break;
     }
-    const safe = cleanLine(line, clean),
+    const safe = line.text,
       sep = out.length ? 1 : 0,
       remaining = FILE_LIMITS.returned - bytes - sep;
     if (Buffer.byteLength(safe) > remaining) {
@@ -274,7 +220,7 @@ async function* walk(root: string, rel: string, state: WalkState, depth = 0): As
     state.truncated = true;
     return;
   }
-  const target = checkedTarget(root, rel);
+  const target = await checkedTarget(root, rel);
   if (!target.stat.isDirectory()) reject('Expected a project directory.');
   const dir = await fs.opendir(target.path);
   const children: string[] = [];
@@ -294,11 +240,11 @@ async function* walk(root: string, rel: string, state: WalkState, depth = 0): As
       return;
     }
     try {
-      const st = checkedTarget(root, r).stat;
+      const st = (await checkedTarget(root, r)).stat;
       if (st.isDirectory()) {
         if (state.count < FILE_LIMITS.entries) yield* walk(root, r, state, depth + 1);
         else state.truncated = true;
-      } else if (st.isFile() && st.nlink === 1) yield r;
+      } else if (isUnlinkedRegular(st)) yield r;
     } catch {
       state.truncated = true;
     }
@@ -358,7 +304,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     }
     let text: string;
     try {
-      const { path: p, stat } = checkedTarget(root.dir, r);
+      const { path: p, stat } = await checkedTarget(root.dir, r);
       if (stat.size > FILE_LIMITS.searchFile) continue;
       if (bytes + stat.size > FILE_LIMITS.searchBytes) {
         state.truncated = true;
@@ -371,13 +317,14 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
       continue;
     }
     let n = 0;
-    for (const line of lines(text)) {
+    for (const line of redactedLines(text, clean)) {
       n++;
       if ((n & 255) === 0 && Date.now() > state.end) {
         state.truncated = true;
         break outer;
       }
-      const safe = cleanLine(line, clean),
+      if (!line.searchable) continue;
+      const safe = line.text,
         i = (cs ? safe : safe.toLowerCase()).indexOf(needle);
       if (i < 0) continue;
       const from = Math.max(0, i - 100);
