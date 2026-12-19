@@ -1,5 +1,19 @@
 export type AgentId = 'claude' | 'codex' | 'antigravity' | 'dots' | 'duet';
 
+export type MissionMode = 'chief' | 'pipeline';
+export type PipelineStage = 'ready' | 'worker' | 'reviewer' | 'duet_acceptance' | 'completed' | 'failed' | 'aborted';
+
+export interface PipelineRoles {
+  workerAgent: AgentId;
+  reviewerAgent: AgentId;
+}
+export interface MissionPipeline extends PipelineRoles {
+  stage: PipelineStage;
+  directiveId?: string;
+  approvalId?: string;
+  detail?: string;
+}
+
 export type WorkspaceMode = 'worktree' | 'direct';
 
 export type PermissionPreset = 'safe' | 'standard' | 'autonomous';
@@ -154,6 +168,8 @@ export interface RemoteControlSettings {
 }
 
 export interface AppSettings {
+  missionMode: MissionMode;
+  pipeline: PipelineRoles;
   projectPath: string;
   chiefAgent: AgentId;
   workspaceMode: WorkspaceMode;
@@ -221,6 +237,8 @@ export interface ReportItem {
 }
 
 export interface ApprovalRequest {
+  kind?: 'pipeline_acceptance';
+  decidedBy?: 'user' | 'duet';
   id: string;
   missionId: string;
   createdAt: string;
@@ -269,6 +287,9 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  /** Absent only on records written before mission modes were introduced. */
+  missionMode?: MissionMode;
+  pipeline?: MissionPipeline;
   id: string;
   title: string;
   projectPath: string;

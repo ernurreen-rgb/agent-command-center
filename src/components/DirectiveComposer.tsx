@@ -22,11 +22,15 @@ import {
   type CliStatus,
   type EffortLevel,
   type ModelOption,
+  type MissionMode,
+  type MissionPipeline,
+  type PipelineRoles,
   type QueuedMessage,
   type WorkspaceMode,
 } from '../types';
 import { AttachmentThumb, primeAttachmentPreview } from './AttachmentPreview';
 import { CleanSelect, type CleanSelectOption } from './CleanSelect';
+import { PipelineModeSelect, PipelineStatus } from './PipelineControls';
 import { ContextPopover, formatTokensRu } from './ContextPopover';
 
 export type ComposerTarget = 'chief' | AgentId;
@@ -57,6 +61,11 @@ interface DirectiveComposerProps {
   onApplyQuotaFallback?: (fallbackAgent: AgentId) => void;
   activeProjectPath: string;
   chiefAgent: AgentId;
+  missionMode: MissionMode;
+  pipelineRoles: PipelineRoles;
+  pipelineTurn?: MissionPipeline;
+  modeLocked: boolean;
+  onSelectMissionMode: (mode: MissionMode) => void;
   composerTarget: ComposerTarget;
   onChangeComposerTarget: (target: ComposerTarget) => void;
   onPickFolder: () => void;
@@ -122,6 +131,7 @@ export const DirectiveComposer: React.FC<DirectiveComposerProps> = ({
   onApplyQuotaFallback,
   activeProjectPath,
   chiefAgent,
+  missionMode, pipelineRoles, pipelineTurn, modeLocked, onSelectMissionMode,
   composerTarget,
   onChangeComposerTarget,
   onPickFolder,
@@ -159,9 +169,9 @@ export const DirectiveComposer: React.FC<DirectiveComposerProps> = ({
     return () => document.removeEventListener('mousedown', onOutside);
   }, [contextPopoverOpen, onToggleContextPopover]);
 
-  const effectiveAgent: AgentId = composerTarget === 'chief' ? chiefAgent : composerTarget;
+  const effectiveAgent: AgentId = missionMode === 'pipeline' ? pipelineRoles.workerAgent : composerTarget === 'chief' ? chiefAgent : composerTarget;
   const isDirectMode = composerTarget !== 'chief';
-  const meta = AGENT_META[effectiveAgent];
+  const meta = AGENT_META[effectiveAgent] ?? AGENT_META[chiefAgent];
 
   const folderName = activeProjectPath
     ? activeProjectPath.split(/[/\\]/).filter(Boolean).pop() || activeProjectPath
@@ -359,6 +369,7 @@ export const DirectiveComposer: React.FC<DirectiveComposerProps> = ({
           </div>
         )}
 
+        {missionMode === 'pipeline' && <PipelineStatus roles={pipelineRoles} turn={pipelineTurn} />}
         {/* Slim single-bar Claude Code Desktop input box — stays active during runs for queueing! */}
         <div
           onDragOver={(e) => {
@@ -497,7 +508,8 @@ export const DirectiveComposer: React.FC<DirectiveComposerProps> = ({
               )}
             </button>
 
-            <CleanSelect
+            <PipelineModeSelect mode={missionMode} onChange={onSelectMissionMode} locked={modeLocked} />
+            {missionMode !== 'pipeline' && <CleanSelect
               value={composerTarget}
               options={recipientOptions}
               onChange={(val) => onChangeComposerTarget(val as ComposerTarget)}
@@ -509,7 +521,7 @@ export const DirectiveComposer: React.FC<DirectiveComposerProps> = ({
                   ? 'text-[#C66547] dark:text-[#E28F72] font-medium'
                   : 'text-[#7A7974] dark:text-[#8E8D86] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]'
               }
-            />
+            />}
           </div>
 
           <div className="flex items-center gap-1.5">

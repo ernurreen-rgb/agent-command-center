@@ -103,6 +103,7 @@ export function getCloudControlToolDefs(agentLabel: string) {
         properties: {
           prompt: { type: 'string', description: 'The task for the chief agent' },
           title: { type: 'string' },
+          mission_mode: { type: 'string', enum: ['chief', 'pipeline'], description: 'Optional mission mode; pipeline uses the configured worker, reviewer and a separate acceptance decision.' },
           chief_agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
           project_path: {
             type: 'string',
@@ -164,6 +165,8 @@ export interface MissionSummary {
   title: string;
   status: string;
   chief_agent: AgentId;
+  mission_mode?: Mission['missionMode'];
+  pipeline_stage?: string;
   project_path: string;
   updated_at: string;
   pending_approvals: number;
@@ -179,6 +182,8 @@ export function summarizeMissions(missions: Mission[], includeArchived: boolean,
       title: redactSecrets(m.title),
       status: m.status,
       chief_agent: m.chiefAgent,
+      mission_mode: m.missionMode ?? 'chief',
+      pipeline_stage: m.pipeline?.stage,
       project_path: m.projectPath,
       updated_at: m.updatedAt,
       pending_approvals: m.approvals.filter((a) => a.status === 'pending').length,

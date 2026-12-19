@@ -23,6 +23,7 @@ import {
   type ModelOption,
   type PermissionPreset,
 } from '../types';
+import { PipelineSettings } from './PipelineControls';
 import { CleanSelect } from './CleanSelect';
 import { useModalEscape } from '../hooks/useModalEscape';
 import { DEFAULT_DOTS_SYSTEM_PROMPT, DEFAULT_DUET_SYSTEM_PROMPT } from '../../electron/orchestrator/cloudPrompts';
@@ -237,6 +238,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-6">
+          <PipelineSettings settings={settings} onUpdate={onUpdateSettings} />
           {/* Theme */}
           <section className="space-y-2">
             <h4 className="text-xs font-medium text-[#8A8983]">Оформление</h4>

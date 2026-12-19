@@ -29,6 +29,26 @@ describe('StateStore persistence and recovery', () => {
     expect(settings.agents.duet.enabled).toBe(false);
   });
 
+  it('migrates old missions as chief even when the default changes, and merges saved roles independently', () => {
+    const file = path.join(tmpDir, 'command-center-state.json');
+    const legacy = { id: 'old', status: 'idle', runs: [], approvals: [] };
+    fs.writeFileSync(file, JSON.stringify({ version: 1, settings: {}, missions: [legacy] }));
+    const store = new StateStore(tmpDir);
+    expect(store.getSettings()).toMatchObject({ missionMode: 'chief', pipeline: { workerAgent: 'dots', reviewerAgent: 'antigravity' } });
+    expect(store.getMission('old')?.missionMode).toBe('chief');
+    store.updateSettings({ missionMode: 'pipeline', pipeline: { workerAgent: 'codex', reviewerAgent: 'claude' } });
+    store.flushSync();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    delete saved.settings.pipeline.reviewerAgent;
+    fs.writeFileSync(file, JSON.stringify(saved));
+    const restored = new StateStore(tmpDir);
+    expect(restored.getSettings()).toMatchObject({ missionMode: 'pipeline', pipeline: { workerAgent: 'codex', reviewerAgent: 'antigravity' } });
+    expect(restored.getMission('old')?.missionMode).toBe('chief');
+    fs.copyFileSync(file, file + '.bak');
+    fs.writeFileSync(file, 'corrupt');
+    expect(new StateStore(tmpDir).getSettings().pipeline).toEqual(restored.getSettings().pipeline);
+  });
+
   it('recovers cleanly from corrupt JSON state file without throwing', () => {
     fs.writeFileSync(path.join(tmpDir, 'command-center-state.json'), '{not valid json', 'utf8');
     const store = new StateStore(tmpDir);

@@ -15,6 +15,16 @@ Desktop orchestrator for **Claude Code**, **Codex CLI**, and **Antigravity CLI (
 - **Mission Management:** Search (`Ctrl+K`), pin, rename, and archive missions grouped by project folder, with light and dark themes.
 - **Windows Integration:** System tray, desktop notifications, launch-at-login toggle, and Desktop / Start Menu shortcut installer (`install-shortcuts.ps1`).
 
+## Pipeline missions
+
+Chief orchestration remains the default for existing settings and missions. Under **Настройки → Режим новых миссий**, select **Конвейер с приёмкой** and two different enabled agents (defaults: Dots, Antigravity). Connect Dots before using it as a role. The composer can override the mode for an individual mission before its first directive. The mission keeps its role choices even if the defaults later change.
+
+1. The worker receives the directive, project/workspace context and attachment references. The reviewer receives the original task, full worker output and the mission's Git diff. Stopping either role or a failed run stops the pipeline; no quota fallback substitutes a different agent.
+2. The review and current diff appear in a report and a separate, persistent acceptance card. With Duet wakes enabled, ACC sends an MCP subscription notice or, for a Routine-only setup, an approval webhook. Neither a webhook acknowledgement nor a task reply is a decision.
+3. The owner can accept or reject on the desktop, including after restart or while Duet is offline. Alternatively, Claude Duet reads `get_approvals` and relays the owner's explicit choice with `answer_approval` using its Duet OAuth credential or API key. Acceptance **does not merge or publish**. Interrupted execution is not replayed after restart.
+
+The diff is the local mission workspace relative to its merge base, with the existing preview limit. A cloud worker's separate checkout or local attachment paths are not automatically synchronized; review the actual branch and artifacts before acceptance.
+
 ## Prerequisites
 
 - **Node.js 20+**

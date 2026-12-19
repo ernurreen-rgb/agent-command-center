@@ -5,6 +5,7 @@ import type {
   AttachmentItem,
   OrchestratorSnapshot,
   StreamEvent,
+  MissionMode,
   WorkspaceMode,
 } from './orchestrator/types';
 
@@ -18,11 +19,12 @@ const api = {
     title?: string;
     projectPath?: string;
     chiefAgent?: AgentId;
+    missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
   }) => ipcRenderer.invoke('cc:create-mission', params),
   updateMission: (
     missionId: string,
-    patch: { title?: string; pinned?: boolean; archived?: boolean }
+    patch: { title?: string; pinned?: boolean; archived?: boolean; missionMode?: MissionMode }
   ) => ipcRenderer.invoke('cc:update-mission', missionId, patch),
   deleteMission: (missionId: string, cleanupWorktree = true) =>
     ipcRenderer.invoke('cc:delete-mission', missionId, cleanupWorktree),
@@ -30,6 +32,7 @@ const api = {
     missionId?: string;
     text: string;
     chiefAgent?: AgentId;
+    missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
     projectPath?: string;
     attachments?: AttachmentItem[];

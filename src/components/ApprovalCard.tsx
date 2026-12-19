@@ -25,7 +25,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(({ approval,
     return (
       <div className="rounded-xl border border-[#E6E4DC] dark:border-[#363532] bg-[#F5F4EF] dark:bg-[#2C2B29] px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-[#73726C] dark:text-[#96958D]">
         <div className="flex items-center gap-2 min-w-0">
-          {approval.status === 'resolved' ? (
+          {approval.status === 'resolved' && !(approval.kind === 'pipeline_acceptance' && approval.selectedOption === approval.options[1]) ? (
             <Check className="w-3.5 h-3.5 text-[#3D8B68] shrink-0" />
           ) : (
             <X className="w-3.5 h-3.5 text-[#9B9A93] shrink-0" />
@@ -40,7 +40,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(({ approval,
             <span className="truncate">«{approval.userComment}»</span>
           )}
         </div>
-        <span className="text-[11px] shrink-0">{authorMeta.label}</span>
+        <span className="text-[11px] shrink-0">{approval.decidedBy === 'duet' ? 'Через Claude Duet' : approval.decidedBy === 'user' ? 'Владелец в ACC' : authorMeta.label}</span>
       </div>
     );
   }
@@ -56,7 +56,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(({ approval,
         </h4>
       </div>
 
-      <p className="text-[13.5px] text-[#3D3D3A] dark:text-[#D2D1C9] whitespace-pre-wrap leading-relaxed bg-[#FAF9F5] dark:bg-[#242321] border border-[#E6E4DC] dark:border-[#383733] rounded-xl p-3">
+      <p className="max-h-72 overflow-auto break-words text-[13.5px] text-[#3D3D3A] dark:text-[#D2D1C9] whitespace-pre-wrap leading-relaxed bg-[#FAF9F5] dark:bg-[#242321] border border-[#E6E4DC] dark:border-[#383733] rounded-xl p-3">
         {approval.description}
       </p>
 

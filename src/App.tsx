@@ -13,6 +13,7 @@ import {
   type DirectiveItem,
   type EffortLevel,
   type Mission,
+  type MissionMode,
   type OrchestratorSnapshot,
   type ProjectContext,
   type ReportItem,
@@ -408,7 +409,7 @@ export default function App() {
         kind: 'directive' as const,
         createdAt: d.createdAt,
         from: 'user' as const,
-        to: d.isDirect && d.targetAgent ? d.targetAgent : d.chiefAgent,
+        to: d.targetAgent ?? d.chiefAgent,
         item: d,
       })),
       ...interAgentMsgs.map((msg) => ({
@@ -559,6 +560,9 @@ export default function App() {
 
   const settings = snapshot.settings;
   const activeChief: AgentId = settings.chiefAgent;
+  const missionMode = activeMission?.missionMode ?? settings.missionMode;
+  const isPipeline = missionMode === 'pipeline';
+  const pipelineRoles = activeMission?.pipeline ?? settings.pipeline;
   const activeMode: WorkspaceMode =
     activeMission && activeMission.directives.length > 0
       ? activeMission.workspaceMode
@@ -568,7 +572,7 @@ export default function App() {
     activeMission?.status === 'running' || activeMission?.status === 'waiting_approval';
 
   const effectiveTargetAgent: AgentId =
-    composerTarget === 'chief' ? activeChief : composerTarget;
+    isPipeline ? pipelineRoles.workerAgent : composerTarget === 'chief' ? activeChief : composerTarget;
 
   // Lookup shared instructions & memory for current project folder
   const activeProjectContext: ProjectContext | undefined = (() => {
@@ -593,6 +597,16 @@ export default function App() {
 
   const handleSelectMode = (mode: WorkspaceMode) => {
     void window.commandCenter.updateSettings({ workspaceMode: mode });
+  };
+
+  const handleSelectMissionMode = async (mode: MissionMode) => {
+    setComposerTarget('chief');
+    if (activeMission) {
+      await window.commandCenter.updateMission(activeMission.id, { missionMode: mode });
+    } else {
+      const mission = await window.commandCenter.createMission({ missionMode: mode });
+      setSelectedMissionId(mission.id);
+    }
   };
 
   const handleToggleTheme = () => {
@@ -697,7 +711,7 @@ export default function App() {
       setPendingAttachments([]);
     }
 
-    const useDirect = !forceChief && composerTarget !== 'chief';
+    const useDirect = !isPipeline && !forceChief && composerTarget !== 'chief';
 
     // If current mission is already running, push to its automatic execution queue!
     if (isMissionRunning && activeMission) {
@@ -731,7 +745,8 @@ export default function App() {
           missionId: activeMission?.id,
           text,
           chiefAgent: settings.chiefAgent,
-          workspaceMode: settings.workspaceMode,
+          missionMode,
+          workspaceMode: activeMode,
           projectPath: activeMission?.projectPath || settings.projectPath,
           attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
         });
@@ -878,12 +893,12 @@ export default function App() {
                     Над чем поработаем?
                   </h1>
                   <p className="text-[13.5px] text-[#7A7974] dark:text-[#96958D] leading-relaxed">
-                    Главный оркестратор —{' '}
+                    {isPipeline ? 'Отправьте задание: сначала работает исполнитель, затем независимый рецензент. После ревью появится карточка приёмки.' : <>Главный оркестратор —{' '}
                     <span className="text-[#1F1F1E] dark:text-[#ECEBE4] font-medium">
                       {AGENT_META[activeChief].label}
                     </span>
                     . Он координирует команду и присылает отчёты сюда; при желании можно
-                    переключить Главного в правой панели или написать любой модели напрямую.
+                    переключить Главного в правой панели или написать любой модели напрямую.</>}
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-1.5 pt-2">
                     {MISSION_TEMPLATES.map((tpl) => (
@@ -925,7 +940,7 @@ export default function App() {
                     if (entry.kind === 'directive') {
                       const d = entry.item;
                       const recipient =
-                        d.isDirect && d.targetAgent ? d.targetAgent : d.chiefAgent;
+                        d.targetAgent ?? d.chiefAgent;
                       return (
                         <div key={d.id} className="flex flex-col items-end gap-1.5">
                           {d.attachments && d.attachments.length > 0 && (
@@ -1032,11 +1047,16 @@ export default function App() {
                   void window.commandCenter.sendQueuedNow(activeMission.id, queueId);
                 }
               }}
-              quotaWarning={quotaWarning}
+              quotaWarning={isPipeline ? undefined : quotaWarning}
               onApplyQuotaFallback={handleApplyQuotaFallback}
               activeProjectPath={activeProjectPath}
               chiefAgent={activeChief}
-              composerTarget={composerTarget}
+              missionMode={missionMode}
+              pipelineRoles={pipelineRoles}
+              pipelineTurn={activeMission?.pipeline}
+              modeLocked={isMissionRunning || Boolean(activeMission?.directives.length)}
+              onSelectMissionMode={(mode) => void handleSelectMissionMode(mode)}
+              composerTarget={isPipeline ? 'chief' : composerTarget}
               onChangeComposerTarget={setComposerTarget}
               onPickFolder={() => void window.commandCenter.pickFolder()}
               onSelectWorkspaceMode={handleSelectMode}
@@ -1047,7 +1067,7 @@ export default function App() {
               selectedEffort={settings.agents[effectiveTargetAgent]?.effort || ''}
               onChangeTargetEffort={(effort) => handleChangeAgentEffort(effectiveTargetAgent, effort)}
               workspaceMode={activeMode}
-              targetInstalled={Boolean(snapshot.cliStatuses[effectiveTargetAgent]?.installed)}
+              targetInstalled={isPipeline || Boolean(snapshot.cliStatuses[effectiveTargetAgent]?.installed)}
               showSuggestions={fullTimeline.length === 0}
               contextMap={missionContext}
               contextPopoverOpen={contextPopoverOpen}

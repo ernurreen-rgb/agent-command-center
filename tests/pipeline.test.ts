@@ -1,0 +1,275 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { OrchestratorEngine } from '../electron/orchestrator/engine';
+import { StateStore } from '../electron/orchestrator/store';
+import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
+import type { AgentId, Mission, PipelineRoles } from '../electron/orchestrator/types';
+import * as cli from '../electron/orchestrator/cliDetect';
+import * as runners from '../electron/orchestrator/runners';
+
+const success = (outputText: string): runners.RunAgentResult => ({
+  ok: true, aborted: false, outputText, exitCode: 0, usage: {},
+});
+const localRoles: PipelineRoles = { workerAgent: 'codex', reviewerAgent: 'claude' };
+
+describe('mission pipeline (public engine entry points, actual Git, MCP and local HTTP)', () => {
+  let dir: string, state: string, project: string, base: string, duetKey: string;
+  let engine: OrchestratorEngine;
+  let hook: http.Server | undefined;
+  const cliRun = vi.spyOn(runners, 'runCliAgent');
+  const stages: string[] = [];
+  function newEngine() {
+    return new OrchestratorEngine(state, dir, {
+      onSnapshotChanged: (snapshot) => { const stage = snapshot.missions[0]?.pipeline?.stage; if (stage) stages.push(stage); },
+      onStreamEvent: () => {}, onNotify: () => {}, onConfirmDotsConnection: async () => true,
+    });
+  }
+  const mission = (id: string) => engine.getSnapshot().missions.find((m) => m.id === id)!;
+  async function finishAt(id: string, stage: NonNullable<Mission['pipeline']>['stage']) {
+    await vi.waitFor(() => expect(mission(id).pipeline?.stage).toBe(stage));
+    return mission(id);
+  }
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acc-pipeline-'));
+    vi.stubEnv('HOME', dir);
+    vi.stubEnv('USERPROFILE', dir);
+    state = path.join(dir, 'state'); project = path.join(dir, 'project');
+    fs.mkdirSync(project);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: project, stdio: 'pipe' });
+    git('init', '-b', 'main'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'test@acc.local');
+    fs.writeFileSync(path.join(project, 'sample'), 'baseline\n');
+    git('add', 'sample'); git('commit', '-m', 'fixture');
+    stages.length = 0;
+    const store = new StateStore(state);
+    const defaults = store.getSettings();
+    store.updateSettings({
+      projectPath: project, missionMode: 'pipeline', workspaceMode: 'direct',
+      agents: { ...defaults.agents, dots: { ...defaults.agents.dots, enabled: true } },
+      dotsBridge: { ...defaults.dotsBridge, enabled: true, requireOAuth: true, autoStartTunnel: false },
+    });
+    store.flushSync();
+    engine = newEngine();
+    const seed = engine.getSnapshot();
+    const installed = structuredClone(seed.cliStatuses);
+    for (const a of ['claude', 'codex', 'antigravity'] as const) installed[a].installed = true;
+    vi.spyOn(cli, 'detectAllClis').mockImplementation(async () => structuredClone(installed));
+    vi.spyOn(cli, 'checkAgyMcpStatus').mockResolvedValue(false);
+    vi.spyOn(cli, 'discoverAllModels').mockResolvedValue(seed.availableModels);
+    vi.spyOn(cli, 'probeAllAuthQuotas').mockResolvedValue(seed.authQuotas);
+    cliRun.mockReset().mockImplementation(async (opts) => success('answer from ' + opts.agent));
+    await engine.init();
+    base = engine.getSnapshot().dotsStatus.localUrl;
+    duetKey = engine.generateDuetApiKey().apiKey;
+  });
+  afterEach(async () => {
+    engine.shutdown();
+    if (hook) {
+      hook.closeAllConnections(); await new Promise<void>((resolve) => hook!.close(() => resolve())); hook = undefined;
+    }
+    vi.unstubAllEnvs();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function rpc(agent: AgentId, key: string, method: string, params: object) {
+    const res = await fetch(base + (agent === 'duet' ? '/mcp/duet' : '/mcp'), {
+      method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    expect(res.status).toBe(200);
+    const json = await res.json(); expect(json.error).toBeUndefined();
+    return json.result;
+  }
+  async function tool(agent: 'dots' | 'duet', key: string, name: string, args: object = {}) {
+    return JSON.parse((await rpc(agent, key, 'tools/call', { name, arguments: args })).content[0].text);
+  }
+  // Exercise normal client registration + desktop consent + PKCE. All HTTP stays on loopback.
+  async function connectDots() {
+    const redirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
+    const reg = await fetch(base + '/oauth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_name: 'ChatGPT Test', redirect_uris: [redirect], token_endpoint_auth_method: 'none' }) });
+    const { client_id } = await reg.json();
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const auth = await fetch(base + '/oauth/authorize', { method: 'POST', redirect: 'manual',
+      body: new URLSearchParams({ client_id, redirect_uri: redirect, state: 'fixture', decision: 'approve',
+        code_challenge_method: 'S256', code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url') }) });
+    const code = new URL(auth.headers.get('location')!).searchParams.get('code')!;
+    const token = await fetch(base + '/oauth/token', { method: 'POST', body: new URLSearchParams({
+      grant_type: 'authorization_code', code_verifier: verifier, code, client_id, redirect_uri: redirect,
+    }) });
+    expect(token.status).toBe(200);
+    return (await token.json()).access_token;
+  }
+  async function receiver() {
+    const events: Array<Record<string, any>> = [];
+    hook = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk);
+      const event = JSON.parse(Buffer.concat(chunks).toString());
+      if (event.type !== 'verification') events.push(event);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(event.type === 'verification' ? { challenge: event.challenge } : { ok: true }));
+    });
+    await new Promise<void>((resolve) => hook!.listen(0, '127.0.0.1', resolve));
+    return { events, url: 'http://127.0.0.1:' + (hook.address() as { port: number }).port + '/hook' };
+  }
+
+  it('uses real Dots task/reply, full worker output, mission diff, and an independently actionable Duet webhook approval', async () => {
+    const dots = await connectDots();
+    const { url, events } = await receiver();
+    const settings = engine.getSnapshot().settings;
+    engine.updateSettings({ dotsBridge: { ...settings.dotsBridge, duetWebhookUrl: url } });
+    engine.updateProjectContext(project, { instructions: 'synthetic project instructions' });
+    const full = 'worker-output '.repeat(1100) + 'END-OF-WORKER';
+    const review = 'Нужно подтвердить проверку документации.';
+    cliRun.mockResolvedValue(success(review));
+    const request = await engine.sendDirective({ text: 'Проверь образец', workspaceMode: 'worktree',
+      attachments: [{ id: 'att', name: 'fixture.png', path: path.join(dir, 'fixture.png'), mimeType: 'image/png' }] });
+    expect(request.ok).toBe(true);
+    const m = mission(request.missionId);
+    const [task] = (await tool('dots', dots, 'get_pending_tasks')).tasks;
+    expect(task).toMatchObject({ from: 'user', mission_id: m.id, project_path: project, workspace_path: m.worktreePath });
+    expect(task.prompt).toContain('synthetic project instructions'); expect(task.prompt).toContain('fixture.png');
+    fs.appendFileSync(path.join(m.worktreePath!, 'sample'), 'mission-only\n');
+    await tool('dots', dots, 'reply_to_task', { task_id: task.task_id, response: full });
+    await finishAt(m.id, 'duet_acceptance');
+    const reviewer = cliRun.mock.calls[0][0];
+    expect(reviewer).toMatchObject({ agent: 'antigravity', cwd: m.worktreePath, permissionPreset: 'safe' });
+    expect(reviewer.prompt).toContain(full); expect(reviewer.prompt).toContain('+mission-only');
+    expect(reviewer.prompt).toContain('Проверь образец'); expect(reviewer.attachments).toHaveLength(1);
+    expect(m.runs.map((r) => [r.agent, r.status])).toEqual([['dots', 'completed'], ['antigravity', 'completed']]);
+    expect(m.reports.at(-1)).toMatchObject({ author: 'antigravity', summary: review, status: 'needs_approval', filesChanged: ['sample'] });
+    const [gate] = (await tool('duet', duetKey, 'get_approvals')).approvals;
+    expect(gate.description).toContain(review); expect(gate.description).toContain(m.worktreeBranch);
+    expect(gate.description).toContain('+mission-only'); expect(gate.description).toContain('Проверь образец');
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    expect(events[0]).toMatchObject({ approval_id: gate.approval_id, mission_id: m.id, event: 'approval_needed' });
+    expect(m.status).toBe('waiting_approval'); expect((await tool('dots', dots, 'get_approvals')).approvals).toEqual([]);
+    const decide = (option: string) => tool('duet', duetKey, 'answer_approval', { approval_id: gate.approval_id, option });
+    expect((await decide('не выбрано')).ok).toBe(false);
+    expect((await decide(ACCEPT)).ok).toBe(true);
+    expect((await decide(REJECT)).ok).toBe(false);
+    expect(m.approvals[0]).toMatchObject({ status: 'resolved', decidedBy: 'duet', selectedOption: ACCEPT });
+    expect(m.status).toBe('completed');
+    expect([...new Set(stages)]).toEqual(['ready', 'worker', 'reviewer', 'duet_acceptance', 'completed']);
+  });
+
+  it('keeps configured roles for the mission, accepts without a live Duet even after restart, and does not drain on rejection', async () => {
+    engine.updateSettings({ pipeline: localRoles });
+    const m = engine.createMission();
+    engine.updateSettings({ pipeline: { workerAgent: 'antigravity', reviewerAgent: 'codex' } });
+    await engine.sendDirective({ missionId: m.id, text: 'локальная проверка' });
+    await finishAt(m.id, 'duet_acceptance');
+    expect(cliRun.mock.calls.map(([o]) => o.agent)).toEqual(['codex', 'claude']);
+    expect(m.messages!.map((msg) => msg.title).join(' ')).toContain('Этап 2/3');
+    const id = m.pipeline!.approvalId!;
+    await engine.enqueueMessage({ missionId: m.id, target: 'chief', text: 'не запускать при отказе' });
+    engine.shutdown(); engine = newEngine();
+    const restored = mission(m.id);
+    expect(restored.status).toBe('waiting_approval');
+    expect(engine.resolveApproval(id, REJECT, 'Нужна доработка')).toEqual({ ok: true });
+    expect(restored).toMatchObject({ status: 'failed', pipeline: { stage: 'failed' } });
+    expect(restored.approvals[0]).toMatchObject({ decidedBy: 'user', selectedOption: REJECT });
+    expect(restored.queue).toHaveLength(1);
+    expect(engine.resolveApproval(id, ACCEPT)).toEqual({ ok: false });
+  });
+
+  it('delivers a Duet subscription notice without also firing a Routine; acknowledging it never decides acceptance', async () => {
+    const { events, url } = await receiver();
+    const settings = engine.getSnapshot().settings;
+    engine.updateSettings({ pipeline: localRoles, dotsBridge: { ...settings.dotsBridge, duetWebhookUrl: url } });
+    await rpc('duet', duetKey, 'events/subscribe', { name: 'app.message.created', arguments: { channel: 'duet' },
+      delivery: { url, secret: 'whsec_' + crypto.randomBytes(32).toString('base64') } });
+    const { missionId } = await engine.sendDirective({ text: 'проверка подписки' });
+    const m = await finishAt(missionId, 'duet_acceptance');
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    expect(events[0].data.prompt).toContain(m.pipeline!.approvalId);
+    const [notice] = (await tool('duet', duetKey, 'get_pending_tasks')).tasks;
+    await tool('duet', duetKey, 'reply_to_task', { task_id: notice.task_id, response: 'получено' });
+    expect(m.status).toBe('waiting_approval');
+    engine.abortMission(m.id);
+    expect(m.pipeline?.stage).toBe('aborted'); expect(m.approvals[0].status).toBe('cancelled');
+    expect(engine.resolveApproval(m.approvals[0].id, ACCEPT).ok).toBe(false);
+  });
+
+  it('honors the remote pause before dispatch and lists the active pipeline stage using existing tools', async () => {
+    const settings = engine.getSnapshot().settings;
+    engine.updateSettings({ pipeline: localRoles, remoteControl: { ...settings.remoteControl, paused: true } });
+    const start = () => tool('duet', duetKey, 'start_mission', { prompt: 'обычное ревью', project_path: project, mission_mode: 'pipeline' });
+    expect((await start()).ok).toBe(false); expect(cliRun).not.toHaveBeenCalled();
+    engine.updateSettings({ remoteControl: { ...settings.remoteControl, paused: false } });
+    const res = await start(); expect(res.ok).toBe(true);
+    await finishAt(res.mission_id, 'duet_acceptance');
+    expect((await tool('duet', duetKey, 'list_missions')).missions[0]).toMatchObject({
+      mission_id: res.mission_id, mission_mode: 'pipeline', pipeline_stage: 'duet_acceptance', remote_source: 'duet',
+    });
+  });
+
+  it.each(['worker', 'reviewer'] as const)('stops on %s failure, including a thrown runner error', async (phase) => {
+    engine.updateSettings({ pipeline: localRoles });
+    if (phase === 'reviewer') cliRun.mockResolvedValueOnce(success('готово'));
+    cliRun.mockRejectedValueOnce(new Error('fixture runner error'));
+    const { missionId } = await engine.sendDirective({ text: 'fixture' });
+    const m = await finishAt(missionId, 'failed');
+    expect(m.runs).toHaveLength(phase === 'worker' ? 1 : 2);
+    expect(m.runs.at(-1)).toMatchObject({ status: 'failed', errorText: 'fixture runner error' });
+    expect(m.approvals).toEqual([]); expect(m.reports.at(-1)?.status).toBe('blocked');
+  });
+
+  it.each(['worker', 'reviewer'] as const)('does not advance a stopped %s even if a late response succeeds', async (phase) => {
+    engine.updateSettings({ pipeline: localRoles });
+    if (phase === 'reviewer') cliRun.mockResolvedValueOnce(success('готово'));
+    let release!: (r: runners.RunAgentResult) => void;
+    cliRun.mockImplementationOnce(() => new Promise((r) => { release = r; }));
+    const { missionId } = await engine.sendDirective({ text: 'fixture' });
+    await finishAt(missionId, phase);
+    expect((await engine.sendDirectMessage({ missionId, targetAgent: 'claude', text: 'direct' })).ok).toBe(false);
+    expect((await engine.sendDirective({ missionId, text: 'overlap' })).ok).toBe(false);
+    const active = mission(missionId).runs.at(-1)!;
+    if (phase === 'reviewer') engine.abortRun(active.id);
+    else engine.abortMission(missionId);
+    expect((await engine.sendDirective({ missionId, text: 'не перекрывать старый процесс' })).ok).toBe(false);
+    release(success('late'));
+    const m = mission(missionId);
+    await vi.waitFor(() => expect(m.runs.at(-1)?.status).toBe('aborted'));
+    expect(m.pipeline?.stage).toBe('aborted'); expect(m.approvals).toHaveLength(0);
+  });
+
+  it('flags a changed working tree rather than presenting an old verdict as a review of the final diff', async () => {
+    engine.updateSettings({ pipeline: localRoles });
+    cliRun.mockResolvedValueOnce(success('done')).mockImplementationOnce(async () => {
+      fs.appendFileSync(path.join(project, 'sample'), 'changed while reviewing\n');
+      return success('reviewed previous snapshot');
+    });
+    const { missionId } = await engine.sendDirective({ text: 'review fixture' });
+    const m = await finishAt(missionId, 'duet_acceptance');
+    expect(m.reports.at(-1)?.risks[0]).toContain('изменилось');
+    expect(m.approvals[0].description).toContain('+changed while reviewing');
+    expect(m.status).toBe('waiting_approval');
+  });
+
+  it('records an aborted runner and refuses an empty reviewer verdict without opening acceptance', async () => {
+    engine.updateSettings({ pipeline: localRoles });
+    cliRun.mockResolvedValueOnce({ ...success(''), ok: false, aborted: true, errorText: 'stopped' });
+    const one = await engine.sendDirective({ text: 'interruption' });
+    expect((await finishAt(one.missionId, 'aborted')).runs).toHaveLength(1);
+    cliRun.mockResolvedValueOnce(success('done')).mockResolvedValueOnce(success('   '));
+    const two = await engine.sendDirective({ text: 'missing review' });
+    expect((await finishAt(two.missionId, 'failed')).pipeline?.detail).toContain('вердикт');
+    expect(mission(two.missionId).approvals).toHaveLength(0);
+  });
+
+  it('rejects unavailable, identical and reserved roles without starting any runner', async () => {
+    const missing = await engine.sendDirective({ text: 'без подключения Dots' });
+    expect(missing).toMatchObject({ ok: false }); expect(missing.error).toContain('Исполнитель');
+    for (const roles of [{ workerAgent: 'codex', reviewerAgent: 'codex' }, { workerAgent: 'duet', reviewerAgent: 'codex' },
+        { workerAgent: 'codex', reviewerAgent: 'unknown' }] as PipelineRoles[]) {
+      engine.updateSettings({ pipeline: roles });
+      expect((await engine.sendDirective({ text: 'invalid' })).ok).toBe(false);
+    }
+    expect(cliRun).not.toHaveBeenCalled();
+  });
+});

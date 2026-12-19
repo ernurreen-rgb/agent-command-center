@@ -40,6 +40,8 @@ export function getDefaultSettings(): AppSettings {
 
   return {
     projectPath: defaultProject,
+    missionMode: 'chief',
+    pipeline: { workerAgent: 'dots', reviewerAgent: 'antigravity' },
     chiefAgent: 'claude',
     workspaceMode: 'worktree',
     permissionPreset: 'standard',
@@ -126,12 +128,13 @@ export class StateStore {
       return defaults;
     }
 
-    try {
-      const raw = fs.readFileSync(this.filePath, 'utf8').replace(/^\uFEFF/, '');
+    const hydrate = (raw: string): PersistedData => {
       const parsed = JSON.parse(raw) as Partial<PersistedData>;
       const mergedSettings: AppSettings = {
         ...defaults.settings,
         ...(parsed.settings ?? {}),
+        missionMode: parsed.settings?.missionMode === 'pipeline' ? 'pipeline' : 'chief',
+        pipeline: { ...defaults.settings.pipeline, ...parsed.settings?.pipeline },
         dotsBridge: migrateCloudPrompts({
           ...defaults.settings.dotsBridge,
           ...(parsed.settings?.dotsBridge ?? {}),
@@ -175,11 +178,24 @@ export class StateStore {
       // should recover cleanly so the UI never looks stuck forever.
       const missions = (parsed.missions ?? []).map((m) => {
         const hadPending = m.status === 'running' || m.status === 'waiting_approval';
+        const mode = m.missionMode === 'pipeline' ? 'pipeline' : 'chief';
+        // Only an explicit final decision can close this gate. It has no in-process waiter.
+        const gate = mode === 'pipeline' && m.status === 'waiting_approval' &&
+          m.pipeline?.stage === 'duet_acceptance' && m.approvals?.find((a) =>
+            a.id === m.pipeline?.approvalId && a.kind === 'pipeline_acceptance' && a.status === 'pending');
+        const interrupted = mode === 'pipeline' && hadPending && !gate;
         return {
           ...m,
-          status: hadPending ? ('idle' as const) : m.status,
+          missionMode: mode as Mission['missionMode'],
+          pipeline: mode === 'pipeline' ? {
+            ...mergedSettings.pipeline,
+            stage: 'ready' as const,
+            ...m.pipeline,
+            ...(interrupted ? { stage: 'aborted' as const, detail: 'Выполнение прервано перезапуском ACC.' } : {}),
+          } : undefined,
+          status: gate ? 'waiting_approval' as const : interrupted ? 'aborted' as const : hadPending ? 'idle' as const : m.status,
           approvals: (m.approvals ?? []).map((a) =>
-            a.status === 'pending' ? { ...a, status: 'cancelled' as const } : a
+            a.status === 'pending' && a !== gate ? { ...a, status: 'cancelled' as const } : a
           ),
           messages: (m.messages ?? []).map((msg) =>
             msg.status === 'running' ? { ...msg, status: 'aborted' as const } : msg
@@ -204,6 +220,10 @@ export class StateStore {
         cachedQuotas: parsed.cachedQuotas ?? {},
         projectContexts: parsed.projectContexts ?? {},
       };
+    };
+
+    try {
+      return hydrate(fs.readFileSync(this.filePath, 'utf8').replace(/^\uFEFF/, ''));
     } catch {
       // Preserve unreadable file as a backup and try loading the last good .bak before resetting
       try {
@@ -216,20 +236,7 @@ export class StateStore {
       if (fs.existsSync(bakPath)) {
         try {
           const bakRaw = fs.readFileSync(bakPath, 'utf8').replace(/^\uFEFF/, '');
-          const parsed = JSON.parse(bakRaw) as Partial<PersistedData>;
-          return {
-            version: 1,
-            settings: {
-              ...defaults.settings,
-              ...(parsed.settings ?? {}),
-              driveSync: { ...defaults.settings.driveSync, ...(parsed.settings?.driveSync ?? {}) },
-              remoteControl: {
-                ...defaults.settings.remoteControl,
-                ...(parsed.settings?.remoteControl ?? {}),
-              },
-            },
-            missions: parsed.missions ?? [],
-          };
+          return hydrate(bakRaw);
         } catch {
           // fall through to defaults
         }
@@ -246,6 +253,7 @@ export class StateStore {
     this.data.settings = {
       ...this.data.settings,
       ...patch,
+      pipeline: { ...this.data.settings.pipeline, ...patch.pipeline },
       dotsBridge: patch.dotsBridge
         ? { ...this.data.settings.dotsBridge, ...patch.dotsBridge }
         : this.data.settings.dotsBridge,

@@ -118,6 +118,7 @@ export interface DotsBridgeCallbacks {
   /** Mission/approval/memory control tools for cloud agents (see remoteControl.ts). */
   onCloudControl?: (payload: {
     sourceAgent: CloudBridgeAgent;
+    duetCredential: boolean;
     name: string;
     args: Record<string, unknown>;
   }) => Promise<unknown>;
@@ -1329,6 +1330,8 @@ export class DotsBridgeServer {
     taskId: string;
     promise: Promise<{ ok: boolean; outputText: string; errorText?: string; aborted?: boolean }>;
     abort: () => void;
+    /** Close an informational notice after the separate, authoritative decision was recorded. */
+    dismiss: () => void;
   } {
     const targetAgent: CloudBridgeAgent = params.targetAgent ?? 'dots';
     const prefix = targetAgent === 'duet' ? 'duet' : 'dot';
@@ -1370,7 +1373,15 @@ export class DotsBridgeServer {
       void this.emitAppMessageEvent(record, params.onProgress);
     });
 
-    return { taskId, promise, abort: abortFn };
+    const dismiss = () => {
+      const waiter = this.waiters.get(taskId);
+      if (!waiter) return;
+      this.waiters.delete(taskId);
+      record.status = 'completed';
+      waiter.resolve({ ok: true, outputText: 'Уведомление закрыто.' });
+      this.callbacks.onStatusChanged();
+    };
+    return { taskId, promise, abort: abortFn, dismiss };
   }
 
   private async emitAppMessageEvent(
@@ -2108,27 +2119,21 @@ export class DotsBridgeServer {
 
         // OAuth (or Duet static API key) can only be switched off for purely local use:
         // once a tunnel or public URL is active, anyone with the address could otherwise run local agents.
+        const authHeader = String(req.headers.authorization || '');
+        const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const apiKeyHeader = String(req.headers['x-api-key'] || '').trim();
+        const nowMs = Date.now();
+        const oauth = bearer ? this.state.tokens.find((t) => {
+          const scope = t.agent ?? 'dots';
+          return t.expiresAt > nowMs && (scope === 'any' || scope === cloudAgent) && safeEqual(t.accessToken, bearer);
+        }) : undefined;
+        const duetKeyValid = cloudAgent === 'duet' && Boolean(this.state.duetApiKey) &&
+          ((Boolean(bearer) && safeEqual(bearer, this.state.duetApiKey!)) ||
+            (Boolean(apiKeyHeader) && safeEqual(apiKeyHeader, this.state.duetApiKey!)));
+        // A final pipeline decision requires a Duet-specific credential, including on a local-only bridge.
+        const duetCredential = cloudAgent === 'duet' && (duetKeyValid || oauth?.agent === 'duet');
         if (this.settings.requireOAuth || this.isPubliclyExposed()) {
-          const authHeader = String(req.headers.authorization || '');
-          const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-          const apiKeyHeader = String(req.headers['x-api-key'] || '').trim();
-          const nowMs = Date.now();
-
-          const oauthValid = bearer
-            ? this.state.tokens.some((t) => {
-                if (t.expiresAt <= nowMs || !safeEqual(t.accessToken, bearer)) return false;
-                const tokScope = t.agent ?? 'dots';
-                return tokScope === 'any' || tokScope === cloudAgent;
-              })
-            : false;
-
-          const duetKeyValid =
-            cloudAgent === 'duet' &&
-            Boolean(this.state.duetApiKey) &&
-            ((Boolean(bearer) && safeEqual(bearer, this.state.duetApiKey!)) ||
-              (Boolean(apiKeyHeader) && safeEqual(apiKeyHeader, this.state.duetApiKey!)));
-
-          if (!oauthValid && !duetKeyValid) {
+          if (!oauth && !duetKeyValid) {
             const metaPath =
               cloudAgent === 'duet'
                 ? '/.well-known/oauth-protected-resource/mcp/duet'
@@ -2191,7 +2196,7 @@ export class DotsBridgeServer {
             }
           }
 
-          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent);
+          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential);
           if (rpcRes === null) {
             res.writeHead(202);
             res.end();
@@ -2226,7 +2231,8 @@ export class DotsBridgeServer {
       method?: string;
       params?: Record<string, unknown>;
     },
-    cloudAgent: CloudBridgeAgent
+    cloudAgent: CloudBridgeAgent,
+    duetCredential: boolean
   ): Promise<unknown | null> {
     const { id, method, params = {} } = msg;
 
@@ -2280,7 +2286,7 @@ export class DotsBridgeServer {
     if (method === 'tools/call') {
       const toolName = String(params.name || '');
       const args = (params.arguments ?? {}) as Record<string, unknown>;
-      const result = await this.executeTool(toolName, args, cloudAgent);
+      const result = await this.executeTool(toolName, args, cloudAgent, duetCredential);
       return {
         jsonrpc: '2.0',
         id,
@@ -2439,7 +2445,8 @@ export class DotsBridgeServer {
   private async executeTool(
     name: string,
     args: Record<string, unknown>,
-    cloudAgent: CloudBridgeAgent
+    cloudAgent: CloudBridgeAgent,
+    duetCredential: boolean
   ): Promise<unknown> {
     const tag = cloudAgent === 'duet' ? '[duet]' : '[dots]';
     const agentDisplay = cloudAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
@@ -2568,7 +2575,7 @@ export class DotsBridgeServer {
       if (!this.callbacks.onCloudControl) {
         return { ok: false, error: `Tool ${name} is not available in this ACC build.` };
       }
-      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, name, args });
+      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, name, args });
     }
 
     return { ok: false, error: `Unknown tool: ${name}` };

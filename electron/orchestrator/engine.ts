@@ -15,6 +15,8 @@ import type {
   EffortLevel,
   LiveAgentState,
   Mission,
+  MissionMode,
+  MissionPipeline,
   ModelOption,
   OrchestratorSnapshot,
   ProjectContext,
@@ -26,6 +28,7 @@ import type {
   WorkspaceMode,
   WorktreeDiffInfo,
 } from './types';
+import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { StateStore } from './store';
 import {
   checkAgyMcpStatus,
@@ -116,6 +119,8 @@ export class OrchestratorEngine {
       }) => void;
     }
   >();
+  // Only transient delivery receipts live here; acceptance itself is persisted.
+  private readonly acceptanceNotices = new Map<string, () => void>();
   private reportSubmittedInTurn = new Set<string>();
   private driveSync: DriveSync | null = null;
   private driveSyncKey = '';
@@ -204,8 +209,12 @@ export class OrchestratorEngine {
           return { ok: false, agent: targetAgent, output: '', error: gate.error };
         }
         let mission = this.store.getMissions().find((m) => !m.archived);
+        if (mission?.missionMode === 'pipeline') {
+          return { ok: false, agent: targetAgent, output: '', error: 'Pipeline roles are dispatched only by the mission controller.' };
+        }
         if (!mission) {
           mission = this.createMission({
+            missionMode: 'chief',
             title: `${brand}: ${taskTitle.slice(0, 40)}`,
             chiefAgent: cloudChief,
           });
@@ -221,8 +230,8 @@ export class OrchestratorEngine {
           reuseSession: true,
         });
       },
-      onCloudControl: ({ sourceAgent, name, args }) =>
-        this.handleCloudControl(sourceAgent, name, args),
+      onCloudControl: ({ sourceAgent, duetCredential, name, args }) =>
+        this.handleCloudControl(sourceAgent, name, args, duetCredential),
       onSendReport: async ({ sourceAgent, ...payload }) => {
         const cloudAuthor: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
         let mission = this.store.getMissions().find((m) => !m.archived);
@@ -358,6 +367,8 @@ export class OrchestratorEngine {
     if (this.inboxTimer) clearInterval(this.inboxTimer);
     this.driveSyncTimer = null;
     this.inboxTimer = null;
+    for (const close of this.acceptanceNotices.values()) close();
+    this.acceptanceNotices.clear();
     for (const missionId of Array.from(this.activeKillers.keys())) {
       this.abortMission(missionId);
     }
@@ -613,11 +624,16 @@ export class OrchestratorEngine {
   private async handleCloudControl(
     sourceAgent: CloudBridgeAgent,
     name: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    duetCredential: boolean
   ): Promise<unknown> {
     const source: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
     const str = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : String(v));
 
+    if (name === 'answer_approval' && !duetCredential && this.store.getMissions().some((m) =>
+      m.pipeline?.approvalId === str(args.approval_id))) {
+      return { ok: false, error: 'Используйте подключение с ключом или OAuth Claude Duet, либо подтвердите на рабочем столе.' };
+    }
     if (RUN_STARTING_TOOLS.has(name)) {
       const summary =
         name === 'answer_approval'
@@ -663,7 +679,7 @@ export class OrchestratorEngine {
             .getMissions()
             .flatMap((m) =>
               m.approvals
-                .filter((a) => a.status === 'pending')
+                .filter((a) => a.status === 'pending' && (a.kind !== 'pipeline_acceptance' || duetCredential))
                 .map((a) => ({
                   approval_id: a.id,
                   mission_id: m.id,
@@ -684,16 +700,21 @@ export class OrchestratorEngine {
         if (!mission || !approval || approval.status !== 'pending') {
           return { ok: false, error: 'No pending approval with this id.' };
         }
-        const option = matchApprovalOption(approval.options, str(args.option));
+        const requested = str(args.option).trim();
+        const option = approval.kind === 'pipeline_acceptance'
+          ? approval.options.find((o) => o === requested)
+          : matchApprovalOption(approval.options, requested);
         if (!option) {
           return { ok: false, error: `Option must be one of: ${approval.options.join(' | ')}` };
         }
         const who = source === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
         const comment = [str(args.comment).trim(), `(ответ передан через ${who})`].filter(Boolean).join(' ');
-        mission.remoteSource = sourceAgent;
-        this.store.upsertMission(mission);
+        if (approval.kind !== 'pipeline_acceptance') {
+          mission.remoteSource = sourceAgent;
+          this.store.upsertMission(mission);
+        }
         if (source === 'duet') this.dotsBridge.resetDuetWakeCooldownIfNotRateLimited();
-        return { ...this.resolveApproval(approvalId, option, comment), selected_option: option };
+        return { ...this.resolveApproval(approvalId, option, comment, source), selected_option: option };
       }
 
       case 'start_mission': {
@@ -707,7 +728,10 @@ export class OrchestratorEngine {
         }
         const title = str(args.title).trim();
         if (source === 'duet') this.dotsBridge.resetDuetWakeCooldownIfNotRateLimited();
-        const res = await this.sendDirective({ text: prompt, chiefAgent, projectPath, source });
+        if (args.mission_mode !== undefined && args.mission_mode !== 'chief' && args.mission_mode !== 'pipeline') {
+          return { ok: false, error: 'Unknown mission_mode.' };
+        }
+        const res = await this.sendDirective({ text: prompt, chiefAgent, projectPath, source, missionMode: args.mission_mode });
         const created = res.ok ? this.store.getMission(res.missionId) : undefined;
         if (created && title) {
           created.title = title.slice(0, 80);
@@ -950,10 +974,15 @@ export class OrchestratorEngine {
 
   updateMission(
     missionId: string,
-    patch: { title?: string; pinned?: boolean; archived?: boolean }
+    patch: { title?: string; pinned?: boolean; archived?: boolean; missionMode?: MissionMode }
   ): Mission | null {
     const mission = this.store.getMission(missionId);
     if (!mission) return null;
+    if (patch.missionMode && !mission.directives.length && mission.status === 'idle' &&
+        (patch.missionMode === 'chief' || patch.missionMode === 'pipeline') && mission.missionMode !== patch.missionMode) {
+      mission.missionMode = patch.missionMode;
+      mission.pipeline = patch.missionMode === 'pipeline' ? { ...this.store.getSettings().pipeline, stage: 'ready' } : undefined;
+    }
     if (patch.title !== undefined && patch.title.trim()) {
       mission.title = patch.title.trim();
     }
@@ -1133,6 +1162,9 @@ export class OrchestratorEngine {
     if (!mission) {
       return { ok: false, error: 'Миссия не найдена.' };
     }
+    if (mission.missionMode === 'pipeline' && params.target !== 'chief') {
+      return { ok: false, error: 'В очередь конвейера можно добавить только директиву.' };
+    }
     const cleanText = params.text.trim();
     const attachments = params.attachments ?? [];
     if (!cleanText && attachments.length === 0) {
@@ -1185,7 +1217,13 @@ export class OrchestratorEngine {
       await new Promise((r) => setTimeout(r, 150));
     }
 
-    return this.dispatchQueuedItem(missionId, item);
+    const result = await this.dispatchQueuedItem(missionId, item);
+    if (!result.ok && mission.missionMode === 'pipeline' && this.store.getMission(missionId) === mission) {
+      mission.queue.unshift(item);
+      this.store.upsertMission(mission);
+      this.emitSnapshot();
+    }
+    return result;
   }
 
   private async dispatchQueuedItem(
@@ -1301,12 +1339,16 @@ export class OrchestratorEngine {
     projectPath?: string;
     chiefAgent?: AgentId;
     workspaceMode?: WorkspaceMode;
+    missionMode?: MissionMode;
   }): Mission {
     const settings = this.store.getSettings();
     const now = new Date().toISOString();
     const mission: Mission = {
       id: `m_${crypto.randomBytes(6).toString('hex')}`,
       title: params?.title?.trim() || 'Новая миссия',
+      missionMode: params?.missionMode ?? settings.missionMode,
+      pipeline: (params?.missionMode ?? settings.missionMode) === 'pipeline'
+        ? { ...settings.pipeline, stage: 'ready' } : undefined,
       projectPath: params?.projectPath || settings.projectPath,
       chiefAgent: params?.chiefAgent || settings.chiefAgent,
       workspaceMode: params?.workspaceMode || settings.workspaceMode,
@@ -1371,6 +1413,11 @@ export class OrchestratorEngine {
       }
       if (mission.status === 'running' || mission.status === 'waiting_approval') {
         mission.status = 'aborted';
+        if (mission.pipeline) {
+          mission.pipeline.stage = 'aborted';
+          mission.pipeline.detail = 'Остановлено пользователем.';
+          this.closeAcceptanceNotice(mission.pipeline.approvalId);
+        }
         mission.updatedAt = new Date().toISOString();
       }
       this.store.upsertMission(mission);
@@ -1385,6 +1432,14 @@ export class OrchestratorEngine {
   }
 
   abortRun(runId: string): void {
+    // Stopping either role stops the whole pipeline, even while the runner is still spawning.
+    const pipeline = this.store.getMissions().find((m) => m.missionMode === 'pipeline' &&
+      (m.status === 'running' || m.status === 'waiting_approval') &&
+      m.runs.some((r) => r.id === runId && r.status === 'running'));
+    if (pipeline) {
+      this.abortMission(pipeline.id);
+      return;
+    }
     const killer = this.runKillers.get(runId);
     if (killer) {
       killer();
@@ -1395,8 +1450,28 @@ export class OrchestratorEngine {
   resolveApproval(
     approvalId: string,
     selectedOption: string,
-    userComment?: string
+    userComment?: string,
+    source: 'user' | 'duet' | 'dots' = 'user'
   ): { ok: boolean } {
+    // This decision must work after restart and while Duet is offline; it never waits for a cloud run.
+    const owner = this.store.getMissions().find((m) => m.pipeline?.approvalId === approvalId);
+    if (owner) {
+      const app = owner.approvals.find((a) => a.id === approvalId);
+      if (!app || !isOpenAcceptance(owner, app) || source === 'dots' ||
+          (selectedOption !== ACCEPT && selectedOption !== REJECT)) return { ok: false };
+      const now = new Date().toISOString();
+      Object.assign(app, { status: 'resolved', selectedOption, userComment: userComment?.trim(), resolvedAt: now, decidedBy: source });
+      owner.status = selectedOption === ACCEPT ? 'completed' : 'failed';
+      owner.pipeline!.stage = owner.status;
+      owner.pipeline!.detail = selectedOption;
+      owner.updatedAt = now;
+      this.store.upsertMission(owner);
+      this.store.flushSync();
+      this.closeAcceptanceNotice(approvalId);
+      this.emitSnapshot();
+      if (owner.status === 'completed') void this.drainMissionQueue(owner.id);
+      return { ok: true };
+    }
     const entry = this.pendingApprovals.get(approvalId);
     if (!entry) return { ok: false };
     this.pendingApprovals.delete(approvalId);
@@ -1445,6 +1520,7 @@ export class OrchestratorEngine {
     text: string;
     chiefAgent?: AgentId;
     workspaceMode?: WorkspaceMode;
+    missionMode?: MissionMode;
     projectPath?: string;
     attachments?: AttachmentItem[];
     /** 'duet' / 'dots' when a cloud agent sent it through the bridge. */
@@ -1462,11 +1538,28 @@ export class OrchestratorEngine {
     const settings = this.store.getSettings();
     let mission = params.missionId ? this.store.getMission(params.missionId) : undefined;
 
+    const mode = params.missionMode ?? mission?.missionMode ?? settings.missionMode;
+    if (mode !== 'chief' && mode !== 'pipeline') return { ok: false, missionId: mission?.id || '', error: 'Неизвестный режим миссии.' };
+    if (mission?.directives.length && (mission.missionMode ?? 'chief') !== mode) {
+      return { ok: false, missionId: mission.id, error: 'Чтобы сменить режим после старта, создайте новую миссию.' };
+    }
+    if (mission && (mission.status === 'running' || mission.status === 'waiting_approval')) {
+      return { ok: false, missionId: mission.id, error: 'Миссия уже выполняется или ожидает решения.' };
+    }
+    if (mode === 'pipeline' && mission?.runs.some((r) => r.status === 'running')) {
+      return { ok: false, missionId: mission.id, error: 'Предыдущий процесс ещё завершается. Повторите после его остановки.' };
+    }
+    const roles = mission?.pipeline ?? settings.pipeline;
     const chosenChief = params.chiefAgent || settings.chiefAgent;
     const chosenMode = params.workspaceMode || settings.workspaceMode;
     const chosenProject = params.projectPath || mission?.projectPath || settings.projectPath;
 
-    if (!this.cliStatuses[chosenChief]?.installed) {
+    if (mode === 'pipeline') {
+      const st = this.dotsBridge.getStatus();
+      const dotsConnected = st.running && (st.dotsSubscriptions.length > 0 || st.dotsTokensCount > 0);
+      const error = checkPipelineRoles(roles, settings, this.cliStatuses, dotsConnected);
+      if (error) return { ok: false, missionId: mission?.id || '', error };
+    } else if (!this.cliStatuses[chosenChief]?.installed) {
       return {
         ok: false,
         missionId: mission?.id || '',
@@ -1482,16 +1575,12 @@ export class OrchestratorEngine {
         projectPath: chosenProject,
         chiefAgent: chosenChief,
         workspaceMode: chosenMode,
+        missionMode: mode,
       });
     } else {
-      if (mission.status === 'running' || mission.status === 'waiting_approval') {
-        return {
-          ok: false,
-          missionId: mission.id,
-          error: 'Миссия уже выполняется. Дождитесь завершения или остановите текущий запуск.',
-        };
-      }
       mission.chiefAgent = chosenChief;
+      mission.missionMode = mode;
+      if (mode !== 'pipeline') mission.pipeline = undefined;
       if (mission.directives.length === 0) {
         mission.title =
           titleSource.length > 52 ? `${titleSource.slice(0, 52).trim()}…` : titleSource;
@@ -1500,9 +1589,32 @@ export class OrchestratorEngine {
       }
     }
 
+    const directiveId = `dir_${crypto.randomBytes(5).toString('hex')}`;
+    const pipeline: MissionPipeline | undefined = mode === 'pipeline' ? {
+      workerAgent: roles.workerAgent, reviewerAgent: roles.reviewerAgent, stage: 'worker', directiveId,
+    } : undefined;
+    if (pipeline) {
+      // Reserve synchronously, before worktree setup yields to another directive or Stop.
+      mission.pipeline = pipeline;
+      mission.status = 'running';
+      this.store.upsertMission(mission);
+    }
     // Prepare worktree on first run if workspaceMode === 'worktree'
     if (mission.workspaceMode === 'worktree' && !mission.worktreePath) {
-      const wt = await createMissionWorktree(mission.projectPath, mission.id);
+      let wt;
+      try {
+        wt = await createMissionWorktree(mission.projectPath, mission.id);
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        if (pipeline && this.pipelineActive(mission, pipeline)) this.stopPipeline(mission, 'failed', error);
+        return { ok: false, missionId: mission.id, error };
+      }
+      if (pipeline && !this.pipelineActive(mission, pipeline)) return { ok: false, missionId: mission.id, error: 'Запуск остановлен.' };
+      if (pipeline && wt.fallbackDirect) {
+        const error = wt.reason || 'Не удалось создать изолированное рабочее дерево.';
+        this.stopPipeline(mission, 'failed', error);
+        return { ok: false, missionId: mission.id, error };
+      }
       mission.worktreePath = wt.worktreePath;
       mission.worktreeBranch = wt.branch || undefined;
       if (wt.fallbackDirect && wt.reason) {
@@ -1524,11 +1636,12 @@ export class OrchestratorEngine {
     }
 
     const directive: DirectiveItem = {
-      id: `dir_${crypto.randomBytes(5).toString('hex')}`,
+      id: directiveId,
       missionId: mission.id,
       createdAt: new Date().toISOString(),
       text: cleanText,
       chiefAgent: chosenChief,
+      targetAgent: pipeline?.workerAgent,
       workspaceMode: mission.workspaceMode,
       attachments: attachments.length > 0 ? attachments : undefined,
       source: params.source ?? 'user',
@@ -1544,7 +1657,8 @@ export class OrchestratorEngine {
     this.emitSnapshot();
 
     // Run Chief asynchronously so IPC returns immediately to the renderer
-    void this.executeChiefTurn(mission.id, directive);
+    if (pipeline) void this.executePipelineTurn(mission, directive, pipeline);
+    else void this.executeChiefTurn(mission.id, directive);
 
     return { ok: true, missionId: mission.id };
   }
@@ -1568,6 +1682,9 @@ export class OrchestratorEngine {
 
     const settings = this.store.getSettings();
     const target = params.targetAgent;
+    if (params.missionId && this.store.getMission(params.missionId)?.missionMode === 'pipeline') {
+      return { ok: false, missionId: params.missionId, error: 'В конвейере отправьте директиву, а не прямое сообщение агенту.' };
+    }
 
     if (!this.cliStatuses[target]?.installed) {
       return {
@@ -1596,6 +1713,7 @@ export class OrchestratorEngine {
         title: autoTitle,
         projectPath: chosenProject,
         chiefAgent: settings.chiefAgent,
+        missionMode: 'chief',
         workspaceMode: chosenMode,
       });
     } else if (mission.directives.length === 0) {
@@ -1946,6 +2064,119 @@ USER DIRECTIVE:
 ${directiveBody}`;
   }
 
+  /** An old runner may settle after Stop, delete or a new directive. It must not advance that turn. */
+  private pipelineActive(m: Mission, turn: MissionPipeline): boolean {
+    return this.store.getMission(m.id) === m && m.pipeline === turn && m.status === 'running';
+  }
+
+  private stopPipeline(m: Mission, status: 'failed' | 'aborted', detail: string): void {
+    if (!m.pipeline) return;
+    const stage = m.pipeline.stage;
+    m.status = status;
+    m.pipeline.stage = status;
+    m.pipeline.detail = detail;
+    m.updatedAt = new Date().toISOString();
+    m.reports.push({
+      id: `rep_${crypto.randomBytes(5).toString('hex')}`, missionId: m.id, createdAt: m.updatedAt,
+      author: stage === 'reviewer' ? m.pipeline.reviewerAgent : m.pipeline.workerAgent,
+      title: status === 'aborted' ? 'Конвейер остановлен' : 'Конвейер не завершён',
+      summary: detail, status: 'blocked', filesChanged: [], workersUsed: [], risks: [], nextSteps: [],
+    });
+    this.store.upsertMission(m);
+    this.emitSnapshot();
+  }
+
+  private async executePipelineTurn(m: Mission, directive: DirectiveItem, turn: MissionPipeline): Promise<void> {
+    const active = () => this.pipelineActive(m, turn);
+    const paused = () => Boolean(m.remoteSource && this.store.getSettings().remoteControl.paused);
+    const original = [directive.text, directive.attachments?.length
+      ? 'Вложения: ' + directive.attachments.map((a) => a.name).join(', ') : ''].filter(Boolean).join('\n');
+    try {
+      if (!active()) return;
+      if (paused()) return this.stopPipeline(m, 'aborted', 'Удалённые задачи приостановлены.');
+      const worker = await this.handleDelegate({
+        missionId: m.id, targetAgent: turn.workerAgent, taskTitle: 'Этап 1/3: исполнение',
+        prompt: original, reuseSession: false,
+      }, { phase: 'worker', directive, next: turn.reviewerAgent });
+      if (!active()) return;
+      if (!worker.ok) return this.stopPipeline(m, worker.aborted ? 'aborted' : 'failed', worker.error || 'Исполнитель не завершил задание.');
+
+      const diff = await this.getMissionDiff(m.id);
+      if (!active()) return;
+      if (paused()) return this.stopPipeline(m, 'aborted', 'Удалённые задачи приостановлены.');
+      turn.stage = 'reviewer';
+      this.store.upsertMission(m);
+      this.emitSnapshot();
+      const review = await this.handleDelegate({
+        missionId: m.id, targetAgent: turn.reviewerAgent, taskTitle: 'Этап 2/3: независимое ревью',
+        prompt: reviewPrompt(original, worker.output, diff), reuseSession: false,
+      }, { phase: 'reviewer', directive, previous: turn.workerAgent, next: 'duet' });
+      if (!active()) return;
+      if (!review.ok) return this.stopPipeline(m, review.aborted ? 'aborted' : 'failed', review.error || 'Рецензент не завершил проверку.');
+      if (!review.output.trim()) return this.stopPipeline(m, 'failed', 'Рецензент не вернул текстовый вердикт.');
+      const finalDiff = await this.getMissionDiff(m.id);
+      if (!active()) return;
+      const reviewWarning = finalDiff.diff !== diff.diff || finalDiff.branch !== diff.branch ||
+        finalDiff.baseBranch !== diff.baseBranch || finalDiff.changedFiles.join('\0') !== diff.changedFiles.join('\0')
+        ? 'Рабочее дерево изменилось после передачи материалов рецензенту. Сверьте новый diff перед приёмкой.' : '';
+      const now = new Date().toISOString();
+      const approval: ApprovalRequest = {
+        id: `app_${crypto.randomBytes(5).toString('hex')}`, missionId: m.id, createdAt: now,
+        author: turn.reviewerAgent, kind: 'pipeline_acceptance', title: 'Этап 3/3: приёмка через Claude Duet или в ACC',
+        description: [reviewWarning, acceptanceBody(original, worker.output, review.output, finalDiff)].filter(Boolean).join('\n\n'),
+        options: [ACCEPT, REJECT], status: 'pending',
+      };
+      m.reports.push({
+        id: `rep_${crypto.randomBytes(5).toString('hex')}`, missionId: m.id, createdAt: now,
+        author: turn.reviewerAgent, title: 'Ревью завершено: требуется решение', summary: review.output || '(нет текстового вердикта)',
+        status: 'needs_approval', filesChanged: finalDiff.changedFiles, diffSnapshot: finalDiff.diff,
+        worktreeBranch: finalDiff.branch, worktreePath: finalDiff.worktreePath,
+        workersUsed: [turn.workerAgent, turn.reviewerAgent], risks: reviewWarning ? [reviewWarning] : [],
+        nextSteps: ['Принять или отклонить результат.'],
+      });
+      m.approvals.push(approval);
+      turn.stage = 'duet_acceptance';
+      turn.approvalId = approval.id;
+      m.status = 'waiting_approval';
+      m.updatedAt = now;
+      this.store.upsertMission(m);
+      this.store.flushSync(); // commit the actionable card before any webhook or snapshot
+      this.emitSnapshot();
+      if (isOpenAcceptance(m, approval)) this.notifyPipelineAcceptance(m, approval);
+    } catch (err) {
+      if (active()) this.stopPipeline(m, 'failed', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private closeAcceptanceNotice(approvalId?: string): void {
+    if (!approvalId) return;
+    const close = this.acceptanceNotices.get(approvalId);
+    this.acceptanceNotices.delete(approvalId);
+    close?.();
+  }
+
+  private notifyPipelineAcceptance(m: Mission, approval: ApprovalRequest): void {
+    const settings = this.store.getSettings();
+    const bridge = this.dotsBridge.getStatus();
+    const canWake = settings.dotsBridge.enabled && bridge.running && settings.remoteControl.wakeDuetOnEvents;
+    const subscribed = canWake && bridge.duetSubscriptions.some((s) => s.eventName === 'app.message.created');
+    // Subscription delivery and Routine-only delivery are alternatives. An HTTP success or a
+    // reply_to_task receipt is NOT acceptance; answer_approval or the desktop card is required.
+    this.notifyIfEnabled(approval.title, 'Ожидается решение владельца. Материалы доступны в карточке приёмки.', m.id, {
+      skipDuetWake: !canWake || subscribed, event: 'approval_needed', approvalId: approval.id, status: m.status,
+      remoteSource: m.remoteSource, forceDuetWake: true,
+    });
+    if (!subscribed || !isOpenAcceptance(m, approval)) return;
+    const notice = this.dotsBridge.dispatchTask({
+      targetAgent: 'duet', from: approval.author, missionId: m.id, title: approval.title,
+      projectPath: m.projectPath, workspacePath: this.getMissionCwd(m),
+      prompt: `Приёмка ${approval.id}. Открой get_approvals(), представь материалы владельцу. Передай его явный выбор через answer_approval. Ответ на это уведомление не принимает работу.`,
+    });
+    this.acceptanceNotices.set(approval.id, notice.dismiss);
+    void notice.promise.finally(() => this.acceptanceNotices.delete(approval.id));
+    if (!isOpenAcceptance(m, approval)) this.closeAcceptanceNotice(approval.id);
+  }
+
   private async executeChiefTurn(missionId: string, directive: DirectiveItem): Promise<void> {
     const mission = this.store.getMission(missionId);
     if (!mission) return;
@@ -2192,7 +2423,9 @@ ${directiveBody}`;
     taskTitle: string;
     prompt: string;
     reuseSession?: boolean;
-  }): Promise<{ ok: boolean; agent: AgentId; output: string; error?: string; sessionId?: string }> {
+  }, step?: {
+    directive: DirectiveItem; phase: 'worker' | 'reviewer'; previous?: AgentId; next: AgentId;
+  }): Promise<{ ok: boolean; agent: AgentId; output: string; error?: string; sessionId?: string; aborted?: boolean }> {
     const mission = this.store.getMission(payload.missionId);
     if (!mission) {
       return { ok: false, agent: payload.targetAgent, output: '', error: 'Mission not found.' };
@@ -2202,7 +2435,13 @@ ${directiveBody}`;
     let target = payload.targetAgent;
     let fallbackNote = '';
 
-    if (target === mission.chiefAgent) {
+    if (mission.missionMode === 'pipeline' && !step) {
+      return { ok: false, agent: target, output: '', error: 'Pipeline roles are dispatched only by the mission controller.' };
+    }
+    if (step && ['working', 'waiting_approval'].includes(this.liveAgents[target]?.state)) {
+      return { ok: false, agent: target, output: '', error: `Агент ${target} уже занят.` };
+    }
+    if (!step && target === mission.chiefAgent) {
       return {
         ok: false,
         agent: target,
@@ -2221,7 +2460,7 @@ ${directiveBody}`;
     }
 
     // Automatic quota fallback for subordinate delegation when requested agent is >= 95% used
-    if (settings.autoQuotaFallback) {
+    if (!step && settings.autoQuotaFallback) {
       const health = this.getAgentMaxUsedPct(target);
       if (health.maxUsedPct >= 95) {
         const alt = this.findFallbackAgent([mission.chiefAgent, target], 90);
@@ -2237,7 +2476,13 @@ ${directiveBody}`;
     const runId = `run_${crypto.randomBytes(5).toString('hex')}`;
     const contextBlock = this.buildProjectContextBlock(mission.projectPath);
 
-    const workerPrompt = `You are acting as a specialist worker agent (${target} — ${settings.agents[target].role}) delegated by the Chief AI (${mission.chiefAgent}) inside Agent Command Center.
+    const workerPrompt = step ? [
+      step.phase === 'worker'
+        ? 'Выполни исходное задание как исполнитель. Не делегируй этапы и не принимай решение о приёмке.'
+        : 'Ты независимый рецензент. Проверь результат и верни вердикт; не меняй проект.',
+      `Проект: ${mission.projectPath}\nРабочая папка: ${cwd}${contextBlock}`,
+      payload.prompt + this.formatAttachmentsBlock(step.directive.attachments, target),
+    ].join('\n\n') : `You are acting as a specialist worker agent (${target} — ${settings.agents[target].role}) delegated by the Chief AI (${mission.chiefAgent}) inside Agent Command Center.
 Workspace: ${cwd}
 Task: ${payload.taskTitle}${contextBlock}
 
@@ -2271,23 +2516,22 @@ Be thorough, verify your changes when possible, and return a clear technical sum
       id: delegationMsgId,
       missionId: mission.id,
       createdAt: runLog.startedAt,
-      from: mission.chiefAgent,
-      to: target,
-      kind: 'delegation',
+      from: step ? (step.previous ?? target) : mission.chiefAgent,
+      to: step && !step.previous ? 'user' : target,
+      kind: step && !step.previous ? 'direct_reply' : 'delegation',
       title: runLog.taskTitle,
-      body: payload.prompt,
+      body: step && !step.previous ? 'Начато выполнение задания.' : payload.prompt,
       runId,
       status: 'running',
     };
     mission.messages.push(delegationMsg);
     this.store.upsertMission(mission);
 
-    let usedSet = this.workersUsedInTurn.get(mission.id);
-    if (!usedSet) {
-      usedSet = new Set<AgentId>();
-      this.workersUsedInTurn.set(mission.id, usedSet);
+    if (!step) {
+      const used = this.workersUsedInTurn.get(mission.id) ?? new Set<AgentId>();
+      used.add(target);
+      this.workersUsedInTurn.set(mission.id, used);
     }
-    usedSet.add(target);
 
     this.liveAgents[target] = {
       agent: target,
@@ -2308,24 +2552,23 @@ Be thorough, verify your changes when possible, and return a clear technical sum
       settings.agents[target].effort
     );
 
-    const result =
-      target === 'dots' || target === 'duet'
-        ? await this.runCloudAgentTurn({
+    const result = await (target === 'dots' || target === 'duet'
+        ? this.runCloudAgentTurn({
             targetAgent: target,
             missionId: mission.id,
             runId,
-            from: mission.chiefAgent,
+            from: step ? (step.previous ?? step.directive.source ?? 'user') : mission.chiefAgent,
             title: effectiveTaskTitle,
             prompt: workerPrompt,
             runLog,
           })
-        : await runCliAgent({
+        : runCliAgent({
             agent: target,
             cliStatus: this.cliStatuses[target],
             prompt: workerPrompt,
             cwd,
             isChief: false,
-            permissionPreset: this.presetFor(mission),
+            permissionPreset: step?.phase === 'reviewer' ? 'safe' : this.presetFor(mission),
             model: resolved.model,
             effort: resolved.effort,
             sessionId: existingSession,
@@ -2333,14 +2576,17 @@ Be thorough, verify your changes when possible, and return a clear technical sum
             bridgeUrl: this.bridge.url,
             bridgeToken: this.bridge.token,
             mcpScriptPath: this.mcpScriptPath,
-            attachments: mission.directives[mission.directives.length - 1]?.attachments,
+            attachments: step?.directive.attachments ?? mission.directives[mission.directives.length - 1]?.attachments,
             onSpawned: (_proc, killFn) => {
+              if (step && (mission.pipeline?.directiveId !== step.directive.id || mission.status === 'aborted')) {
+                killFn(); return;
+              }
               killHandle = killFn;
               this.registerKiller(mission.id, runId, killFn);
             },
             onSessionId: (sid) => {
               const m = this.store.getMission(mission.id);
-              if (m) {
+              if (m && (!step || m.pipeline?.directiveId === step.directive.id)) {
                 m.sessions[target] = sid;
                 runLog.sessionId = sid;
                 this.store.upsertMission(m);
@@ -2352,7 +2598,10 @@ Be thorough, verify your changes when possible, and return a clear technical sum
             onStreamLine: (line) => {
               this.pushStreamLine(mission.id, runLog, line);
             },
-          });
+          })).catch((err): RunAgentResult => ({
+            ok: false, aborted: false, exitCode: null, outputText: '', usage: {},
+            errorText: err instanceof Error ? err.message : String(err),
+          }));
 
     if (killHandle) {
       this.unregisterKiller(mission.id, runId, killHandle);
@@ -2363,11 +2612,13 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     runLog.errorText = result.errorText;
     runLog.usage = result.usage;
     runLog.sessionId = result.sessionId || runLog.sessionId;
-    runLog.status = result.aborted ? 'aborted' : result.ok ? 'completed' : 'failed';
+    const stopped = result.aborted || Boolean(step &&
+      (mission.pipeline?.directiveId !== step.directive.id || mission.status === 'aborted'));
+    runLog.status = stopped ? 'aborted' : result.ok ? 'completed' : 'failed';
 
     const freshMission = this.store.getMission(mission.id);
     if (freshMission) {
-      if (result.sessionId) {
+      if (result.sessionId && !stopped) {
         freshMission.sessions[target] = result.sessionId;
       }
       if (!freshMission.messages) freshMission.messages = [];
@@ -2384,7 +2635,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
         missionId: mission.id,
         createdAt: runLog.finishedAt,
         from: target,
-        to: freshMission.chiefAgent,
+        to: step ? step.next : freshMission.chiefAgent,
         kind: 'reply',
         title: `Ответ: ${runLog.taskTitle}`,
         body: replyBody,
@@ -2396,14 +2647,14 @@ Be thorough, verify your changes when possible, and return a clear technical sum
       this.store.upsertMission(freshMission);
     }
 
-    this.liveAgents[target] = {
-      agent: target,
-      state: result.ok || result.aborted ? 'idle' : 'error',
-    };
+    if (this.liveAgents[target]?.runId === runId) {
+      this.liveAgents[target] = { agent: target, state: result.ok || stopped ? 'idle' : 'error' };
+    }
     this.emitSnapshot();
 
     return {
-      ok: result.ok,
+      ok: result.ok && !stopped,
+      aborted: stopped,
       agent: target,
       output: result.outputText,
       error: result.errorText,
@@ -2697,7 +2948,9 @@ Be thorough, verify your changes when possible, and return a clear technical sum
   }
 
   private unregisterKiller(missionId: string, runId: string, killFn: () => void): void {
-    this.activeKillers.get(missionId)?.delete(killFn);
+    const killers = this.activeKillers.get(missionId);
+    killers?.delete(killFn);
+    if (!killers?.size) this.activeKillers.delete(missionId);
     this.runKillers.delete(runId);
   }
 

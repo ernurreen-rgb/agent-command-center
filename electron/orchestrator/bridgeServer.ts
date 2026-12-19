@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentId, ReportStatus } from './types';
+import type { AgentId, MissionMode, ReportStatus } from './types';
 
 export interface BridgeHandlers {
   onDelegate: (payload: {
@@ -54,6 +54,7 @@ export interface BridgeHandlers {
     missionId?: string;
     text: string;
     chiefAgent?: AgentId;
+    missionMode?: MissionMode;
     workspaceMode?: 'worktree' | 'direct';
     projectPath?: string;
   }) => Promise<unknown>;
@@ -237,6 +238,7 @@ export class LocalBridgeServer {
               missionId: body.missionId ? String(body.missionId) : undefined,
               text: String(body.text || ''),
               chiefAgent: body.chiefAgent as AgentId | undefined,
+              missionMode: body.missionMode as MissionMode | undefined,
               workspaceMode: body.workspaceMode as 'worktree' | 'direct' | undefined,
               projectPath: body.projectPath ? String(body.projectPath) : undefined,
             });

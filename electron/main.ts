@@ -19,7 +19,7 @@ import {
 import { OrchestratorEngine } from './orchestrator/engine';
 import { LocalPreviewServer } from './orchestrator/previewServer';
 import { isNetworkPath, isPathInside, isSafeToOpenDirectly } from './orchestrator/safeOpen';
-import type { AgentId, AppSettings, AttachmentItem, WorkspaceMode } from './orchestrator/types';
+import type { AgentId, AppSettings, AttachmentItem, MissionMode, WorkspaceMode } from './orchestrator/types';
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
@@ -310,6 +310,7 @@ function registerIpcHandlers(): void {
         title?: string;
         projectPath?: string;
         chiefAgent?: AgentId;
+        missionMode?: MissionMode;
         workspaceMode?: WorkspaceMode;
       }
     ) => {
@@ -322,7 +323,7 @@ function registerIpcHandlers(): void {
     (
       _ev,
       missionId: string,
-      patch: { title?: string; pinned?: boolean; archived?: boolean }
+      patch: { title?: string; pinned?: boolean; archived?: boolean; missionMode?: MissionMode }
     ) => {
       return engine?.updateMission(missionId, patch);
     }
@@ -340,6 +341,7 @@ function registerIpcHandlers(): void {
         missionId?: string;
         text: string;
         chiefAgent?: AgentId;
+        missionMode?: MissionMode;
         workspaceMode?: WorkspaceMode;
         projectPath?: string;
         attachments?: AttachmentItem[];

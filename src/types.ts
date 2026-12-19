@@ -1,5 +1,8 @@
 export type AgentId = 'claude' | 'codex' | 'antigravity' | 'dots' | 'duet';
 
+import type { MissionMode, MissionPipeline, PipelineRoles } from '../electron/orchestrator/types';
+export type { MissionMode, MissionPipeline, PipelineRoles, PipelineStage } from '../electron/orchestrator/types';
+
 export type WorkspaceMode = 'worktree' | 'direct';
 
 export type PermissionPreset = 'safe' | 'standard' | 'autonomous';
@@ -163,6 +166,8 @@ export interface RemoteControlSettings {
 }
 
 export interface AppSettings {
+  missionMode: MissionMode;
+  pipeline: PipelineRoles;
   projectPath: string;
   chiefAgent: AgentId;
   workspaceMode: WorkspaceMode;
@@ -230,6 +235,8 @@ export interface ReportItem {
 }
 
 export interface ApprovalRequest {
+  kind?: 'pipeline_acceptance';
+  decidedBy?: 'user' | 'duet';
   id: string;
   missionId: string;
   createdAt: string;
@@ -278,6 +285,9 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  /** Absent only on records written before mission modes were introduced. */
+  missionMode?: MissionMode;
+  pipeline?: MissionPipeline;
   id: string;
   title: string;
   projectPath: string;
@@ -469,17 +479,19 @@ export interface CommandCenterApi {
     title?: string;
     projectPath?: string;
     chiefAgent?: AgentId;
+    missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
   }) => Promise<Mission>;
   updateMission: (
     missionId: string,
-    patch: { title?: string; pinned?: boolean; archived?: boolean }
+    patch: { title?: string; pinned?: boolean; archived?: boolean; missionMode?: MissionMode }
   ) => Promise<Mission | null>;
   deleteMission: (missionId: string, cleanupWorktree?: boolean) => Promise<boolean>;
   sendDirective: (params: {
     missionId?: string;
     text: string;
     chiefAgent?: AgentId;
+    missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
     projectPath?: string;
     attachments?: AttachmentItem[];
