@@ -117,7 +117,7 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
   let n = 0,
     bytes = 0,
     reason: 'max_lines' | 'max_bytes' | 'scan_limit' | undefined;
-  for (const line of redactedLines(text, clean)) {
+  for (const line of redactedLines(text, clean, rel)) {
     if (++n < start) continue;
     if (out.length === max) {
       reason = 'max_lines';
@@ -222,7 +222,8 @@ interface WalkState {
   truncated: boolean;
   end: number;
 }
-async function* walk(root: RootRef, rel: string, state: WalkState, depth = 0): AsyncGenerator<string> {
+const unavailable = 'Path is not available for sharing.';
+async function* walk(root: RootRef, rel: string, state: WalkState, clean: Clean, depth = 0): AsyncGenerator<string> {
   if (depth > 48 || Date.now() > state.end) {
     state.truncated = true;
     return;
@@ -234,11 +235,15 @@ async function* walk(root: RootRef, rel: string, state: WalkState, depth = 0): A
       return false;
     }
     return true;
+  }).catch((error: unknown) => {
+    if (depth === 0 && rel !== '.') reject(unavailable);
+    throw error;
   });
   const children: string[] = [];
   for (const entry of entries) {
     const r = rel === '.' ? entry.name : rel + '/' + entry.name;
-    if (entry.name.includes('\\') || r.length > 2048 || skipped(r) || entry.isSymbolicLink()) continue;
+    if (entry.name.includes('\\') || r.length > 2048 || skipped(r) || !publicName(r, clean) || entry.isSymbolicLink())
+      continue;
     if (entry.isDirectory() || entry.isFile()) children.push(r);
   }
   children.sort();
@@ -250,7 +255,7 @@ async function* walk(root: RootRef, rel: string, state: WalkState, depth = 0): A
     try {
       const st = (await checkedTarget(root, r)).stat;
       if (st.isDirectory()) {
-        if (state.count < FILE_LIMITS.entries) yield* walk(root, r, state, depth + 1);
+        if (state.count < FILE_LIMITS.entries) yield* walk(root, r, state, clean, depth + 1);
         else state.truncated = true;
       } else if (isUnlinkedRegular(st)) yield r;
     } catch {
@@ -258,9 +263,10 @@ async function* walk(root: RootRef, rel: string, state: WalkState, depth = 0): A
     }
   }
 }
-function scanArgs(root: ProjectRoot, a: Args) {
+function scanArgs(a: Args, clean: Clean) {
   const base = validateRelative(a.path === undefined ? '.' : a.path),
     match = globFilter(a.glob);
+  if (!publicName(base, clean)) reject(unavailable);
   return {
     base,
     match,
@@ -269,11 +275,11 @@ function scanArgs(root: ProjectRoot, a: Args) {
   };
 }
 export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean = redactSecrets) {
-  const { base, match, state, relative } = scanArgs(root, a),
+  const { base, match, state, relative } = scanArgs(a, clean),
     max = numberArg(a.max_results, 500, 1000),
     files: string[] = [];
-  for await (const r of walk(root, base, state)) {
-    if (!publicName(r, clean) || !match(relative(r))) continue;
+  for await (const r of walk(root, base, state, clean)) {
+    if (!match(relative(r))) continue;
     if (files.length >= max) {
       state.truncated = true;
       break;
@@ -291,7 +297,7 @@ export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean 
   };
 }
 export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = redactSecrets) {
-  const { base, match, state, relative } = scanArgs(root, a),
+  const { base, match, state, relative } = scanArgs(a, clean),
     max = numberArg(a.max_results, 100, 200);
   if (typeof a.query !== 'string' || !a.query.trim() || a.query.length > 500 || /[\r\n\0]/.test(a.query))
     reject('Expected a nonempty single-line query (max 500 characters).');
@@ -304,8 +310,8 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     searched = 0,
     bytes = 0,
     output = 2;
-  outer: for await (const r of walk(root, base, state)) {
-    if (!publicName(r, clean) || !match(relative(r)) || isBinaryName(r)) continue;
+  outer: for await (const r of walk(root, base, state, clean)) {
+    if (!match(relative(r)) || isBinaryName(r)) continue;
     if (++scanned > FILE_LIMITS.searchFiles) {
       state.truncated = true;
       break;
@@ -325,7 +331,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
       continue;
     }
     let n = 0;
-    for (const line of redactedLines(text, clean)) {
+    for (const line of redactedLines(text, clean, r)) {
       n++;
       if ((n & 255) === 0 && Date.now() > state.end) {
         state.truncated = true;

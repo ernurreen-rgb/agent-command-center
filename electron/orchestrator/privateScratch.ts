@@ -54,6 +54,20 @@ export function currentUserSid(): Promise<string> {
   });
   return sid;
 }
+
+export async function windowsOwnerSid(dir: string): Promise<string> {
+  // The system PowerShell can read the owner through .NET without loading Get-Acl's module.
+  const options = toolOptions();
+  const { stdout } = await run(
+    path.win32.join(system32(), 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command',
+      '$ErrorActionPreference = "Stop"; ' +
+      '[IO.Directory]::GetAccessControl($env:ACC_ACL_PATH, ' +
+      '[Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier]).Value'],
+    { ...options, env: { ...options.env, ACC_ACL_PATH: dir } }
+  );
+  return stdout.trim();
+}
 /**
  * Whether an SDDL trustee is `user`. SDDL abbreviates the local built-in Administrator (RID 500,
  * e.g. the CI runner account) as "LA" and the local Guest (RID 501) as "LG".
@@ -122,8 +136,11 @@ async function secureDir(dir: string, kind: 'base' | 'run'): Promise<void> {
     // A folder another account created keeps its owner's implicit right to rewrite the DACL, so
     // ownership is taken too. Setting the owner, even to oneself, needs WRITE_OWNER, which the
     // full-control grant above provides; without it (a foreign folder) this fails and is refused.
-    if (kind === 'base') await run(icacls, [dir, '/setowner', `*${user}`, '/q'], toolOptions());
     if (!(await windowsOwnerOnly(icacls, dir, user))) throw new Error('Scratch ACL is not owner-only.');
+    if (await windowsOwnerSid(dir) !== user) {
+      await run(icacls, [dir, '/setowner', `*${user}`, '/q'], toolOptions());
+      if (await windowsOwnerSid(dir) !== user) throw new Error('Scratch directory is not owned by this user.');
+    }
     return;
   }
   const uid = process.getuid?.();

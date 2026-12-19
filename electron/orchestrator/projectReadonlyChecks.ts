@@ -167,13 +167,7 @@ async function gitDirs(root: ProjectRoot): Promise<{ admin: RootRef; common: Roo
     const ref = { dir: own.path, id: own.id };
     return { admin: ref, common: ref };
   }
-  const { admin, common, parent } = await linkedGitDirs(root.dir, root.approved);
-  // Same device / no mount point between the approved parent and its Git directories.
-  const [a, c] = await Promise.all(
-    [admin, common].map((p) => checkedTarget(parent, path.relative(parent, p)))
-  );
-  if (!a.stat.isDirectory() || !c.stat.isDirectory()) reject('Unsupported Git worktree.');
-  return { admin: { dir: a.path, id: a.id }, common: { dir: c.path, id: c.id } };
+  return linkedGitDirs(root, root.approved);
 }
 // Only inert metadata enters this private disposable view. Git never reads the live
 // repo's config, alternates, includes, filters or hooks. The working files are staged

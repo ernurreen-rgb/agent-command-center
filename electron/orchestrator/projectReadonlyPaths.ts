@@ -272,7 +272,7 @@ export async function checkedTarget(base: string | RootRef, rel: string): Promis
 /**
  * Lists a directory without letting it be swapped between the check and the read. The checked
  * directory is held open and must keep its identity; on Linux the entries are read through that
- * very handle (/proc/self/fd), elsewhere the path is re-verified after the listing. Callers must
+ * very handle (/proc/self/fd), elsewhere the path is re-verified before and after listing. Callers must
  * still re-verify each entry (checkedTarget) right before using it.
  */
 export async function readPinnedDir(
@@ -295,9 +295,14 @@ export async function readPinnedDir(
       const st = await fs.stat(viaHandle, { bigint: true }).catch(() => undefined);
       if (st && sameId(st, held)) source = viaHandle;
     }
+    const verifyPath = async () => {
+      if (!sameId((await checkedTarget(base, rel)).id, held)) reject(CHANGED);
+    };
     const entries: Dirent[] = [];
+    if (source === before.path) await verifyPath();
     const dir = await fs.opendir(source);
     try {
+      if (source === before.path) await verifyPath();
       for (let e = await dir.read(); e; e = await dir.read()) {
         if (!take(e)) break;
         entries.push(e);
@@ -305,8 +310,7 @@ export async function readPinnedDir(
     } finally {
       await dir.close();
     }
-    const [after, still] = await Promise.all([checkedTarget(base, rel), handle.stat({ bigint: true })]);
-    if (!sameId(after.id, held) || !sameId(still, held)) reject(CHANGED);
+    await verifyPath();
     return { ...before, entries };
   } finally {
     await handle.close();
@@ -382,8 +386,8 @@ export async function openRegular(p: string, expected?: FileId) {
   }
 }
 
-async function adminText(p: string, cap = 4096) {
-  const { file, stat } = await openRegular(p);
+async function adminText(target: Resolved, cap = 4096) {
+  const { file, stat } = await openRegular(target.path, target.id);
   try {
     if (stat.size > cap) reject('Unsupported linked Git metadata.');
     const b = Buffer.alloc(cap + 1);
@@ -395,24 +399,24 @@ async function adminText(p: string, cap = 4096) {
     await file.close();
   }
 }
-export async function linkedGitDirs(wt: string, parents: readonly string[], branch?: string) {
-  const own = path.join(wt, '.git'),
+export async function linkedGitDirs(wt: RootRef, parents: readonly (string | RootRef)[], branch?: string) {
+  const own = await checkedTarget(wt, '.git'),
     pointer = await adminText(own);
   if (!pointer.startsWith('gitdir: ')) reject('Unsupported Git worktree.');
   const hint = pointer.slice(8);
   if (!hint || /^[\\/]{2}/.test(hint) || /[\0\r\n]/.test(hint)) reject('Unsupported Git worktree.');
-  const admin = path.resolve(wt, hint),
+  const admin = path.resolve(wt.dir, hint),
     common = path.dirname(path.dirname(admin));
   const approvedParent = async () => {
     // The pointer's repository must be an approved parent's .git by identity, not only by a
     // case-insensitive spelling (a case-sensitive folder may hold "Repo" and "repo").
-    const candidates = parents.filter((g) => key(path.join(g, '.git')) === key(common));
+    const candidates = parents.filter((g) => key(path.join(typeof g === 'string' ? g : g.dir, '.git')) === key(common));
     if (!candidates.length) return undefined; // no filesystem lookup of an unrelated pointer
     const real = await localPath(common).catch(() => undefined);
     if (!real?.stat.isDirectory()) return undefined;
     for (const g of candidates) {
-      const theirs = await localPath(path.join(g, '.git')).catch(() => undefined);
-      if (theirs && sameId(theirs.id, real.id)) return { parent: g, id: real.id };
+      const theirs = await checkedTarget(g, '.git').catch(() => undefined);
+      if (theirs && sameId(theirs.id, real.id)) return { base: g, common: { dir: theirs.path, id: theirs.id } };
     }
     return undefined;
   };
@@ -423,22 +427,32 @@ export async function linkedGitDirs(wt: string, parents: readonly string[], bran
       ? await approvedParent()
       : undefined;
   if (!parent) reject('Worktree and its parent repository must both be approved.');
-  const back = await adminText(path.join(admin, 'gitdir'));
-  const comp = await adminText(path.join(admin, 'commondir'), 256);
-  if (key(path.resolve(admin, back)) !== key(own) || key(path.resolve(admin, comp)) !== key(common))
+  const adminRel = path.join('.git', path.relative(common, admin));
+  const adminTarget = await checkedTarget(parent.base, adminRel);
+  if (!adminTarget.stat.isDirectory()) reject('Unsupported Git worktree.');
+  const adminRef = { dir: adminTarget.path, id: adminTarget.id };
+  const pointerTarget = async (name: string) => {
+    const target = await checkedTarget(parent.base, path.join(adminRel, name));
+    if (!sameId((await checkedTarget(parent.base, adminRel)).id, adminRef.id) ||
+        !sameId((await checkedTarget(parent.base, '.git')).id, parent.common.id)) reject(CHANGED);
+    return target;
+  };
+  const back = await adminText(await pointerTarget('gitdir'));
+  const comp = await adminText(await pointerTarget('commondir'), 256);
+  if (key(path.resolve(admin, back)) !== key(own.path) || key(path.resolve(admin, comp)) !== key(common))
     reject('Unsupported Git worktree.');
-  const [ownId, backId, compId] = await Promise.all(
-    [own, path.resolve(admin, back), path.resolve(admin, comp)].map((p) =>
+  const [backId, compId] = await Promise.all(
+    [path.resolve(admin, back), path.resolve(admin, comp)].map((p) =>
       localPath(p).then(
         (r) => r.id,
         () => undefined
       )
     )
   );
-  if (!sameId(backId, ownId) || !sameId(compId, parent.id)) reject('Unsupported Git worktree.');
-  if (branch && (await adminText(path.join(admin, 'HEAD'))) !== 'ref: refs/heads/' + branch)
+  if (!sameId(backId, own.id) || !sameId(compId, parent.common.id)) reject('Unsupported Git worktree.');
+  if (branch && (await adminText(await pointerTarget('HEAD'))) !== 'ref: refs/heads/' + branch)
     reject('Worktree does not match the registered mission branch.');
-  return { admin, common, parent: parent.parent };
+  return { admin: adminRef, common: parent.common };
 }
 
 export interface RootMission {
@@ -609,7 +623,7 @@ export async function resolveAllowedProjectRoot(
         const [here, there] = await Promise.all([resolved(), localPath(location).catch(() => undefined)]);
         if (!here || !there || !sameId(here.id, there.id)) continue;
         try {
-          await linkedGitDirs(dir, [parent], expected.branch);
+          await linkedGitDirs({ dir: here.path, id: here.id }, [{ dir: parentReal.path, id: parentReal.id }], expected.branch);
           inherited = true;
           break;
         } catch {

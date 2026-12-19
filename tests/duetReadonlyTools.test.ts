@@ -9,6 +9,7 @@ import {
   key,
   mountBetween,
   parseMountPoints,
+  readPinnedDir,
   resolveAllowedProjectRoot,
   rootLabel,
   setMountPointsForTests,
@@ -38,7 +39,7 @@ import {
   hasLongRun,
   publicText,
   redactAssignments,
-  redactUserinfo,
+  redactUriCredentials,
   withPrivatePaths,
 } from '../electron/orchestrator/projectReadonlyText';
 import { missionWorktreeLocation } from '../electron/orchestrator/worktreeLocation';
@@ -691,18 +692,22 @@ describe('security hardening from the PR #4 review', () => {
     fs.rmSync(out);
     return text.split(/\r?\n/).find((l) => l.startsWith('D:')) ?? '';
   };
-  // Owner SID of a folder (the owner may always rewrite its DACL, whatever the DACL says).
-  const ownerOf = (p: string) =>
-    execFileSync(
+  // Owner SID of a folder (the owner may always rewrite its DACL, whatever the DACL says). Plain
+  // .NET, no module autoload: CI runners may hand Windows PowerShell a PowerShell 7 PSModulePath.
+  const ownerOf = (p: string) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, ACC_ACL_PATH: p };
+    delete env.PSModulePath;
+    return execFileSync(
       path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        '(Get-Acl -LiteralPath $env:ACC_ACL_PATH).GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
+        '[System.IO.Directory]::GetAccessControl($env:ACC_ACL_PATH, [System.Security.AccessControl.AccessControlSections]::Owner).GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
       ],
-      { encoding: 'utf8', windowsHide: true, env: { ...process.env, ACC_ACL_PATH: p } },
+      { encoding: 'utf8', windowsHide: true, env }
     ).trim();
+  };
   const within =(parent: string, child: string) => {
     const r = path.relative(parent, child);
     return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
@@ -849,12 +854,47 @@ describe('security hardening from the PR #4 review', () => {
     }
   });
 
+  it('does not open linked worktree pointers across a mount boundary', async () => {
+    setupGit();
+    const home = path.join(temp, 'home');
+    const id = 'm_0123456789ab';
+    const { managed, branch } = missionWorktreeLocation(dir, id, home);
+    fs.mkdirSync(path.dirname(managed), { recursive: true });
+    git(dir, 'worktree', 'add', '-b', branch, managed);
+    const own = path.join(managed, '.git');
+    const admin = fs.readFileSync(own, 'utf8').trim().slice('gitdir: '.length);
+    const mission = { id, projectPath: dir, worktreePath: managed, worktreeBranch: branch, workspaceMode: 'worktree' };
+    const context = { ...ctx(), homeDir: home, missions: [mission] };
+    const args = { mission_id: id, project_path: rootLabel(managed) };
+    const worktree = await resolveAllowedProjectRoot(context, args);
+    for (const [mount, pointer] of [
+      [own, own],
+      [path.join(dir, '.git'), path.join(admin, 'gitdir')],
+      [path.dirname(admin), path.join(admin, 'gitdir')],
+      [path.join(admin, 'commondir'), path.join(admin, 'commondir')],
+      [path.join(admin, 'HEAD'), path.join(admin, 'HEAD')],
+    ]) {
+      const open = vi.spyOn(fsp, 'open');
+      setMountPointsForTests([path.normalize(mount)]);
+      try {
+        await expect(resolveAllowedProjectRoot(context, args)).rejects.toThrow('not approved');
+        if (pointer !== path.join(admin, 'HEAD')) {
+          expect(await new ProjectCheckRunner().run(worktree, { check: 'git_log' })).toMatchObject({ ok: false, output: '' });
+        }
+        expect(open.mock.calls.map(([p]) => path.resolve(String(p)))).not.toContain(path.normalize(pointer));
+      } finally {
+        setMountPointsForTests(undefined);
+        open.mockRestore();
+      }
+    }
+  });
+
   it('3: builds the Git view in a per-user, owner-only directory, never in the shared %TEMP%', async () => {
     setupGit();
-    const seen: Array<{ dir: string; sddl?: string; mode?: number }> = [];
+    const seen: Array<{ dir: string; sddl?: string; owner?: string; mode?: number }> = [];
     const result = await new ProjectCheckRunner({
       onScratch(d) {
-        seen.push(win ? { dir: d, sddl: sddlOf(d) } : { dir: d, mode: fs.statSync(d).mode & 0o777 });
+        seen.push(win ? { dir: d, sddl: sddlOf(d), owner: ownerOf(d) } : { dir: d, mode: fs.statSync(d).mode & 0o777 });
       },
     }).run(root, { check: 'git_status' });
     expect(result, String(result.error)).toMatchObject({ ok: true });
@@ -868,6 +908,7 @@ describe('security hardening from the PR #4 review', () => {
       // Protected (nothing inherited from a shared parent), only this account, inherited below.
       expect(isOwnerOnlySddl(sddlOf(base), user), sddlOf(base)).toBe(true);
       expect(ownerOf(base)).toBe(user);
+      expect(seen[0].owner).toBe(user);
       expect(isOwnerOnlySddl(seen[0].sddl ?? '', user), seen[0].sddl).toBe(true);
       expect(aceSids(seen[0].sddl ?? '').every((sid) => sddlSidIs(sid, user))).toBe(true);
     } else {
@@ -973,7 +1014,7 @@ describe('security hardening from the PR #4 review', () => {
     expect(redactAssignments('auth=Pa55-x, pwd = "a b" ; "credentials":["k","v"] end')).toBe(
       'auth=[REDACTED], pwd = [REDACTED] ; "credentials":[REDACTED] end'
     );
-    expect(redactUserinfo('redis://:Pa55@cache:6379 git+https://u:Pa55@host/x https://example.com')).toBe(
+    expect(redactUriCredentials('redis://:Pa55@cache:6379 git+https://u:Pa55@host/x https://example.com')).toBe(
       'redis://[REDACTED]@cache:6379 git+https://[REDACTED]@host/x https://example.com'
     );
   });
@@ -1006,6 +1047,59 @@ describe('security hardening from the PR #4 review', () => {
     }
     await expect(readProjectFile(root, { path: 'pwd=Pa55-name.txt' })).rejects.toThrow('not available');
     await expect(readProjectFile(root, { path: 'pwd=Wrong-guess.txt' })).rejects.toThrow('not available');
+  });
+  it('gives the same scoped list and search error for unavailable and missing directories', async () => {
+    put('pwd=sample-present/inner.txt', 'ordinary needle\n');
+    put('secrets/inner.txt', 'ordinary needle\n');
+    put('public/inside.txt', 'ordinary needle\n');
+    const lstat = vi.spyOn(fsp, 'lstat');
+    try {
+      for (const scope of ['pwd=sample-present', 'pwd=sample-absent', 'secrets', 'missing']) {
+        await expect(listProjectFiles(root, { path: scope })).rejects.toThrow('Path is not available for sharing.');
+        await expect(searchProject(root, { path: scope, query: 'needle' })).rejects.toThrow('Path is not available for sharing.');
+      }
+      expect(lstat.mock.calls.map(([p]) => path.resolve(String(p)))).not.toContain(path.join(dir, 'pwd=sample-present'));
+      expect((await listProjectFiles(root, { path: 'public' })).files).toEqual(['public/inside.txt']);
+      expect((await searchProject(root, { path: 'public', query: 'needle' })).count).toBe(1);
+    } finally {
+      lstat.mockRestore();
+    }
+  });
+  it('masks whole YAML values while retaining public siblings and physical line numbers', async () => {
+    put('config.yaml', [
+      'passphrase: first fixture-private phrase, punctuation; and spaces',
+      '  fixture-private plain continuation',
+      'items:',
+      '  - "pass\\u0077ord": "fixture-private quoted',
+      '      fixture-private continuation"',
+      "  - pwd: 'fixture-private single quote '' and",
+      "      fixture-private rest'",
+      '  - password: !opaque >-',
+      '      fixture-private folded',
+      '      fixture-private body',
+      '  - {token: fixture-private flow words, label: visible}',
+      'saved: &shared fixture-private stored value',
+      'credentials: { nested: *shared }',
+      'end: visible',
+      'connection: "https://user:fixture-private\\',
+      '  suffix@example.invalid/x?token=fixture-private"',
+    ].join('\r\n'));
+    const read = await readProjectFile(root, { path: 'config.yaml' });
+    expect(read.content).not.toContain('fixture-private');
+    expect(read.content).toContain('label: visible');
+    expect((await searchProject(root, { query: 'fixture-private' })).count).toBe(0);
+    expect((await searchProject(root, { query: 'end: visible' })).matches[0].line).toBe(14);
+  });
+  it('masks URI userinfo and query credentials beyond the old authority length cap', async () => {
+    const userinfo = 'hidden-fixture%2F'.repeat(320) + "raw'@tail-fixture";
+    const token = "query-fixture%2B'".repeat(350);
+    const uri = `git+https://${userinfo}@example.invalid/path?x=1&access%5Ftoken=${token}&sig=signed-fixture`;
+    put('links.txt', uri + '\n');
+    expect(redactUriCredentials(uri)).toBe('git+https://[REDACTED]@example.invalid/path?x=1&access%5Ftoken=[REDACTED]&sig=[REDACTED]');
+    const read = await readProjectFile(root, { path: 'links.txt' });
+    expect(read.content).toContain('@example.invalid/path?x=1');
+    expect(read.content).not.toContain('fixture');
+    expect((await searchProject(root, { query: 'fixture' })).count).toBe(0);
   });
   it('4: withholds a multi-line credential value that opens in the middle of a line', async () => {
     put(
@@ -1094,6 +1188,28 @@ describe('security hardening from the PR #4 review', () => {
         expect(JSON.stringify(await listProjectFiles(root, {}))).not.toContain('outside');
       } finally {
         spy.mockRestore();
+        swapBack();
+      }
+    });
+    it.runIf(win)('rechecks the directory identity before consuming a Windows listing', async () => {
+      const openDir = fsp.opendir.bind(fsp);
+      const read = vi.fn();
+      const open = vi.spyOn(fsp, 'opendir').mockImplementation(async (p, options) => {
+        if (path.resolve(String(p)) !== sub) return openDir(p, options);
+        swapIn();
+        const listing = await openDir(p, options);
+        const readEntry = listing.read.bind(listing);
+        vi.spyOn(listing, 'read').mockImplementation((() => {
+          read();
+          return readEntry();
+        }) as typeof listing.read);
+        return listing;
+      });
+      try {
+        await expect(readPinnedDir(root, 'sub', () => true)).rejects.toThrow('Links are not shared.');
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        open.mockRestore();
         swapBack();
       }
     });

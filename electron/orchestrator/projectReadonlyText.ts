@@ -1,4 +1,5 @@
 import { stripVTControlCharacters } from 'node:util';
+import { isAlias, isNode, isScalar, parseAllDocuments, visit, type Node } from 'yaml';
 import { redactSecrets } from './driveSync';
 import { isPrivateStreamLine } from './streamPrivacy';
 import { sensitiveFieldName } from './projectReadonlyPaths';
@@ -24,7 +25,7 @@ export function publicText(raw: string, clean: Clean = redactSecrets): string {
   // The engine additionally removes known exact private roots, not arbitrary route-shaped text.
   // Every record (file lines, matches, paths, Git log subjects/decorations and status lines)
   // also loses credential-field values and URL userinfo that the shared patterns do not know.
-  return redactUserinfo(redactAssignments(clean(stripVTControlCharacters(raw)))).replace(
+  return clean(redactAssignments(redactUriCredentials(stripVTControlCharacters(raw)))).replace(
     /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
     ''
   );
@@ -48,11 +49,22 @@ export function sensitiveKey(name: string) {
 }
 const isIdent = (c: number) =>
   (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 45 || c === 46;
-const valueStop = /[\s,;(){}[\]<>"'\x60]/;
+const OPENERS = '([{',
+  CLOSERS = ')]}';
 /** A credential value that is still open at the end of the record (continues on next lines). */
 export type OpenValue = { quote: string } | { depth: number };
+// `) {` or `=> {` at the end opens a code body (a function named `auth`), not a value.
+function opensCodeBody(s: string) {
+  let e = s.length;
+  while (e > 0 && /\s/.test(s[e - 1])) e--;
+  if (s[e - 1] !== '{') return false;
+  e--;
+  while (e > 0 && /\s/.test(s[e - 1])) e--;
+  return s[e - 1] === ')' || (s[e - 1] === '>' && s[e - 2] === '=');
+}
+const valueStop = /[\s,;(){}[\]<>"'\x60]/;
 // End of a value starting at `v`: a quoted string (an unterminated one runs to the end of the
-// record and stays open), a balanced {...}/[...] group (unbalanced: to the end, open), or a token.
+// record and stays open), a balanced bracket group (unbalanced: to the end, open), or plain text.
 function valueEnd(line: string, v: number): { end: number; open?: OpenValue } {
   const c = line[v];
   if (c === '"' || c === "'" || c === '\x60') {
@@ -71,8 +83,8 @@ function valueEnd(line: string, v: number): { end: number; open?: OpenValue } {
         if (ch === '\\') i++;
         else if (ch === quote) quote = '';
       } else if (ch === '"' || ch === "'") quote = ch;
-      else if (ch === '{' || ch === '[') depth++;
-      else if ((ch === '}' || ch === ']') && --depth === 0) return { end: i + 1 };
+      else if (OPENERS.includes(ch)) depth++;
+      else if (CLOSERS.includes(ch) && --depth === 0) return { end: i + 1 };
     }
     return { end: line.length, open: { depth } };
   }
@@ -121,11 +133,78 @@ export function scanAssignments(line: string): { text: string; open?: OpenValue 
   }
   return { text: last ? out + line.slice(last) : line, open };
 }
-/** user:password@ (or a bare token@) in a URL of any scheme: postgres://, redis://, git+https://. */
-// RFC 3986 userinfo may contain apostrophes and be long (a token as password); each scan stops at
-// the next "/", so overlapping "scheme://" candidates stay linear.
-export const redactUserinfo = (s: string) =>
-  s.replace(/\b([a-z][a-z0-9+.-]{0,62}:\/\/)[^\s/?#@"\x60<>]{1,4096}@/gi, '$1[REDACTED]@');
+function sensitiveQueryKey(name: string) {
+  try {
+    name = decodeURIComponent(name.replace(/\+/g, ' '));
+  } catch {
+    // Check the raw name if decoding fails.
+  }
+  return sensitiveKey(name) || /^(?:key|sig|signature|x-amz-signature|x-goog-signature)$/i.test(name);
+}
+
+/** Redacts URI credentials before any other sanitizer can split them. */
+export const redactUriCredentials = (s: string) =>
+  s.replace(/\b([a-z][a-z0-9+.-]{0,62}:\/\/)([^\s/?#"\x60<>]*)([^\s?#"\x60<>]*)(?:\?([^\s#"\x60<>]*))?/gi,
+    (_all, scheme: string, authority: string, pathname: string, query?: string) => {
+      const at = authority.lastIndexOf('@');
+      const host = at < 0 ? authority : '[REDACTED]' + authority.slice(at);
+      const params = query?.split('&').map((param) => {
+        const eq = param.indexOf('=');
+        return eq > 0 && sensitiveQueryKey(param.slice(0, eq)) ? param.slice(0, eq + 1) + '[REDACTED]' : param;
+      });
+      return scheme + host + pathname + (params ? '?' + params.join('&') : '');
+  });
+
+/** Mask YAML values by source range, retaining physical line numbers for reads and searches. */
+function maskYaml(text: string): string | undefined {
+  try {
+    const ranges: [number, number][] = [];
+    for (const doc of parseAllDocuments(text, { prettyErrors: false })) {
+      if (doc.errors.length) return undefined;
+      const pending: Node[] = [];
+      const aliases = new Map<Node, Node>();
+      const anchors = new Map<string, Node>();
+      visit(doc, {
+        Node(_, node) {
+          if (isAlias(node)) {
+            const target = anchors.get(node.source);
+            if (target) aliases.set(node, target);
+          } else if (node.anchor) anchors.set(node.anchor, node);
+          // Escapes or line folding can assemble a credential-bearing URI inside a public key.
+          if (isScalar(node) && typeof node.value === 'string' && redactUriCredentials(node.value) !== node.value)
+            pending.push(node);
+        },
+        Pair(_, pair) {
+          if (isScalar(pair.key) && typeof pair.key.value === 'string' &&
+              sensitiveKey(pair.key.value) && isNode(pair.value)) pending.push(pair.value);
+        },
+      });
+      const masked = new Set<Node>();
+      for (const secret of pending) {
+        if (secret.range) ranges.push([secret.range[0], secret.range[1]]);
+        visit(secret, {
+          Node(_, node) {
+            if (masked.has(node)) return visit.SKIP;
+            masked.add(node);
+            const source = aliases.get(node);
+            if (source && !masked.has(source)) pending.push(source);
+          },
+        });
+      }
+    }
+    const chunks: string[] = [];
+    let end = 0;
+    for (const [start, stop] of ranges.sort(([a, b], [c, d]) => a - c || d - b)) {
+      if (start < end || start === stop) continue;
+      chunks.push(text.slice(end, start), '[REDACTED]', text.slice(start, stop).replace(/[^\r\n]/g, ''));
+      end = stop;
+    }
+    chunks.push(text.slice(end));
+    return chunks.join('');
+  } catch {
+    return undefined; // No raw fallback for malformed or excessively nested YAML.
+  }
+}
 export function clipBytes(s: string, cap: number): string {
   if (Buffer.byteLength(s) <= cap) return s;
   const raw = Buffer.from(s);
@@ -156,7 +235,7 @@ type Block =
   | { kind: 'quote'; end: string }
   | { kind: 'indent'; spaces: number }
   | { kind: 'bracket'; depth: number };
-// Net {[ minus }] outside quotes, starting from `depth`.
+// Net ([{ minus )]} outside quotes, starting from `depth`.
 function bracketDepth(text: string, depth = 0) {
   let quote = '';
   for (let i = 0; i < text.length; i++) {
@@ -165,11 +244,13 @@ function bracketDepth(text: string, depth = 0) {
       if (ch === '\\') i++;
       else if (ch === quote) quote = '';
     } else if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === '{' || ch === '[') depth++;
-    else if (ch === '}' || ch === ']') depth--;
+    else if (OPENERS.includes(ch)) depth++;
+    else if (CLOSERS.includes(ch)) depth--;
   }
   return depth;
 }
+const openBlock = (open: OpenValue): Block =>
+  'quote' in open ? { kind: 'quote', end: open.quote } : { kind: 'bracket', depth: open.depth };
 type VisibleLine = { text: string; searchable: boolean; tooLong?: boolean };
 const withheld: VisibleLine = { text: '', searchable: false };
 const marker = (text: string): VisibleLine => ({ text, searchable: false });
@@ -189,11 +270,21 @@ function unescaped(s: string, needle: string) {
   }
   return false;
 }
-export function* redactedLines(text: string, clean: Clean): Generator<VisibleLine> {
+export function* redactedLines(text: string, clean: Clean, file?: string): Generator<VisibleLine> {
+  if (file && /\.ya?ml$/i.test(file)) {
+    // Parsing runs synchronously in the Electron main process. Bound the input and fail closed.
+    const masked = text.length <= 2 * 1024 * 1024 ? maskYaml(text) : undefined;
+    if (masked === undefined) {
+      for (const _ of rawLines(text)) yield { ...marker('[OMITTED]'), tooLong: true };
+      return;
+    }
+    text = masked;
+  }
   let block: Block | undefined;
   for (const raw of rawLines(text)) {
-    const value = stripVTControlCharacters(raw).trimStart();
-    const indent = stripVTControlCharacters(raw).length - value.length;
+    const stripped = stripVTControlCharacters(raw),
+      value = stripped.trimStart();
+    const indent = stripped.length - value.length;
     if (block) {
       if (block.kind === 'indent') {
         if (!value || indent > block.spaces) {
@@ -213,7 +304,19 @@ export function* redactedLines(text: string, clean: Clean): Generator<VisibleLin
       }
     }
     const m = raw.length <= longLine ? field.exec(value) : null;
-    const credential = m && sensitiveKey(m[1]) ? m[2].trim() : undefined;
+    let credential = m && sensitiveKey(m[1]) ? m[2].trim() : undefined;
+    if (m && credential !== undefined) {
+      // `auth == x`, `auth => x`, `auth::x` and `auth://` are comparisons, arrows and paths.
+      const head = value.slice(0, value.length - m[2].length).trimEnd(),
+        sep = head[head.length - 1];
+      if ((sep === '=' && /^[=>]/.test(m[2])) || (sep === ':' && /^(?::|\/\/)/.test(m[2]))) credential = undefined;
+    }
+    // A credential value that opens inside a line (`config = { credentials: {`) continues on the
+    // following lines: withhold them until it closes, also when this line itself is omitted.
+    const continueOpen = () => {
+      const open = scanAssignments(stripped).open;
+      if (open) block = openBlock(open);
+    };
     // Only a physical delimiter line or a recognized credential field begins a block. Regex
     // source/comments mentioning these strings as examples are not parsed as private records.
     const p =
@@ -246,15 +349,23 @@ export function* redactedLines(text: string, clean: Clean): Generator<VisibleLin
         // A multi-line credentials object/array is withheld until its brackets close.
         block = { kind: 'bracket', depth: bracketDepth(credential) };
         yield marker('[REDACTED]');
+      } else if (m && credential !== undefined && !/^["'\x60{[]/.test(credential)) {
+        // A plain (unquoted) value runs to the end of the line: YAML/INI/env scalars hold spaces
+        // and commas. Unclosed brackets keep it open; otherwise more-indented lines continue it
+        // (YAML plain multi-line scalar). A code body (`auth = (req) => {`) is not withheld.
+        const depth = bracketDepth(credential);
+        if (depth > 0 && !opensCodeBody(credential)) block = { kind: 'bracket', depth };
+        else if (depth <= 0 && !/[,;]\s*$/.test(credential)) block = { kind: 'indent', spaces: indent };
+        const keep = stripped.slice(0, indent + value.length - m[2].length);
+        yield { text: publicText(keep, clean) + '[REDACTED]', searchable: true };
       } else if (raw.length > longLine) {
+        continueOpen();
         yield { ...marker('[OMITTED]'), tooLong: true };
       } else if (isPrivateStreamLine(raw) || hasLongRun(raw)) {
+        continueOpen();
         yield marker('[OMITTED]');
       } else {
-        // A credential value opened inside the line (`config = { credentials: {`) continues on
-        // the following lines: withhold them until it closes.
-        const open = scanAssignments(stripVTControlCharacters(raw)).open;
-        if (open) block = 'quote' in open ? { kind: 'quote', end: open.quote } : { kind: 'bracket', depth: open.depth };
+        continueOpen();
         yield { text: publicText(raw, clean), searchable: true };
       }
     }
