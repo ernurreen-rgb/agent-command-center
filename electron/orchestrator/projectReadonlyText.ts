@@ -5,7 +5,21 @@ import { sensitiveFieldName } from './projectReadonlyPaths';
 
 export type Clean = (s: string) => string;
 const longLine = 512 * 1024;
+// The shared secret patterns backtrack quadratically over one long identifier-like run (a 100K
+// "tokentoken..." line took ~0.7 s on the Electron main thread). Such runs are blobs, not code.
+const MAX_RUN = 1024;
+export function hasLongRun(s: string, max = MAX_RUN) {
+  let run = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 45) {
+      if (++run > max) return true;
+    } else run = 0;
+  }
+  return false;
+}
 export function publicText(raw: string, clean: Clean = redactSecrets): string {
+  if (hasLongRun(raw)) return '[OMITTED]';
   // Ordinary source (including '/mcp/duet', URL-like literals and slashes) is not a host path.
   // The engine additionally removes known exact private roots, not arbitrary route-shaped text.
   // Every record (file lines, matches, paths, Git log subjects/decorations and status lines)
@@ -35,16 +49,18 @@ export function sensitiveKey(name: string) {
 const isIdent = (c: number) =>
   (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 45 || c === 46;
 const valueStop = /[\s,;(){}[\]<>"'\x60]/;
+/** A credential value that is still open at the end of the record (continues on next lines). */
+export type OpenValue = { quote: string } | { depth: number };
 // End of a value starting at `v`: a quoted string (an unterminated one runs to the end of the
-// record), a balanced {...}/[...] group (unbalanced: to the end), or a bare token.
-function valueEnd(line: string, v: number) {
+// record and stays open), a balanced {...}/[...] group (unbalanced: to the end, open), or a token.
+function valueEnd(line: string, v: number): { end: number; open?: OpenValue } {
   const c = line[v];
   if (c === '"' || c === "'" || c === '\x60') {
     for (let i = v + 1; i < line.length; i++) {
       if (line[i] === '\\') i++;
-      else if (line[i] === c) return i + 1;
+      else if (line[i] === c) return { end: i + 1 };
     }
-    return line.length;
+    return { end: line.length, open: { quote: c } };
   }
   if (c === '{' || c === '[') {
     let depth = 0,
@@ -56,13 +72,13 @@ function valueEnd(line: string, v: number) {
         else if (ch === quote) quote = '';
       } else if (ch === '"' || ch === "'") quote = ch;
       else if (ch === '{' || ch === '[') depth++;
-      else if ((ch === '}' || ch === ']') && --depth === 0) return i + 1;
+      else if ((ch === '}' || ch === ']') && --depth === 0) return { end: i + 1 };
     }
-    return line.length;
+    return { end: line.length, open: { depth } };
   }
   let i = v;
   while (i < line.length && !valueStop.test(line[i])) i++;
-  return i;
+  return { end: i };
 }
 /**
  * Redacts the value of every credential-named field anywhere in a record: `"credentials": {...}`,
@@ -70,8 +86,13 @@ function valueEnd(line: string, v: number) {
  * backtracking over untrusted text; comparisons, arrows, '::' and '://' are not assignments.
  */
 export function redactAssignments(line: string): string {
+  return scanAssignments(line).text;
+}
+/** As redactAssignments, and reports a credential value left open at the end of the record. */
+export function scanAssignments(line: string): { text: string; open?: OpenValue } {
   let out = '',
-    last = 0;
+    last = 0,
+    open: OpenValue | undefined;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (ch !== ':' && ch !== '=') continue;
@@ -91,17 +112,20 @@ export function redactAssignments(line: string): string {
     let v = i + 1;
     while (v < line.length && (line[v] === ' ' || line[v] === '\t')) v++;
     if (v >= line.length) continue;
-    const end = valueEnd(line, v);
-    if (end === v) continue;
+    const value = valueEnd(line, v);
+    if (value.end === v) continue;
     out += line.slice(last, v) + '[REDACTED]';
-    last = end;
-    i = end - 1;
+    last = value.end;
+    open = value.open;
+    i = value.end - 1;
   }
-  return last ? out + line.slice(last) : line;
+  return { text: last ? out + line.slice(last) : line, open };
 }
 /** user:password@ (or a bare token@) in a URL of any scheme: postgres://, redis://, git+https://. */
+// RFC 3986 userinfo may contain apostrophes and be long (a token as password); each scan stops at
+// the next "/", so overlapping "scheme://" candidates stay linear.
 export const redactUserinfo = (s: string) =>
-  s.replace(/\b([a-z][a-z0-9+.-]{0,30}:\/\/)[^\s/?#@"'\x60<>]{1,512}@/gi, '$1[REDACTED]@');
+  s.replace(/\b([a-z][a-z0-9+.-]{0,62}:\/\/)[^\s/?#@"\x60<>]{1,4096}@/gi, '$1[REDACTED]@');
 export function clipBytes(s: string, cap: number): string {
   if (Buffer.byteLength(s) <= cap) return s;
   const raw = Buffer.from(s);
@@ -224,9 +248,13 @@ export function* redactedLines(text: string, clean: Clean): Generator<VisibleLin
         yield marker('[REDACTED]');
       } else if (raw.length > longLine) {
         yield { ...marker('[OMITTED]'), tooLong: true };
-      } else if (isPrivateStreamLine(raw)) {
+      } else if (isPrivateStreamLine(raw) || hasLongRun(raw)) {
         yield marker('[OMITTED]');
       } else {
+        // A credential value opened inside the line (`config = { credentials: {`) continues on
+        // the following lines: withhold them until it closes.
+        const open = scanAssignments(stripVTControlCharacters(raw)).open;
+        if (open) block = 'quote' in open ? { kind: 'quote', end: open.quote } : { kind: 'bracket', depth: open.depth };
         yield { text: publicText(raw, clean), searchable: true };
       }
     }

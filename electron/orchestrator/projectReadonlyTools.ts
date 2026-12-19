@@ -44,6 +44,11 @@ export const FILE_LIMITS = {
   searchFiles: 5000,
   time: 15_000,
 };
+/**
+ * A path is shared only if it needs no redaction: a masked name ("pwd=[REDACTED]") would still be
+ * an oracle through glob filtering, result inclusion, or a direct read of a guessed name.
+ */
+export const publicName = (rel: string, clean: Clean) => publicText(rel, clean) === rel;
 export function safeError(e: unknown) {
   return e instanceof PublicError ? e.message : 'Project data unavailable.';
 }
@@ -105,6 +110,7 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
     start = numberArg(args.start_line, 1, Number.MAX_SAFE_INTEGER),
     max = numberArg(args.max_lines, 2000, 2000);
   if (isBinaryName(rel)) reject('Binary files are not shared.');
+  if (!publicName(rel, clean)) reject('Path is not available for sharing.');
   const target = await checkedTarget(root, rel);
   const { text, size, partial } = await readBounded(target.path, target.id, FILE_LIMITS.read);
   const out: string[] = [];
@@ -267,7 +273,7 @@ export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean 
     max = numberArg(a.max_results, 500, 1000),
     files: string[] = [];
   for await (const r of walk(root, base, state)) {
-    if (!match(relative(r))) continue;
+    if (!publicName(r, clean) || !match(relative(r))) continue;
     if (files.length >= max) {
       state.truncated = true;
       break;
@@ -299,7 +305,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     bytes = 0,
     output = 2;
   outer: for await (const r of walk(root, base, state)) {
-    if (!match(relative(r)) || isBinaryName(r)) continue;
+    if (!publicName(r, clean) || !match(relative(r)) || isBinaryName(r)) continue;
     if (++scanned > FILE_LIMITS.searchFiles) {
       state.truncated = true;
       break;

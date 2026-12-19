@@ -13,6 +13,7 @@ import {
   openRegular,
   readPinnedDir,
   reject,
+  sameId,
   skipped,
   type FileId,
   type ProjectRoot,
@@ -462,6 +463,7 @@ async function gitRun(
   });
 }
 const SCRATCH_REFUSED = 'Project contains the temporary directory.';
+const SCRATCH_INSECURE = 'Private scratch directory could not be secured.';
 async function privateScratchBase(shared: readonly string[]): Promise<string> {
   const wanted = path.resolve(scratchBaseSpelling());
   if (shared.some((r) => inside(r, wanted))) reject(SCRATCH_REFUSED);
@@ -469,10 +471,31 @@ async function privateScratchBase(shared: readonly string[]): Promise<string> {
   // Link-free on a verified local volume (an 8.3 spelling of the profile is tolerated).
   const base = (await localTempDir(wanted)).path;
   if (shared.some((r) => inside(r, base))) reject(SCRATCH_REFUSED);
+  // By identity too: a shared root that is another spelling of the scratch directory or of one of
+  // its ancestors (8.3 alias, case twin, Linux bind mount) would expose the scratch data.
+  const ancestors: FileId[] = [];
+  for (let p = base; ; p = path.dirname(p)) {
+    const id = await fs.lstat(p, { bigint: true }).then(
+      (s) => ({ dev: s.dev, ino: s.ino }),
+      () => undefined
+    );
+    if (id) ancestors.push(id);
+    if (path.dirname(p) === p) break;
+  }
+  // Whatever folder the shared spelling physically reaches (links followed, 8.3 expanded) counts;
+  // localPath() would refuse such spellings outright and so must not be used to skip them. Only a
+  // root that does not exist is known to expose nothing; any other failure refuses.
+  for (const r of shared) {
+    const st = await fs.stat(r, { bigint: true }).catch((e: NodeJS.ErrnoException) => {
+      if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return undefined;
+      return reject(SCRATCH_REFUSED);
+    });
+    if (st && ancestors.some((a) => sameId(a, { dev: st.dev, ino: st.ino }))) reject(SCRATCH_REFUSED);
+  }
   try {
-    await restrictToOwner(base);
+    await restrictToOwner(base, 'base');
   } catch {
-    reject('Private scratch directory could not be secured.');
+    reject(SCRATCH_INSECURE);
   }
   return base;
 }
@@ -566,6 +589,11 @@ export class ProjectCheckRunner {
       // lives in a per-user owner-only directory, never in a possibly shared %TEMP%.
       const scratch = await privateScratchBase([root.dir, ...root.approved]);
       tmp = await fs.mkdtemp(path.join(scratch, 'git-'));
+      try {
+        await restrictToOwner(tmp, 'run'); // verified before any project data is copied in
+      } catch {
+        reject(SCRATCH_INSECURE);
+      }
       this.options.onScratch?.(tmp);
       const verifiedTemp = await localTempDir().then(
         (t) => [t.path],
@@ -593,6 +621,7 @@ export class ProjectCheckRunner {
         !path.isAbsolute(s) &&
         !path.win32.isAbsolute(s) &&
         !skipped(s) &&
+        publicText(s, clean) === s &&
         !s.split('/').some((_, i, parts) => j.hidden.has(parts.slice(0, i + 1).join('/')));
       const add = (s: string) => tail.add(publicText(s, clean));
       let verified = '';

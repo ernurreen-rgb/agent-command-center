@@ -15,7 +15,12 @@ import {
   windowsShortNamePairs,
   type ProjectRoot,
 } from '../electron/orchestrator/projectReadonlyPaths';
-import { currentUserSid, isOwnerOnlySddl, scratchBaseSpelling } from '../electron/orchestrator/privateScratch';
+import {
+  currentUserSid,
+  isOwnerOnlySddl,
+  scratchBaseSpelling,
+  sddlSidIs,
+} from '../electron/orchestrator/privateScratch';
 import {
   ProjectCheckRunner,
   readProjectFile,
@@ -29,7 +34,13 @@ import { redactSecrets } from '../electron/orchestrator/driveSync';
 import { gitCandidates } from '../electron/orchestrator/systemGit';
 import { auditArgs } from '../electron/orchestrator/projectReadonlyAudit';
 import { isAbsoluteLocalSyntax, parseWindowsVolumes } from '../electron/orchestrator/localVolume';
-import { redactAssignments, redactUserinfo, withPrivatePaths } from '../electron/orchestrator/projectReadonlyText';
+import {
+  hasLongRun,
+  publicText,
+  redactAssignments,
+  redactUserinfo,
+  withPrivatePaths,
+} from '../electron/orchestrator/projectReadonlyText';
 import { missionWorktreeLocation } from '../electron/orchestrator/worktreeLocation';
 import { appendLocalAudit, isUnlinkedRegular } from '../electron/orchestrator/localAudit';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
@@ -680,7 +691,19 @@ describe('security hardening from the PR #4 review', () => {
     fs.rmSync(out);
     return text.split(/\r?\n/).find((l) => l.startsWith('D:')) ?? '';
   };
-  const within = (parent: string, child: string) => {
+  // Owner SID of a folder (the owner may always rewrite its DACL, whatever the DACL says).
+  const ownerOf = (p: string) =>
+    execFileSync(
+      path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '(Get-Acl -LiteralPath $env:ACC_ACL_PATH).GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
+      ],
+      { encoding: 'utf8', windowsHide: true, env: { ...process.env, ACC_ACL_PATH: p } },
+    ).trim();
+  const within =(parent: string, child: string) => {
     const r = path.relative(parent, child);
     return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
   };
@@ -740,6 +763,27 @@ describe('security hardening from the PR #4 review', () => {
       fs.mkdirSync(path.join(cs, 'Proj'));
       fs.mkdirSync(path.join(cs, 'proj'));
       await expectOnlyApproved(path.join(cs, 'Proj'), path.join(cs, 'proj'));
+    }
+  );
+  it.runIf(process.platform === 'win32')(
+    '1: an inherited mission worktree must be the managed folder itself, not its case twin',
+    async () => {
+      setupGit();
+      const home = path.join(temp, 'key'),
+        twinHome = path.join(temp, '\u212Aey');
+      fs.mkdirSync(home);
+      fs.mkdirSync(twinHome);
+      const id = 'm_b123456789ab',
+        { managed, branch } = missionWorktreeLocation(dir, id, home);
+      const twin = path.join(twinHome, path.relative(home, managed));
+      expect(key(twin)).toBe(key(managed));
+      fs.mkdirSync(path.dirname(twin), { recursive: true });
+      git(dir, 'worktree', 'add', '-b', branch, twin); // a real, reciprocal worktree of the repo
+      const mission = { id, projectPath: dir, worktreePath: twin, worktreeBranch: branch, workspaceMode: 'worktree' };
+      const c = { ...ctx(), homeDir: home, missions: [mission] };
+      const chosen = await resolveAllowedProjectRoot(c, { mission_id: id }).catch(() => undefined);
+      expect(chosen?.dir).not.toBe(twin);
+      expect(chosen?.dir ?? dir).toBe(dir); // falls back to the approved parent only
     }
   );
   it.runIf(process.platform === 'win32')('1: normalizes Windows path keys before comparing', () => {
@@ -807,13 +851,13 @@ describe('security hardening from the PR #4 review', () => {
 
   it('3: builds the Git view in a per-user, owner-only directory, never in the shared %TEMP%', async () => {
     setupGit();
-    const seen: Array<{ dir: string; sids?: string[]; mode?: number }> = [];
+    const seen: Array<{ dir: string; sddl?: string; mode?: number }> = [];
     const result = await new ProjectCheckRunner({
       onScratch(d) {
-        seen.push(win ? { dir: d, sids: aceSids(sddlOf(d)) } : { dir: d, mode: fs.statSync(d).mode & 0o777 });
+        seen.push(win ? { dir: d, sddl: sddlOf(d) } : { dir: d, mode: fs.statSync(d).mode & 0o777 });
       },
     }).run(root, { check: 'git_status' });
-    expect(result).toMatchObject({ ok: true });
+    expect(result, String(result.error)).toMatchObject({ ok: true });
     expect(seen).toHaveLength(1);
     const base = fs.realpathSync.native(scratchBaseSpelling());
     expect(path.dirname(seen[0].dir)).toBe(base);
@@ -821,9 +865,11 @@ describe('security hardening from the PR #4 review', () => {
     expect(fs.existsSync(seen[0].dir)).toBe(false); // removed after the run
     if (win) {
       const user = await currentUserSid();
-      expect(isOwnerOnlySddl(sddlOf(base), user)).toBe(true); // protected: nothing inherited
-      expect(seen[0].sids?.length).toBeGreaterThan(0);
-      expect(new Set(seen[0].sids)).toEqual(new Set([user]));
+      // Protected (nothing inherited from a shared parent), only this account, inherited below.
+      expect(isOwnerOnlySddl(sddlOf(base), user), sddlOf(base)).toBe(true);
+      expect(ownerOf(base)).toBe(user);
+      expect(isOwnerOnlySddl(seen[0].sddl ?? '', user), seen[0].sddl).toBe(true);
+      expect(aceSids(seen[0].sddl ?? '').every((sid) => sddlSidIs(sid, user))).toBe(true);
     } else {
       expect(fs.statSync(base).mode & 0o777).toBe(0o700);
       expect(seen[0].mode).toBe(0o700);
@@ -843,10 +889,12 @@ describe('security hardening from the PR #4 review', () => {
           windowsHide: true,
         });
       else fs.chmodSync(base, 0o755);
-      expect(await new ProjectCheckRunner().run(root, { check: 'git_log' })).toMatchObject({ ok: true });
+      const tightened = await new ProjectCheckRunner().run(root, { check: 'git_log' });
+      expect(tightened, String(tightened.error)).toMatchObject({ ok: true });
       if (win) {
         const sddl = sddlOf(base);
-        expect(isOwnerOnlySddl(sddl, await currentUserSid())).toBe(true);
+        expect(isOwnerOnlySddl(sddl, await currentUserSid()), sddl).toBe(true);
+        expect(ownerOf(base)).toBe(await currentUserSid());
         expect(sddl).not.toContain('S-1-1-0');
         expect(sddl).not.toContain(';WD)');
       } else expect(fs.statSync(base).mode & 0o777).toBe(0o700);
@@ -859,6 +907,31 @@ describe('security hardening from the PR #4 review', () => {
       vi.unstubAllEnvs();
     }
   });
+  it.runIf(process.platform === 'win32')(
+    '3: refuses a shared root that is another spelling (8.3 alias) of the scratch directory',
+    async (t) => {
+      setupGit();
+      const local = path.join(temp, 'PerUserLongNameDirectory');
+      fs.mkdirSync(local);
+      const short = execFileSync('cmd.exe', ['/d', '/s', '/c', `"for %I in ("${local}") do @echo %~sI"`], {
+        encoding: 'utf8',
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+      }).trim();
+      if (short.toLowerCase() === local.toLowerCase()) t.skip(); // 8.3 names disabled on this volume
+      vi.stubEnv('LOCALAPPDATA', local);
+      try {
+        // Lexically different, physically the same folder that holds the scratch view.
+        const aliased = { ...root, approved: [...root.approved, short] };
+        expect(await new ProjectCheckRunner().run(aliased, { check: 'git_log' })).toMatchObject({
+          ok: false,
+          error: 'Project contains the temporary directory.',
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+  );
 
   it('4: redacts credential fields and URL userinfo in reads and matches without mangling code', async () => {
     const secrets = ['Pa55-quoted', 'Pa55-inline', 'Pa55-nested', 'Pa55-url', 'Pa55-pwd', 'Pa55-auth', 'Pa55-block'];
@@ -912,13 +985,56 @@ describe('security hardening from the PR #4 review', () => {
     put('untracked.txt', 'x');
     const log = await new ProjectCheckRunner().run(root, { check: 'git_log' }),
       status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
-    expect(log).toMatchObject({ ok: true });
-    expect(status).toMatchObject({ ok: true });
+    expect(log, String(log.error)).toMatchObject({ ok: true });
+    expect(status, String(status.error)).toMatchObject({ ok: true });
     for (const out of [log.output, status.output]) expect(out).not.toContain('Pa55');
     expect(log.output).toContain('rotate credentials=[REDACTED] pwd: [REDACTED] via postgres://[REDACTED]@db');
     expect(log.output).toContain('fixture [REDACTED]');
-    expect(status.output).toContain('?? pwd=[REDACTED]');
+    expect(status.output).not.toContain('pwd=');
     expect(status.output).toContain('?? untracked.txt');
+  });
+  it('4: never shares a file whose name needs redaction (no glob, inclusion or read oracle)', async () => {
+    put('pwd=Pa55-name.txt', 'ordinary needle\n');
+    put('dir-token=Pa55-dir/inner.txt', 'ordinary needle\n');
+    put('plain.txt', 'ordinary needle\n');
+    for (const glob of [undefined, 'pwd=P*', 'pwd=Q*', '**/inner.txt']) {
+      const args = glob === undefined ? {} : { glob };
+      expect((await listProjectFiles(root, args)).files).toEqual(glob === undefined ? ['plain.txt'] : []);
+      expect((await searchProject(root, { ...args, query: 'needle' })).matches.map((m) => m.path)).toEqual(
+        glob === undefined ? ['plain.txt'] : []
+      );
+    }
+    await expect(readProjectFile(root, { path: 'pwd=Pa55-name.txt' })).rejects.toThrow('not available');
+    await expect(readProjectFile(root, { path: 'pwd=Wrong-guess.txt' })).rejects.toThrow('not available');
+  });
+  it('4: withholds a multi-line credential value that opens in the middle of a line', async () => {
+    put(
+      'src/config.ts',
+      [
+        'export const config = { region: "eu", credentials: {',
+        '    "client_id": "Pa55-inline-block",',
+        '    "client_email": "svc@example.invalid"',
+        '  },',
+        '  retries: 3 };',
+        "const msg = { pwd: 'Pa55-open-quote",
+        "Pa55-continued' };",
+        'const after = 1;',
+      ].join('\n')
+    );
+    const read = await readProjectFile(root, { path: 'src/config.ts' });
+    expect(read.content).not.toMatch(/Pa55|client_id|svc@/);
+    expect(read.content).toContain('credentials: [REDACTED]');
+    expect(read.content).toContain('const after = 1;');
+    expect(read.lines_returned).toBe(8);
+    expect((await searchProject(root, { query: 'client' })).count).toBe(0);
+  });
+  it('4: omits blob-like runs that would stall the shared redaction patterns', () => {
+    const started = Date.now();
+    expect(publicText('token'.repeat(20_000))).toBe('[OMITTED]');
+    expect(publicText('const id = "' + 'a'.repeat(1000) + '";')).toContain('a'.repeat(1000));
+    expect(hasLongRun('x'.repeat(1025))).toBe(true);
+    expect(hasLongRun(('x'.repeat(1000) + ' ').repeat(100))).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   describe('5: no swap between check and use', () => {
@@ -1013,9 +1129,13 @@ describe('security hardening from the PR #4 review', () => {
       }
       spy = before('opendir', sub, 'in-and-back');
       try {
-        const listed = await listProjectFiles(root, {});
-        const found = await searchProject(root, { query: 'needle' });
-        expect(JSON.stringify([listed, found])).not.toContain('outside');
+        expect(JSON.stringify(await listProjectFiles(root, {}))).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+      }
+      spy = before('opendir', sub, 'in-and-back');
+      try {
+        expect(JSON.stringify(await searchProject(root, { query: 'needle' }))).not.toContain('outside');
       } finally {
         spy.mockRestore();
       }

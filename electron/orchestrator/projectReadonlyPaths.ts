@@ -225,16 +225,14 @@ export function mountBetween(root: string, target: string, points: readonly stri
   return points.some((m) => key(m) !== key(root) && inside(root, m) && inside(m, target));
 }
 let mountOverride: readonly string[] | undefined;
-let mountCache: { until: number; points: string[] } | undefined;
 /** Test seam: pretend these are mount points (on any platform); undefined restores the OS view. */
 export function setMountPointsForTests(points?: readonly string[]) {
   mountOverride = points;
-  mountCache = undefined;
 }
+// Read fresh for every resolution (no cache window in which a new bind mount goes unseen).
 async function mountPoints(): Promise<readonly string[]> {
   if (mountOverride) return mountOverride;
   if (process.platform !== 'linux') return []; // Windows/macOS mounts change the device or realpath
-  if (mountCache && Date.now() < mountCache.until) return mountCache.points;
   let text: string;
   try {
     text = await fs.readFile('/proc/self/mountinfo', 'utf8');
@@ -242,9 +240,7 @@ async function mountPoints(): Promise<readonly string[]> {
     reject('The local mount table could not be verified.');
   }
   if (text.length > 4 * 1024 * 1024) reject('The local mount table could not be verified.');
-  const points = parseMountPoints(text);
-  mountCache = { until: Date.now() + 2000, points };
-  return points;
+  return parseMountPoints(text);
 }
 
 /**
@@ -608,6 +604,10 @@ export async function resolveAllowedProjectRoot(
           row.worktreeBranch !== expected.branch
         )
           continue;
+        // The registered folder must be the managed location itself, not a case twin of it.
+        const location = key(dir) === key(expected.managed) ? expected.managed : expected.legacy;
+        const [here, there] = await Promise.all([resolved(), localPath(location).catch(() => undefined)]);
+        if (!here || !there || !sameId(here.id, there.id)) continue;
         try {
           await linkedGitDirs(dir, [parent], expected.branch);
           inherited = true;

@@ -54,7 +54,17 @@ export function currentUserSid(): Promise<string> {
   });
   return sid;
 }
-/** A protected DACL ("D:P...") whose every entry names only `owner`, with full access for it. */
+/**
+ * Whether an SDDL trustee is `user`. SDDL abbreviates the local built-in Administrator (RID 500,
+ * e.g. the CI runner account) as "LA" and the local Guest (RID 501) as "LG".
+ */
+export function sddlSidIs(trustee: string, user: string) {
+  return trustee === user || (trustee === 'LA' && /-500$/.test(user)) || (trustee === 'LG' && /-501$/.test(user));
+}
+/**
+ * A protected DACL ("D:P...") whose every entry names only `owner`, with full access for it that
+ * containers and files beneath inherit (OI+CI), so nothing else is granted anywhere below.
+ */
 export function isOwnerOnlySddl(sddl: string, owner: string): boolean {
   const m = /^D:([A-Z]*)((?:\([^()]*\))+)$/.exec(sddl.trim());
   if (!m || !m[1].includes('P')) return false;
@@ -63,8 +73,15 @@ export function isOwnerOnlySddl(sddl: string, owner: string): boolean {
     .split(')(')
     .map((ace) => ace.split(';'));
   return (
-    aces.every((f) => f.length === 6 && (f[0] === 'A' || f[0] === 'D') && f[5] === owner) &&
-    aces.some((f) => f[0] === 'A' && (f[2] === 'FA' || f[2].toLowerCase() === '0x1f01ff'))
+    aces.every((f) => f.length === 6 && (f[0] === 'A' || f[0] === 'D') && sddlSidIs(f[5], owner)) &&
+    aces.some(
+      (f) =>
+        f[0] === 'A' &&
+        !f[1].includes('IO') &&
+        f[1].includes('OI') &&
+        f[1].includes('CI') &&
+        (f[2] === 'FA' || f[2].toLowerCase() === '0x1f01ff')
+    )
   );
 }
 async function windowsOwnerOnly(icacls: string, dir: string, user: string) {
@@ -80,23 +97,32 @@ async function windowsOwnerOnly(icacls: string, dir: string, user: string) {
 }
 let securing: Promise<unknown> = Promise.resolve();
 /**
- * Verifies owner-only access (Windows protected DACL naming only this user / POSIX 0700 and this
- * uid) and repairs it when it is broader. Serialized: concurrent checks share the base directory.
+ * Makes `dir` private to the current account and verifies it: on Windows this user owns it and
+ * its protected DACL names only this user (a pre-created folder is taken over, or the check
+ * fails); on POSIX it is owned by this uid with mode 0700. `base` keeps an already private ACL
+ * (concurrent checks share it); `run` (a fresh per-run directory) is always set explicitly.
+ * Serialized, so concurrent checks never interleave ACL changes.
  */
-export function restrictToOwner(dir: string): Promise<void> {
-  const next = securing.then(() => secureDir(dir));
+export function restrictToOwner(dir: string, kind: 'base' | 'run' = 'base'): Promise<void> {
+  const next = securing.then(() => secureDir(dir, kind));
   securing = next.catch(() => undefined);
   return next;
 }
-async function secureDir(dir: string): Promise<void> {
+async function secureDir(dir: string, kind: 'base' | 'run'): Promise<void> {
   if (process.platform === 'win32') {
     const user = await currentUserSid();
     const icacls = path.win32.join(system32(), 'icacls.exe');
-    if (await windowsOwnerOnly(icacls, dir, user)) return;
     // Drop explicit entries (/reset), then every inherited one (e.g. Authenticated Users on a
-    // shared drive), and grant only the owner, inherited by each per-run directory.
-    await run(icacls, [dir, '/reset', '/q'], toolOptions());
-    await run(icacls, [dir, '/inheritance:r', '/grant:r', `*${user}:(OI)(CI)F`, '/q'], toolOptions());
+    // shared drive), and grant only this account, inherited by everything created beneath.
+    // Rewriting the DACL needs WRITE_DAC, which only the owner (or a full-control grant) has.
+    if (kind === 'run' || !(await windowsOwnerOnly(icacls, dir, user))) {
+      if (kind === 'base') await run(icacls, [dir, '/reset', '/q'], toolOptions());
+      await run(icacls, [dir, '/inheritance:r', '/grant:r', `*${user}:(OI)(CI)F`, '/q'], toolOptions());
+    }
+    // A folder another account created keeps its owner's implicit right to rewrite the DACL, so
+    // ownership is taken too. Setting the owner, even to oneself, needs WRITE_OWNER, which the
+    // full-control grant above provides; without it (a foreign folder) this fails and is refused.
+    if (kind === 'base') await run(icacls, [dir, '/setowner', `*${user}`, '/q'], toolOptions());
     if (!(await windowsOwnerOnly(icacls, dir, user))) throw new Error('Scratch ACL is not owner-only.');
     return;
   }
