@@ -328,8 +328,15 @@ export async function resolveAllowedProjectRoot(
   const normalized = (p: unknown) => (literalAbs(p) ? path.resolve(p) : undefined);
   const privateTrees = (ctx.privateTrees ?? []).filter(literalAbs).map((p) => path.resolve(p));
   const privateWorktreeHome = path.join(home, '.agent-command-center');
+  // Both the raw and the verified (8.3-expanded) spelling of the OS temp directory.
+  const tempDirs = [path.resolve(os.tmpdir())];
+  const verifiedTemp = await localTempDir().then(
+    (t) => t.path,
+    () => undefined
+  );
+  if (verifiedTemp) tempDirs.push(verifiedTemp);
   const safeRoot = (p: string, managed = false) => {
-    if (inside(p, home) || inside(p, path.resolve(os.tmpdir()))) return false;
+    if (inside(p, home) || tempDirs.some((t) => inside(p, t))) return false;
     if (privateTrees.some((s) => inside(p, s) || inside(s, p))) return false;
     if (
       (!managed && (inside(p, privateWorktreeHome) || inside(privateWorktreeHome, p))) ||

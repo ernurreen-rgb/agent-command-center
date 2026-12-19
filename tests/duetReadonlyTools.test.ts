@@ -71,7 +71,7 @@ const ctx = () => ({
 // CI runners). Place fixtures in the first base the real policy accepts instead of relying on
 // the developer's TEMP setting; the policy itself is never relaxed for tests.
 let fixtureBase = '',
-  createdFixtureBase = false;
+  createdBase: string | undefined;
 const removeIfEmpty = (p: string) => {
   try {
     fs.rmdirSync(p); // never recursive: a concurrent run may be using the same base
@@ -96,22 +96,27 @@ beforeAll(async () => {
         fs.mkdirSync(base);
         created = true;
       }
-      probe = fs.mkdtempSync(path.join(fs.realpathSync.native(base), 'acc-probe-'));
+      // The accepted probe stays as this run's own suite directory, so a concurrent run sharing
+      // the base never sees it empty.
+      probe = fs.mkdtempSync(path.join(fs.realpathSync.native(base), 'acc-suite-'));
       await resolveAllowedProjectRoot({ projectPath: probe, approvedRoots: [probe], missions: [] }, {});
-      fixtureBase = fs.realpathSync.native(base);
-      createdFixtureBase = created;
+      fixtureBase = probe;
+      if (created) createdBase = base;
       return;
     } catch {
       /* try the next candidate */
     } finally {
-      if (probe) fs.rmSync(probe, { recursive: true, force: true });
-      if (created && base && !fixtureBase) removeIfEmpty(base);
+      if (!fixtureBase) {
+        if (probe) fs.rmSync(probe, { recursive: true, force: true });
+        if (created && base) removeIfEmpty(base);
+      }
     }
   }
   throw new Error('No fixture directory is accepted by the project root policy.');
 });
 afterAll(() => {
-  if (createdFixtureBase) removeIfEmpty(fixtureBase);
+  if (fixtureBase) fs.rmSync(fixtureBase, { recursive: true, force: true, maxRetries: 3 });
+  if (createdBase) removeIfEmpty(createdBase);
 });
 beforeEach(async () => {
   temp = fs.mkdtempSync(path.join(fixtureBase, 'acc-readonly-'));
@@ -624,6 +629,23 @@ describe('read-only Git checks', () => {
       expect(await withTemp(short)).toMatchObject({ ok: true, check: 'git_status', exit_code: 0 });
       expect(await withTemp(junction)).toMatchObject({ ok: false, error: 'Links are not shared.' });
       expect(fs.readdirSync(long)).toEqual([]);
+      // The expanded spelling counts for every shared root: no scratch view inside another
+      // approved project, and no approval of a directory that contains %TEMP%.
+      const sharesLong = { ...root, approved: [...root.approved, long] },
+        approvesLong = { projectPath: long, approvedRoots: [long], missions: [] };
+      fs.mkdirSync(path.join(long, 'tmp'));
+      vi.stubEnv('TEMP', path.join(short, 'tmp'));
+      vi.stubEnv('TMP', path.join(short, 'tmp'));
+      try {
+        expect(await new ProjectCheckRunner().run(sharesLong, { check: 'git_log' })).toMatchObject({
+          ok: false,
+          error: 'Project contains the temporary directory.',
+        });
+        await expect(resolveAllowedProjectRoot(approvesLong, {})).rejects.toThrow('approved');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect((await resolveAllowedProjectRoot(approvesLong, {})).dir).toBe(long);
     }
   );
   it('caps output while streaming, drops old complete records and preserves the tail', async () => {

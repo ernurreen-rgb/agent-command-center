@@ -503,7 +503,9 @@ export class ProjectCheckRunner {
     const tail = new RecordTail(this.options.tailBytes);
     try {
       const localTemp = (await localTempDir()).path;
-      if (inside(root.dir, localTemp)) reject('Project contains the temporary directory.');
+      // Scratch data must never be reachable through any shared root, not only this one.
+      if ([root.dir, ...root.approved].some((r) => inside(r, localTemp)))
+        reject('Project contains the temporary directory.');
       tmp = await fs.mkdtemp(path.join(localTemp, 'acc-ro-git-'));
       const exe = await systemGit(root, [localTemp]);
       const view = await snapshotData(root, tmp, j, check !== 'git_log'),
