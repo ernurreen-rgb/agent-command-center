@@ -36,7 +36,7 @@ describe('CLI stream log parser and CLI-style formatter', () => {
     expect(JSON.stringify(blocks)).not.toContain('Checking the PPTX builder imports');
     expect(blocks.texts).toEqual(['Next: checking exact site settings.']);
     expect(blocks.tools[0]).toBe(
-      '[tool:Bash] Search author and topics in pptx modules — git status'
+      '[tool:Bash] git status'
     );
     expect(blocks.tools[1]).toBe('[tool:Read] …/lib/pptx/task-deck.ts');
   });
@@ -59,6 +59,10 @@ describe('CLI stream log parser and CLI-style formatter', () => {
         task_title: 'Security review',
       })
     ).toBe('[tool:Delegate] → codex: Security review');
+  });
+
+  it('shows public progress as activity, not as a thought', () => {
+    expect(parseStreamLine('[progress] Checking files')).toMatchObject({ kind: 'system', text: 'Checking files' });
   });
 
   it('filters out thinking_tokens, tool_result, and Codex raw JSON noise while prettifying legacy lines', () => {

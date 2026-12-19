@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -67,7 +68,10 @@ describe('live public run logs', () => {
       let settle!: (r: runners.RunAgentResult) => void;
       vi.spyOn(runners, 'runCliAgent').mockImplementation(async (o) => {
         o.onSessionId?.('fixture-session');
-        o.onStreamLine('[tool:Read] ' + secret);
+        o.onStreamLine('[tool:Read] config/settings.ts (' + secret + ')');
+        o.onStreamLine('[progress] Checking the fixture ' + secret);
+        o.onStreamLine('[stderr] Error: credential refused ' + secret);
+        o.onStreamLine('[thought] private-fixture-marker');
         // An unrecognized diagnostic is omitted, not interpreted as output.
         o.onStreamLine('[debug] diagnostic-only');
         for (let i = 0; i < 1502; i++) o.onStreamLine('[say] progress ' + i + ' ' + secret);
@@ -92,8 +96,13 @@ describe('live public run logs', () => {
         is_chief: mode === 'chief',
       });
       expect(lines[1].session_id).toBe('fixture-session');
-      expect(lines[2].kind).toBe('tool_call');
-      expect(lines.at(-1).seq).toBe(1503);
+      expect(lines.slice(2, 5)).toMatchObject([
+        { kind: 'tool_call', text: '[tool:Read] config/settings.ts ([REDACTED])' },
+        { kind: 'output', text: '[progress] Checking the fixture [REDACTED]' },
+        { kind: 'stderr', text: '[stderr] Error: credential refused [REDACTED]' },
+      ]);
+      expect(lines.at(-1).seq).toBe(1505);
+      expect(JSON.stringify(lines)).not.toContain('private-fixture-marker');
       expect(run.streamLines.length).toBe(1500);
       expect(JSON.stringify(lines)).not.toContain('diagnostic-only');
       settle(result);
@@ -104,12 +113,28 @@ describe('live public run logs', () => {
         type: 'run_finished',
         status: 'completed',
         output: 'finished [REDACTED]',
-        total_events: 1503,
+        total_events: 1505,
         usage: { totalTokens: 7 },
       });
       for (const x of lines) expect(Date.parse(x.timestamp)).toBeGreaterThan(0);
     }
   );
+  it('never calls mkdir on existing ancestors (Windows restricted-ancestor fixture)', async () => {
+    fs.mkdirSync(root, { recursive: true });
+    const mkdir = fsp.mkdir.bind(fsp);
+    const spy = vi.spyOn(fsp, 'mkdir').mockImplementation(async (...args: Parameters<typeof mkdir>) => {
+      if (fs.existsSync(args[0])) throw Object.assign(new Error('ancestor already exists, access denied'), { code: 'EACCES' });
+      return mkdir(...args);
+    });
+    const log = new RunLogger();
+    log.configure({ rootPath: tmp });
+    log.start({ id: 'run_fixture', missionId: 'm_fixture', agent: 'codex', startedAt: new Date().toISOString() } as AgentRunLog, 'fixture');
+    await log.shutdown();
+    expect(spy.mock.calls.map(c => c[0])).toEqual([path.join(root, 'm_fixture')]);
+    expect(log.lastError).toBeUndefined();
+    expect(rows('m_fixture', 'run_fixture').map(r => r.type)).toEqual(['run_started', 'run_finished']);
+  });
+
   it('logs a rejected delegate and a redacted error without failing the engine', async () => {
     const m = e.createMission({
       title: 'example',

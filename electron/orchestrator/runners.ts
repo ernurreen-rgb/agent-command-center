@@ -12,6 +12,8 @@ import type {
   UsageMetrics,
 } from './types';
 import { parseClaudeRateLimitEvent, resolveNodeExe } from './cliDetect';
+import { redactSecrets } from './driveSync';
+import { cliPlainTextGate, clipVisible, publicCliText, type CleanText } from './streamPrivacy';
 
 export interface RunAgentOptions {
   agent: AgentId;
@@ -29,6 +31,7 @@ export interface RunAgentOptions {
   mcpScriptPath: string;
   attachments?: AttachmentItem[];
   onStreamLine: (line: string) => void;
+  redactPublicText?: CleanText;
   onSessionId?: (sessionId: string) => void;
   onQuotaUpdate?: (quotas: QuotaBucket[]) => void;
   onSpawned?: (proc: ChildProcess, killFn: () => void) => void;
@@ -89,202 +92,110 @@ function stripShellWrapper(cmd: string): string {
   return s.replace(/\s+/g, ' ').trim();
 }
 
-function shortenPathForLog(raw: string): string {
-  const clean = raw.trim().replace(/^["']|["']$/g, '').replace(/\\/g, '/');
-  const parts = clean.split('/').filter(Boolean);
-  if (parts.length <= 3) return clean;
-  return `…/${parts.slice(-3).join('/')}`;
+const knownCommands = new Set([
+  'git status', 'git status --short', 'git diff', 'git diff --stat', 'git diff --check',
+  'git log', 'npm test', 'npm run typecheck', 'npm run build',
+]);
+const agentIds = new Set(['claude', 'codex', 'antigravity', 'dots', 'duet']);
+
+function describeCommand(value: unknown): string {
+  if (typeof value !== 'string') return 'выполнение команды';
+  const command = stripShellWrapper(value);
+  if (knownCommands.has(command)) return command;
+  const program = /^(git|npm|npx|node|python3?|pnpm|yarn|cargo|dotnet|go|mvn|gradle|pytest)(?:\s|$)/i.exec(command)?.[1];
+  return program ? program.toLowerCase() + ' (аргументы скрыты)' : 'выполнение команды';
 }
 
-export function formatToolStep(rawName: string, rawInput: unknown): string {
-  const inp =
-    rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
-      ? (rawInput as Record<string, unknown>)
-      : {};
-  const name = rawName.trim();
-  const lower = name.toLowerCase();
+function shortenPathForLog(raw: unknown, clean: CleanText): string {
+  if (typeof raw !== 'string' || /[\r\n{}]/.test(raw) || /^\w+:\/\//.test(raw)) return '';
+  const s = publicCliText(raw, clean).replace(/^["']|["']$/g, '').replace(/\\/g, '/');
+  const parts = s.split('/').filter(Boolean);
+  return clipVisible(parts.length <= 3 ? s : '…/' + parts.slice(-3).join('/'), 160);
+}
 
-  // ACC orchestration MCP tools
-  if (lower.endsWith('delegate_to_agent')) {
-    const agent = String(inp.target_agent ?? inp.targetAgent ?? '').trim();
-    const title = String(inp.task_title ?? inp.taskTitle ?? '').trim();
-    return `[tool:Delegate] → ${agent || 'agent'}${title ? `: ${title.slice(0, 120)}` : ''}`;
+const asRecord = (v: unknown): Record<string, unknown> =>
+  v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
+
+function toolName(raw: string, clean: CleanText): string {
+  const name = clean(raw.trim()).replace(/^mcp__/, '').replace(/__/g, '.');
+  return /^[\w.-]{1,100}$/.test(name) ? name : 'tool';
+}
+
+export function formatToolStep(rawName: string, rawInput: unknown, clean: CleanText = redactSecrets): string {
+  const inp = asRecord(rawInput);
+  const name = rawName.trim().toLowerCase().replace(/^mcp__command_center__/, '');
+  const label = (v: unknown, n = 140) => clipVisible(publicCliText(v, clean).replace(/\s+/g, ' '), n);
+  const id = (v: unknown) => typeof v === 'string' && agentIds.has(v) ? v : '';
+  const p = (v: unknown) => shortenPathForLog(v, clean);
+  if (name === 'delegate_to_agent') {
+    const title = label(inp.task_title ?? inp.taskTitle, 120);
+    return '[tool:Delegate] → ' + (id(inp.target_agent ?? inp.targetAgent) || 'agent') + (title ? ': ' + title : '');
   }
-  if (lower.endsWith('delegate_parallel')) {
+  if (name === 'delegate_parallel') {
     const tasks = Array.isArray(inp.tasks) ? inp.tasks : [];
-    const agents = tasks
-      .map((t) =>
-        t && typeof t === 'object'
-          ? String((t as Record<string, unknown>).target_agent ?? (t as Record<string, unknown>).targetAgent ?? '')
-          : ''
-      )
-      .filter(Boolean);
-    return `[tool:Delegate] параллельно (${agents.join(', ') || tasks.length})`;
+    const targets = tasks.map(v => id(asRecord(v).target_agent ?? asRecord(v).targetAgent)).filter(Boolean);
+    return '[tool:Delegate] параллельно (' + ([...new Set(targets)].join(', ') || tasks.length) + ')';
   }
-  if (lower.endsWith('send_report')) {
-    const title = String(inp.title ?? '').trim();
-    return `[tool:Report] ${title ? title.slice(0, 140) : 'Отправка отчёта'}`;
+  if (name === 'send_report') return '[tool:Report] ' + (label(inp.title) || 'Отправка отчёта');
+  if (name === 'request_approval') return '[tool:Approval] ' + (label(inp.title) || 'Запрос подтверждения');
+  if (name === 'get_project_diff') return '[tool:Diff] Проверка git diff';
+  if (name === 'get_team_status') return '[tool:Team] Проверка статуса команды';
+  if (name === 'open_in_browser') return '[tool:Preview] ' + (p(inp.target) || 'открытие страницы');
+  if (['bash','powershell','run_command','shell','exec'].includes(name))
+    return '[tool:Bash] ' + describeCommand(inp.command ?? inp.CommandLine ?? inp.cmd);
+  if (['read','read_file','view_file','view_file_outline','view_code_item'].includes(name))
+    return '[tool:Read] ' + (p(inp.file_path ?? inp.path ?? inp.Path ?? inp.AbsolutePath) || 'чтение файла');
+  if (['edit','multiedit','write','notebookedit','edit_file','write_file','write_to_file',
+    'replace_file_content','multi_replace_file_content'].includes(name))
+    return '[tool:Edit] ' + (p(inp.file_path ?? inp.path ?? inp.Path ?? inp.TargetFile) || 'правка файла');
+  if (['grep','glob','grep_search','find_by_name','search_files','list_dir','toolsearch'].includes(name)) {
+    const dir = p(inp.path ?? inp.SearchPath ?? inp.DirectoryPath);
+    return '[tool:Search] ' + (dir ? 'в ' + dir : 'поиск');
   }
-  if (lower.endsWith('request_approval')) {
-    const title = String(inp.title ?? '').trim();
-    return `[tool:Approval] ${title ? title.slice(0, 140) : 'Запрос подтверждения'}`;
-  }
-  if (lower.endsWith('get_project_diff')) {
-    return '[tool:Diff] Проверка git diff';
-  }
-  if (lower.endsWith('get_team_status')) {
-    return '[tool:Team] Проверка статуса команды';
-  }
-  if (lower.endsWith('open_in_browser')) {
-    return `[tool:Preview] ${String(inp.target ?? '').slice(0, 120)}`;
-  }
-
-  // Shell commands
-  if (
-    lower === 'bash' ||
-    lower === 'powershell' ||
-    lower === 'run_command' ||
-    lower === 'shell' ||
-    lower === 'exec'
-  ) {
-    const desc = typeof inp.description === 'string' ? inp.description.trim() : '';
-    const rawCmd =
-      typeof inp.command === 'string'
-        ? inp.command
-        : typeof inp.CommandLine === 'string'
-          ? inp.CommandLine
-          : typeof inp.cmd === 'string'
-            ? inp.cmd
-            : '';
-    const cmd = rawCmd ? stripShellWrapper(rawCmd) : '';
-    const detail = desc
-      ? cmd && cmd.length <= 120 && !desc.toLowerCase().includes(cmd.toLowerCase())
-        ? `${desc} — ${cmd}`
-        : desc
-      : cmd;
-    return `[tool:Bash] ${(detail || 'выполнение команды').slice(0, 220)}`;
-  }
-
-  // File read
-  if (
-    lower === 'read' ||
-    lower === 'read_file' ||
-    lower === 'view_file' ||
-    lower === 'view_file_outline' ||
-    lower === 'view_code_item'
-  ) {
-    const p = String(inp.file_path ?? inp.path ?? inp.Path ?? inp.AbsolutePath ?? '').trim();
-    return `[tool:Read] ${p ? shortenPathForLog(p) : 'чтение файла'}`;
-  }
-
-  // File write / edit
-  if (
-    lower === 'edit' ||
-    lower === 'multiedit' ||
-    lower === 'write' ||
-    lower === 'notebookedit' ||
-    lower === 'edit_file' ||
-    lower === 'write_file' ||
-    lower === 'write_to_file' ||
-    lower === 'replace_file_content' ||
-    lower === 'multi_replace_file_content'
-  ) {
-    const p = String(inp.file_path ?? inp.path ?? inp.Path ?? inp.TargetFile ?? '').trim();
-    return `[tool:Edit] ${p ? shortenPathForLog(p) : 'правка файла'}`;
-  }
-
-  // Search / glob / list
-  if (
-    lower === 'grep' ||
-    lower === 'glob' ||
-    lower === 'grep_search' ||
-    lower === 'find_by_name' ||
-    lower === 'search_files' ||
-    lower === 'list_dir' ||
-    lower === 'toolsearch'
-  ) {
-    const pat = String(inp.pattern ?? inp.query ?? inp.Query ?? inp.Pattern ?? '').trim();
-    const p = String(inp.path ?? inp.SearchPath ?? inp.DirectoryPath ?? '').trim();
-    const detail = [pat, p ? `в ${shortenPathForLog(p)}` : ''].filter(Boolean).join(' ');
-    return `[tool:Search] ${(detail || name).slice(0, 180)}`;
-  }
-
-  // Web search / fetch
-  if (
-    lower === 'websearch' ||
-    lower === 'webfetch' ||
-    lower === 'search_web' ||
-    lower === 'read_url_content'
-  ) {
-    const q = String(inp.query ?? inp.url ?? inp.Url ?? '').trim();
-    return `[tool:Web] ${(q || name).slice(0, 180)}`;
-  }
-
-  // Subagents
-  if (lower === 'agent' || lower === 'task' || lower === 'invoke_subagent') {
-    const desc = String(inp.description ?? inp.Role ?? inp.prompt ?? inp.Prompt ?? '').trim();
-    return `[tool:Agent] ${(desc || 'запуск субагента').replace(/\s+/g, ' ').slice(0, 180)}`;
-  }
-
-  // Generic / MCP tool — clean name without ugly JSON blob
-  const cleanName = name.startsWith('mcp__')
-    ? name
-        .replace(/^mcp__/, '')
-        .split('__')
-        .filter(Boolean)
-        .join('.')
-    : name;
-  // Never guess which arbitrary argument of an unknown tool is safe for an activity log.
-  // Unknown tools may carry complete authorization objects, opaque session IDs or keys.
-  return `[tool:${cleanName}]`;
+  if (['websearch','webfetch','search_web','read_url_content'].includes(name)) return '[tool:Web] Поиск в интернете';
+  if (['agent','task','invoke_subagent'].includes(name)) return '[tool:Agent] Запуск субагента';
+  // Unknown tools carry no guessed arguments. Known commands above expose allowlisted labels, not argv.
+  return '[tool:' + toolName(rawName, clean) + ']';
 }
 
-export function extractAssistantBlocks(content: unknown): {
+export function extractAssistantBlocks(content: unknown, clean: CleanText = redactSecrets): {
   texts: string[];
   tools: string[];
 } {
-  const texts: string[] = [];
-  const tools: string[] = [];
+  const texts: string[] = [], tools: string[] = [];
   if (typeof content === 'string') {
-    const cleaned = content.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '').trim();
-    if (cleaned) texts.push(cleaned);
-    return { texts, tools };
-  }
-  if (!Array.isArray(content)) return { texts, tools };
-  for (const block of content) {
-    if (!block || typeof block !== 'object') continue;
-    const b = block as Record<string, unknown>;
-    if (b.type === 'text' && typeof b.text === 'string') {
-      const t = b.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '').trim();
-      if (t) texts.push(t);
-    } else if (b.type === 'tool_use' && typeof b.name === 'string') {
-      tools.push(formatToolStep(b.name, b.input));
+    const text = publicCliText(content, clean);
+    if (text) texts.push(text);
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      const b = asRecord(block);
+      if (b.type === 'text') {
+        const text = publicCliText(b.text, clean);
+        if (text) texts.push(text);
+      } else if (b.type === 'tool_use' && typeof b.name === 'string') {
+        tools.push(formatToolStep(b.name, b.input, clean));
+      }
+      // Thinking, reasoning and other internal content are never projected.
     }
   }
   return { texts, tools };
 }
 
-function extractToolResultErrors(content: unknown): string[] {
-  if (!Array.isArray(content)) return [];
-  const errs: string[] = [];
-  for (const block of content) {
-    if (!block || typeof block !== 'object') continue;
-    const b = block as Record<string, unknown>;
-    if (b.type === 'tool_result' && b.is_error === true) {
-      let msg = '';
-      if (typeof b.content === 'string') {
-        msg = b.content;
-      } else if (Array.isArray(b.content)) {
-        msg = b.content
-          .map((c) => (c && typeof c === 'object' ? String((c as Record<string, unknown>).text ?? '') : ''))
-          .filter(Boolean)
-          .join(' ');
-      }
-      const clean = msg.replace(/\s+/g, ' ').trim();
-      if (clean) errs.push(clean.slice(0, 260));
-    }
-  }
-  return errs;
+const diagnosticLine = /^(?:(?:\d{4}-\d{2}-\d{2}T[\w:.+-]+\s+)?(?:\[(?:stderr|error|warning|warn|fatal)\]|(?:error|fatal|warn(?:ing)?)(?:[\s:!]|$))|(?:ошибка|failed|cannot|could not|unable to|unexpected|invalid (?:argument|option)|unknown (?:argument|option|flag)|permission denied|access denied|no such file|connection (?:refused|reset)|request timed out|authentication failed|rate limit)(?:[\s:.!?]|$))/i;
+const internalField = /^(?:thoughts?|thinking|reasoning(?:_content)?|analysis|debug|trace|system(?:_prompt|_message)?|developer(?:_message|_instructions)?|headers?|environment|env)$/i;
+
+function fallbackOutput(obj: Record<string, unknown>, clean: CleanText): { text: string; progress: boolean } | undefined {
+  const type = String(obj.type || obj.event || '');
+  const role = obj.role ?? asRecord(obj.message).role;
+  if ((role && !['assistant', 'model'].includes(String(role))) || Object.keys(obj).some(k => internalField.test(k))) return;
+  const progress = ['progress', 'status_update'].includes(type) && obj.visibility === 'public';
+  const explicit = ['result','output','response','agent_message','response.output_text.done'].includes(type);
+  const legacy = !type && Object.keys(obj).every(k =>
+    ['result','output','response','text','role','usage','session_id','sessionId','thread_id','conversation_id','conversationId'].includes(k));
+  if (!progress && !explicit && !legacy) return;
+  const content = progress ? (obj.message ?? obj.text) : (obj.result ?? obj.output ?? obj.response ?? obj.text);
+  const text = publicCliText(content, clean);
+  if (text) return { text, progress };
 }
 
 export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult> {
@@ -501,6 +412,12 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
     let finalResultText = '';
     const stderrLines: string[] = [];
     let stdoutBuf = '';
+    let stderrBuf = '';
+    let overlongStderr = false;
+    let structuredStdout = false;
+    const clean = opts.redactPublicText ?? redactSecrets;
+    const plainStdout = cliPlainTextGate(clean);
+    const plainStderr = cliPlainTextGate(clean);
     let agyResponseBuf = '';
     let claudeInitEmitted = false;
     const usage: UsageMetrics = {};
@@ -526,20 +443,43 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
       }
     };
 
+    const showText = (text: string, progress = false) => {
+      if (!text) return;
+      if (!progress) textParts.push(text);
+      opts.onStreamLine((progress ? '[progress] ' : '[say] ') + text);
+    };
+    const addDiagnostic = (raw: string, tag: 'stderr' | 'error' = 'stderr') => {
+      const text = plainStderr(raw);
+      if (!text || !diagnosticLine.test(text)) return;
+      const safe = clipVisible(text.replace(/^\[(?:stderr|error)\]\s*/i, ''), 1200);
+      if (stderrLines.length >= 6) stderrLines.shift();
+      stderrLines.push(safe);
+      opts.onStreamLine('[' + tag + '] ' + safe);
+    };
+    const flushAgyResponse = () => {
+      const text = publicCliText(agyResponseBuf, clean);
+      agyResponseBuf = '';
+      showText(text);
+    };
+
     const parseJsonLine = (rawLine: string) => {
       const trimmed = rawLine.trim();
       if (!trimmed) return;
-
-      let obj: Record<string, unknown> | null = null;
-      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-        try {
-          obj = JSON.parse(trimmed) as Record<string, unknown>;
-        } catch {
-          obj = null;
+      let obj: Record<string, unknown> | undefined;
+      if (/^\[?\s*\{/.test(trimmed)) {
+        structuredStdout = true;
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+          try { obj = asRecord(JSON.parse(trimmed)); } catch { /* never print broken provider JSON */ }
         }
+      } else if (!structuredStdout) {
+        // A legacy text-mode binary is supported; after the first JSON record, untyped
+        // continuation lines do not become public output.
+        const text = plainStdout(trimmed);
+        if (diagnosticLine.test(text)) addDiagnostic(text);
+        else showText(text);
+        return;
       }
-
-      if (!obj) return; // Ignore raw debug output from a structured CLI.
+      if (!obj) return;
 
       // Common session/thread/conversation id fields across all 3 CLIs
       handleSession(obj.session_id ?? obj.sessionId ?? obj.thread_id ?? obj.conversation_id ?? obj.conversationId);
@@ -558,30 +498,23 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
           } else if (subtype === 'compact_boundary') {
             opts.onStreamLine('[system] Контекст автоматически сжат');
           } else if (subtype === 'task_started' || subtype === 'task_notification') {
-            const desc = String(obj.description ?? obj.summary ?? '').trim();
-            if (desc) {
-              opts.onStreamLine(`[tool:Agent] ${desc.replace(/\s+/g, ' ').slice(0, 200)}`);
-            }
+            const desc = publicCliText(obj.description ?? obj.summary, clean);
+            showText(clipVisible(desc, 200), true);
           }
           // Ignore noisy thinking_tokens / hook_started / hook_response ticks
           return;
         }
         if (evType === 'assistant' && obj.message && typeof obj.message === 'object') {
           const msg = obj.message as Record<string, unknown>;
-          const { texts, tools } = extractAssistantBlocks(msg.content);
-          for (const t of texts) {
-            textParts.push(t);
-            opts.onStreamLine(`[say] ${t}`);
-          }
-          for (const tl of tools) {
-            opts.onStreamLine(tl);
-          }
+          const { texts, tools } = extractAssistantBlocks(msg.content, clean);
+          for (const text of texts) showText(text);
+          for (const tool of tools) opts.onStreamLine(tool);
           return;
         }
         if (evType === 'result') {
-          if (typeof obj.result === 'string' && obj.result.trim()) {
-            finalResultText = obj.result.trim();
-          }
+          const resultText = publicCliText(obj.result, clean);
+          if (obj.is_error === true && resultText) addDiagnostic('Ошибка: ' + resultText, 'error');
+          else if (resultText) finalResultText = resultText;
           if (typeof obj.duration_ms === 'number') {
             usage.durationMs = obj.duration_ms;
           }
@@ -601,9 +534,6 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
               usage.totalTokens = inp + out;
             }
           }
-          if (obj.is_error === true && typeof obj.result === 'string' && obj.result.trim()) {
-            opts.onStreamLine(`[error] ${obj.result.trim().slice(0, 300)}`);
-          }
           return;
         }
         if (evType === 'rate_limit_event') {
@@ -614,18 +544,11 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
           return;
         }
         if (evType === 'user') {
-          // Only surface actual tool errors; never spam [tool_result received]
-          const msg = obj.message && typeof obj.message === 'object'
-            ? (obj.message as Record<string, unknown>)
-            : null;
-          if (msg) {
-            for (const errText of extractToolResultErrors(msg.content)) {
-              opts.onStreamLine(`[tool_error] ${errText}`);
-            }
-          }
-          return;
+          const content = asRecord(obj.message).content;
+          if (Array.isArray(content) && content.some(b => asRecord(b).type === 'tool_result' && asRecord(b).is_error === true))
+            opts.onStreamLine('[tool_error] Инструмент завершился с ошибкой.');
+          return; // Never project tool result content or a user/system message from the protocol.
         }
-        return;
       }
 
       // 2. Codex CLI --json
@@ -640,41 +563,30 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         if ((evType === 'item.started' || evType === 'item.completed') && obj.item && typeof obj.item === 'object') {
           const item = obj.item as Record<string, unknown>;
           const itemType = String(item.type ?? '');
-          if (itemType === 'agent_message' && typeof item.text === 'string') {
-            if (evType === 'item.completed') {
-              const t = item.text.trim();
-              if (t) {
-                textParts.push(t);
-                finalResultText = t;
-                opts.onStreamLine(`[say] ${t}`);
-              }
-            }
+          if (itemType === 'agent_message' && evType === 'item.completed') {
+            const text = publicCliText(item.text, clean);
+            const progress = item.phase === 'commentary';
+            if (text && !progress) finalResultText = text;
+            showText(text, progress);
             return;
           }
           if (itemType === 'reasoning') return;
           if (itemType === 'command_execution') {
-            const cmd = typeof item.command === 'string' ? stripShellWrapper(item.command) : '';
-            if (evType === 'item.started' && cmd) {
-              opts.onStreamLine(`[tool:Bash] ${cmd.slice(0, 220)}`);
-            } else if (evType === 'item.completed') {
-              const exitCode = typeof item.exit_code === 'number' ? item.exit_code : 0;
-              if (exitCode !== 0) {
-                opts.onStreamLine(`[tool_error] Команда завершилась с кодом ${exitCode}: ${cmd.slice(0, 120)}`);
-              }
+            if (evType === 'item.started') {
+              opts.onStreamLine('[tool:Bash] ' + describeCommand(item.command));
+            } else if (typeof item.exit_code === 'number' && item.exit_code !== 0) {
+              opts.onStreamLine('[tool_error] ' + describeCommand(item.command) + ': код ' + item.exit_code);
             }
             return;
           }
           if (itemType === 'web_search') {
-            const q = typeof item.query === 'string' ? item.query.trim() : '';
-            if (evType === 'item.completed' && q) {
-              opts.onStreamLine(`[tool:Web] ${q.slice(0, 180)}`);
-            }
+            if (evType === 'item.completed') opts.onStreamLine('[tool:Web] Поиск в интернете');
             return;
           }
           if (itemType === 'mcp_tool_call') {
             if (evType === 'item.started') {
               const toolName = String(item.tool ?? item.name ?? 'mcp');
-              opts.onStreamLine(formatToolStep(toolName, item.arguments));
+              opts.onStreamLine(formatToolStep(toolName, item.arguments, clean));
             }
             return;
           }
@@ -683,11 +595,11 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
               const changes = Array.isArray(item.changes) ? item.changes : [];
               const paths = changes
                 .map((c) =>
-                  c && typeof c === 'object' ? shortenPathForLog(String((c as Record<string, unknown>).path ?? '')) : ''
+                  c && typeof c === 'object' ? shortenPathForLog(asRecord(c).path, clean) : ''
                 )
                 .filter(Boolean);
-              const label = paths.length > 0 ? paths.join(', ') : shortenPathForLog(String(item.path ?? 'файлы'));
-              opts.onStreamLine(`[tool:Edit] ${label.slice(0, 180)}`);
+              const label = paths.length > 0 ? paths.join(', ') : (shortenPathForLog(item.path, clean) || 'файлы');
+              opts.onStreamLine(`[tool:Edit] ${clipVisible(label, 180)}`);
             }
             return;
           }
@@ -706,12 +618,11 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
           return;
         }
         if (evType === 'error' || evType === 'turn.failed') {
-          const errMsg = 'Codex не завершил ход.';
-          stderrLines.push(errMsg);
-          opts.onStreamLine(`[error] ${errMsg}`);
+          const text = publicCliText(obj.message ?? asRecord(obj.error).message, clean);
+          if (text && diagnosticLine.test(text)) addDiagnostic(text, 'error');
+          else opts.onStreamLine('[error] Codex не завершил ход.');
           return;
         }
-        return;
       }
 
       // 3. Antigravity (agy) stream-json protocol ("event": "init" | "step_update" | "result")
@@ -728,56 +639,29 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
           const state = String(step.state ?? '');
           if (['thought', 'thinking', 'reasoning'].includes(stepType)) return;
           if (stepType === 'agent_response') {
-            if (typeof step.text_delta === 'string') {
-              textParts.push(step.text_delta);
-              agyResponseBuf += step.text_delta;
-              if (agyResponseBuf.includes('\n\n')) {
-                const paras = agyResponseBuf.split(/\n{2,}/);
-                agyResponseBuf = paras.pop() ?? '';
-                for (const p of paras) {
-                  const t = p.trim();
-                  if (t) opts.onStreamLine(`[say] ${t}`);
-                }
-              }
-            }
-            if (state === 'DONE' && agyResponseBuf.trim()) {
-              const t = agyResponseBuf.trim();
-              opts.onStreamLine(`[say] ${t}`);
-              agyResponseBuf = '';
-            }
+            if (typeof step.text_delta === 'string') agyResponseBuf += step.text_delta;
+            if (state === 'DONE') flushAgyResponse();
             return;
           }
           if (stepType === 'tool') {
-            const toolName = String(step.tool_name ?? 'tool');
-            const toolInfo = (step.tool_info ?? {}) as Record<string, unknown>;
+            const name = typeof step.tool_name === 'string' ? step.tool_name : 'tool';
+            const toolInfo = asRecord(step.tool_info);
             if (state === 'ACTIVE') {
-              // Flush any buffered intermediate commentary before the tool call
-              if (agyResponseBuf.trim()) {
-                const t = agyResponseBuf.trim();
-                opts.onStreamLine(`[say] ${t}`);
-                agyResponseBuf = '';
-              }
-              opts.onStreamLine(formatToolStep(toolName, toolInfo.parameters));
+              flushAgyResponse();
+              opts.onStreamLine(formatToolStep(name, toolInfo.parameters, clean));
             } else if (state === 'ERROR') {
-              const toolErr = (toolInfo.error as Record<string, unknown> | undefined)?.message;
-              const errStr = typeof toolErr === 'string' ? toolErr.slice(0, 220) : 'tool error';
-              opts.onStreamLine(`[tool_error] ${toolName}: ${errStr}`);
+              opts.onStreamLine('[tool_error] ' + toolName(name, clean) + ': инструмент не завершился.');
             }
             return;
           }
           return;
         }
         if (agyEvent === 'result' && obj.result && typeof obj.result === 'object') {
-          if (agyResponseBuf.trim()) {
-            const t = agyResponseBuf.trim();
-            opts.onStreamLine(`[say] ${t}`);
-            agyResponseBuf = '';
-          }
+          flushAgyResponse();
           const res = obj.result as Record<string, unknown>;
           handleSession(res.conversation_id);
-          if (typeof res.response === 'string' && res.response.trim()) {
-            finalResultText = res.response.trim();
-          }
+          const response = publicCliText(res.response, clean);
+          if (response) finalResultText = response;
           if (typeof res.duration_seconds === 'number') {
             usage.durationMs = Math.round(res.duration_seconds * 1000);
           }
@@ -793,18 +677,17 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
             }
           }
           if (Array.isArray(res.denied_actions) && res.denied_actions.length > 0) {
-            const denied = res.denied_actions
-              .map((d) => (d && typeof d === 'object' ? String((d as Record<string, unknown>).display_name ?? (d as Record<string, unknown>).action ?? '') : ''))
-              .filter(Boolean)
-              .join(', ');
-            opts.onStreamLine(`[tool_error] Отклонено политикой прав: ${denied}`);
+            opts.onStreamLine('[tool_error] Действия, отклонённые политикой прав: ' + res.denied_actions.length + '.');
           }
           return;
         }
-        return;
       }
 
-      // Unknown provider records are not public output.
+      const fallback = fallbackOutput(obj, clean);
+      if (fallback) {
+        if (!fallback.progress) finalResultText = fallback.text;
+        showText(fallback.text, fallback.progress);
+      }
     };
 
     proc.stdout?.setEncoding('utf8');
@@ -817,8 +700,18 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
       }
     });
 
-    // Drain stderr so the child cannot block; never persist unstructured diagnostics.
-    proc.stderr?.resume();
+    proc.stderr?.setEncoding('utf8');
+    proc.stderr?.on('data', (chunk: string) => {
+      const lines = chunk.split(/\r?\n/);
+      const tail = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!overlongStderr && stderrBuf.length + line.length <= 16_384) addDiagnostic(stderrBuf + line);
+        stderrBuf = '';
+        overlongStderr = false;
+      }
+      if (!overlongStderr && stderrBuf.length + tail.length <= 16_384) stderrBuf += tail;
+      else { overlongStderr = true; stderrBuf = ''; }
+    });
 
     const cleanupTempFiles = () => {
       for (const f of tempFilesToCleanup) {
@@ -837,8 +730,8 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         ok: false,
         aborted,
         exitCode: -1,
-        outputText: finalResultText || textParts.join('').trim(),
-        errorText: err.message,
+        outputText: finalResultText || textParts.join('\n').trim(),
+        errorText: clean(err.message),
         sessionId: capturedSessionId,
         usage,
       });
@@ -846,11 +739,13 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
 
     proc.on('close', (code) => {
       if (stdoutBuf.trim()) parseJsonLine(stdoutBuf);
+      if (stderrBuf && !overlongStderr) addDiagnostic(stderrBuf);
+      if (agyResponseBuf) flushAgyResponse();
 
       cleanupTempFiles();
       if (!usage.durationMs) usage.durationMs = Date.now() - startedWallMs;
 
-      const joinedText = opts.agent === 'antigravity' ? textParts.join('') : textParts.join('\n');
+      const joinedText = textParts.join('\n');
       const combinedOutput = (finalResultText || joinedText).trim();
       const ok = !aborted && code === 0;
       resolve({

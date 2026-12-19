@@ -1507,7 +1507,7 @@ export class DotsBridgeServer {
             return;
           }
           onProgress?.(
-            `${tag} Webhook пробуждения вернул HTTP ${res.status}: ${redactSecrets(res.text).slice(0, 120)} (задача остаётся в get_pending_tasks())`
+            `${tag} Webhook пробуждения вернул HTTP ${res.status} (задача остаётся в get_pending_tasks())`
           );
           return;
         } catch (err) {
@@ -1575,11 +1575,11 @@ export class DotsBridgeServer {
           const agentLabel = task.targetAgent === 'duet' ? 'Duet' : 'Dot';
           onProgress?.(`${tag} Отправлено MCP-событие app.message.created → ${sub.id} (ожидаю ответ ${agentLabel}…)`);
         } else {
-          onProgress?.(`${tag} Webhook ${sub.id} вернул HTTP ${res.status}: ${res.text.slice(0, 120)}`);
+          onProgress?.(`${tag} Webhook ${sub.id} вернул HTTP ${res.status}`);
         }
       } catch (err) {
         onProgress?.(
-          `${tag} Ошибка доставки webhook ${sub.id}: ${err instanceof Error ? err.message : String(err)}`
+          `${tag} Ошибка доставки webhook ${sub.id}: Ошибка сети.`
         );
       }
     }

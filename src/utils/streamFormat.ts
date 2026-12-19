@@ -142,6 +142,10 @@ export function parseStreamLine(rawLine: string): ParsedStreamEntry | null {
     const text = line.slice('[reasoning]'.length).trim();
     return text ? { kind: 'thought', text, raw: rawLine } : null;
   }
+  if (line.startsWith('[progress]')) {
+    const text = line.slice('[progress]'.length).trim();
+    return text ? { kind: 'system', text, raw: rawLine } : null;
+  }
   if (line.startsWith('[say]')) {
     const text = line.slice('[say]'.length).trim();
     return text ? { kind: 'say', text, raw: rawLine } : null;

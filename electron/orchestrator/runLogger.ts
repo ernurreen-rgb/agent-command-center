@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { FileHandle } from 'node:fs/promises';
 import { redactSecrets } from './driveSync';
 import { isNetworkPath } from './safeOpen';
+import { isPrivateStreamLine } from './streamPrivacy';
 import type { AgentRunLog, DriveSyncSettings } from './types';
 
 type Config = Pick<DriveSyncSettings, 'agentLogsEnabled' | 'agentLogsPath' | 'rootPath'>;
@@ -28,12 +29,18 @@ async function ensureLocalDir(dir: string) {
   let current = path.parse(dir).root;
   for (const part of dir.slice(current.length).split(path.sep).filter(Boolean)) {
     current = path.join(current, part);
+    let st;
     try {
-      await fs.mkdir(current, { mode: 0o700 });
+      st = await fs.lstat(current);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      try {
+        await fs.mkdir(current, { mode: 0o700 });
+      } catch (race) {
+        if ((race as NodeJS.ErrnoException).code !== 'EEXIST') throw race;
+      }
+      st = await fs.lstat(current);
     }
-    const st = await fs.lstat(current);
     if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('Папка журнала не может быть ссылкой.');
   }
 }
@@ -52,8 +59,8 @@ interface ActiveLog {
   task?: string;
 }
 
-/** Only whitelisted fields enter this boundary. No provider envelopes, arguments, stderr or
- * system instructions. New files are exclusive and the descriptor stays pinned until finish. */
+/** Only public run events, curated tool metadata and user-facing diagnostics enter this boundary.
+ * Raw provider events/internal instructions stay out. The exclusive file descriptor stays pinned until finish. */
 export class RunLogger {
   private active = new Map<string, ActiveLog>();
   private pending = new Set<Promise<void>>();
@@ -169,27 +176,13 @@ export class RunLogger {
   event(id: string, line: string, timestamp: string) {
     const a = this.active.get(id);
     if (!a) return;
-    const tool = /^\[tool:([\w.-]+)\]/.exec(line);
-    let kind: string, text: string;
-    if (tool) {
-      kind = 'tool_call';
-      text = tool[0];
-    } // No arbitrary arguments or shell/environment dumps.
-    else if (
-      line.startsWith('[say] ') ||
-      line.startsWith('[progress] ') ||
-      !line.startsWith('[') ||
-      /^\[system\] Сессия /.test(line)
-    ) {
-      kind = 'output';
-      text = line;
-    } else if (/^\[(stderr|error|tool_error)\]/.test(line)) {
-      kind = 'stderr';
-      text = 'Агент сообщил об ошибке.'; // Raw provider diagnostics are not public output.
-    } else {
-      return;
-    }
-    this.append(a, this.record(a, { type: 'event', timestamp, seq: ++a.seq, kind, text }));
+    if (isPrivateStreamLine(line)) return;
+    const kind = /^\[tool:[\w.-]+\]/i.test(line)
+      ? 'tool_call'
+      : /^\[(stderr|error|tool_error)\]/i.test(line)
+        ? 'stderr'
+        : 'output';
+    this.append(a, this.record(a, { type: 'event', timestamp, seq: ++a.seq, kind, text: line }));
   }
 
   finish(

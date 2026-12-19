@@ -49,7 +49,7 @@ const MAX_MEMORY_CHARS = 60_000;
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]'],
-  [/<(system-reminder|thinking|analysis|developer(?:_message)?|system(?:_message)?)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, '[OMITTED]'],
+  [/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder\s*>/gi, '[OMITTED]'],
   [/\b(?:set-cookie|cookie)\s*:\s*[^\r\n]+/gi, '[REDACTED COOKIE]'],
   [/\b([a-z0-9_-]*(?:password|passwd|token|api[_-]?key|client[_-]?secret|private[_-]?key))["']?(\s*[:=]\s*)(["'])(?:\\.|(?!\3)[\s\S])*\3/gi, '$1$2[REDACTED]'],
   [/\bwhsec_[A-Za-z0-9+/=_-]{16,}/gi, '[REDACTED]'],
@@ -69,7 +69,8 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'],
   [/\bAIza[0-9A-Za-z_-]{30,}/g, '[REDACTED]'],
   [/\bya29\.[0-9A-Za-z_-]{20,}/g, '[REDACTED]'],
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]'],
+  [/\b((?:proxy-)?authorization["']?\s*:\s*["']?(?:Bearer|Basic))[ \t]+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]'],
+  [/\b(Bearer|Basic)[ \t]+(?:[A-Za-z0-9._~+/=-]{16,}|(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-]|[A-Za-z0-9._~+/=-]*\.[A-Za-z0-9._~+/=-])[A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])/gi, '$1 [REDACTED]'],
   [/(https?:\/\/)[^\s/:@]+:[^\s/@]+@/g, '$1[REDACTED]@'],
   [
     /\b([A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd|pwd|authtoken|client[_-]?secret|access[_-]?key)[A-Za-z0-9_]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{6,})/gi,

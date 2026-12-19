@@ -89,6 +89,15 @@ describe('redactSecrets', () => {
     expect(out).toContain('[REDACTED]');
   });
 
+  it('leaves auth prose and unclosed tag examples intact, but masks explicit credentials', () => {
+    const prose = 'Use Basic auth and a Bearer token for <analysis> note. Basic authentication is documented.';
+    expect(redactSecrets(prose)).toBe(prose);
+    expect(redactSecrets('Bearer tok_valid')).toBe('Bearer [REDACTED]');
+    expect(redactSecrets('Basic c2FmZTpwYXNz')).toBe('Basic [REDACTED]');
+    expect(redactSecrets('Authorization: Basic YTpi')).toBe('Authorization: Basic [REDACTED]');
+    expect(redactSecrets('<system-reminder>fixture-only</system-reminder> after')).toBe('[OMITTED] after');
+  });
+
   it('keeps ordinary text', () => {
     expect(redactSecrets('Fix the login page in web/app')).toBe('Fix the login page in web/app');
   });

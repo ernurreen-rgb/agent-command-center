@@ -32,6 +32,7 @@ import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, r
 import { missionNotice } from './missionNotice';
 import { buildPanelData } from './statusPanel';
 import { RunLogger } from './runLogger';
+import { isPrivateStreamLine } from './streamPrivacy';
 import { StateStore } from './store';
 import {
   checkAgyMcpStatus,
@@ -1902,6 +1903,7 @@ export class OrchestratorEngine {
                 this.store.upsertMission(m);
               }
             },
+            redactPublicText: (value) => this.cleanPublicText(value),
             onQuotaUpdate: (quotas) => {
               this.applyLiveQuotaUpdate(target, quotas);
             },
@@ -2325,6 +2327,7 @@ ${directiveBody}`;
                 this.store.upsertMission(m);
               }
             },
+            redactPublicText: (value) => this.cleanPublicText(value),
             onQuotaUpdate: (quotas) => {
               this.applyLiveQuotaUpdate(chief, quotas);
             },
@@ -2622,6 +2625,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
                 this.store.upsertMission(m);
               }
             },
+            redactPublicText: (value) => this.cleanPublicText(value),
             onQuotaUpdate: (quotas) => {
               this.applyLiveQuotaUpdate(target, quotas);
             },
@@ -2953,7 +2957,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
 
   private pushStreamLine(missionId: string, runLog: AgentRunLog, line: string): void {
     // Provider internals have no public representation, even in the local activity view.
-    if (/^\[(thought|thinking|debug)\]/i.test(line)) return;
+    if (isPrivateStreamLine(line)) return;
     line = this.cleanPublicText(line);
     const ts = new Date().toISOString();
     // This sink accepts only explicitly public event families.
