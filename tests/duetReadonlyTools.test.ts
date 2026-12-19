@@ -72,29 +72,46 @@ const ctx = () => ({
 // the developer's TEMP setting; the policy itself is never relaxed for tests.
 let fixtureBase = '',
   createdFixtureBase = false;
+const removeIfEmpty = (p: string) => {
+  try {
+    fs.rmdirSync(p); // never recursive: a concurrent run may be using the same base
+  } catch {
+    /* not empty or already gone */
+  }
+};
 beforeAll(async () => {
-  const fallback = path.join(os.homedir(), 'acc-test-fixtures');
-  const candidates = [process.env.ACC_TEST_TMPDIR, fs.realpathSync.native(os.tmpdir()), fallback];
-  for (const base of candidates) {
-    if (!base) continue;
-    const existed = fs.existsSync(base);
-    fs.mkdirSync(base, { recursive: true });
-    const probe = fs.mkdtempSync(path.join(fs.realpathSync.native(base), 'acc-probe-'));
+  const candidates = [
+    () => process.env.ACC_TEST_TMPDIR,
+    () => fs.realpathSync.native(os.tmpdir()),
+    () => path.join(os.homedir(), 'acc-test-fixtures'),
+  ];
+  for (const candidate of candidates) {
+    let base: string | undefined,
+      probe: string | undefined,
+      created = false;
     try {
+      base = candidate();
+      if (!base) continue;
+      if (!fs.existsSync(base)) {
+        fs.mkdirSync(base);
+        created = true;
+      }
+      probe = fs.mkdtempSync(path.join(fs.realpathSync.native(base), 'acc-probe-'));
       await resolveAllowedProjectRoot({ projectPath: probe, approvedRoots: [probe], missions: [] }, {});
       fixtureBase = fs.realpathSync.native(base);
-      createdFixtureBase = base === fallback && !existed;
+      createdFixtureBase = created;
       return;
     } catch {
-      if (!existed) fs.rmSync(base, { recursive: true, force: true });
+      /* try the next candidate */
     } finally {
-      fs.rmSync(probe, { recursive: true, force: true });
+      if (probe) fs.rmSync(probe, { recursive: true, force: true });
+      if (created && base && !fixtureBase) removeIfEmpty(base);
     }
   }
   throw new Error('No fixture directory is accepted by the project root policy.');
 });
 afterAll(() => {
-  if (createdFixtureBase && !fs.readdirSync(fixtureBase).length) fs.rmdirSync(fixtureBase);
+  if (createdFixtureBase) removeIfEmpty(fixtureBase);
 });
 beforeEach(async () => {
   temp = fs.mkdtempSync(path.join(fixtureBase, 'acc-readonly-'));

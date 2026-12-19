@@ -54,9 +54,16 @@ export function gitCandidates(
     return true;
   });
 }
-export async function systemGit(root: ProjectRoot) {
+// `alsoExcluded` takes verified spellings (e.g. the long form of an 8.3 %TEMP%) of scratch dirs.
+export async function systemGit(root: ProjectRoot, alsoExcluded: readonly string[] = []) {
   const cwd = process.cwd();
-  const excluded = [root.dir, ...root.approved, os.tmpdir(), ...(cwd === path.parse(cwd).root ? [] : [cwd])];
+  const excluded = [
+    root.dir,
+    ...root.approved,
+    os.tmpdir(),
+    ...alsoExcluded,
+    ...(cwd === path.parse(cwd).root ? [] : [cwd]),
+  ];
   for (const p of gitCandidates(process.platform, process.env, excluded)) {
     try {
       const target = await localPath(p);

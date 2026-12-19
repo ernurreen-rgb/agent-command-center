@@ -505,7 +505,7 @@ export class ProjectCheckRunner {
       const localTemp = (await localTempDir()).path;
       if (inside(root.dir, localTemp)) reject('Project contains the temporary directory.');
       tmp = await fs.mkdtemp(path.join(localTemp, 'acc-ro-git-'));
-      const exe = await systemGit(root);
+      const exe = await systemGit(root, [localTemp]);
       const view = await snapshotData(root, tmp, j, check !== 'git_log'),
         temp = tmp;
       const run = (args: string[], sep: string, f: (s: string) => void) =>
