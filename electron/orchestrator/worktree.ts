@@ -127,12 +127,9 @@ export async function getWorktreeDiff(
 
   let statusLines: string[] = [];
   try {
-    const { stdout } = await runGit(cwd, ['status', '--porcelain']);
-    statusLines = stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .map((l) => l.slice(3).trim());
+    // -z preserves leading spaces in status codes and unusual characters in file names.
+    const { stdout } = await runGit(cwd, ['status', '--porcelain', '-z', '--no-renames']);
+    statusLines = stdout.split('\0').filter(Boolean).map((entry) => entry.slice(3));
   } catch {
     statusLines = [];
   }
@@ -144,12 +141,17 @@ export async function getWorktreeDiff(
     if (worktreeBranch && path.resolve(cwd) !== path.resolve(projectPath)) {
       const { stdout: baseShaOut } = await runGit(projectPath, ['rev-parse', 'HEAD']);
       const baseSha = baseShaOut.trim();
-      const { stdout: namesOut } = await runGit(cwd, ['diff', '--name-only', baseSha]);
-      committedFiles = namesOut
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const { stdout: diffOut } = await runGit(cwd, ['diff', baseSha]);
+      // Compare our working tree (including staged/unstaged edits) with its fork point,
+      // not with unrelated changes subsequently committed in the project checkout.
+      let comparison = baseSha;
+      try {
+        comparison = (await runGit(cwd, ['merge-base', baseSha, 'HEAD'])).stdout.trim() || baseSha;
+      } catch {
+        // Unrelated histories have no merge base; preserve the previous comparison.
+      }
+      const { stdout: namesOut } = await runGit(cwd, ['diff', '--name-only', '-z', comparison]);
+      committedFiles = namesOut.split('\0').filter(Boolean);
+      const { stdout: diffOut } = await runGit(cwd, ['diff', comparison]);
       diffText = diffOut;
     } else {
       const { stdout: diffOut } = await runGit(cwd, ['diff', 'HEAD']);

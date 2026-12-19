@@ -21,7 +21,7 @@ describe('Git worktree safe merge and conflict rollback', () => {
 
   beforeEach(() => {
     repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acc-git-test-'));
-    git(repoDir, ['init']);
+    git(repoDir, ['init', '-b', 'main']);
     git(repoDir, ['config', 'user.email', 'test@acc.local']);
     git(repoDir, ['config', 'user.name', 'ACC Test']);
     fs.writeFileSync(path.join(repoDir, 'app.txt'), 'line 1\nline 2\n', 'utf8');
@@ -36,6 +36,31 @@ describe('Git worktree safe merge and conflict rollback', () => {
       createdBranch = undefined;
     }
     fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('excludes later main commits from both an untouched and a changed mission', async () => {
+    const wt = await createMissionWorktree(repoDir, 'm_diffbase');
+    createdWorktreePath = wt.worktreePath;
+    createdBranch = wt.branch;
+    expect(wt.fallbackDirect).toBeFalsy();
+    fs.writeFileSync(path.join(repoDir, 'upstream.txt'), 'upstream only\n');
+    fs.appendFileSync(path.join(repoDir, 'app.txt'), 'only on main\n');
+    git(repoDir, ['add', '-A']);
+    git(repoDir, ['commit', '-m', 'advance main']);
+    const readDiff = () => getWorktreeDiff(repoDir, wt.worktreePath, wt.branch);
+    expect(await readDiff()).toMatchObject({ changedFiles: [], diff: '', canMerge: false });
+
+    fs.writeFileSync(path.join(wt.worktreePath, 'mission.txt'), 'committed here\n');
+    git(wt.worktreePath, ['add', 'mission.txt']);
+    git(wt.worktreePath, ['commit', '-m', 'mission change']);
+    fs.appendFileSync(path.join(wt.worktreePath, 'app.txt'), 'unstaged here\n');
+    const diff = await readDiff();
+    expect(diff.changedFiles.sort()).toEqual(['app.txt', 'mission.txt']);
+    expect(diff.canMerge).toBe(true);
+    expect(diff.diff).toContain('+committed here');
+    expect(diff.diff).toContain('+unstaged here');
+    expect(diff.diff).not.toContain('upstream');
+    expect(diff.diff).not.toContain('only on main');
   });
 
   it('blocks merge safely when main repo has uncommitted changes', async () => {
