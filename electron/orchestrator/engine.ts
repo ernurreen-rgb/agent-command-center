@@ -692,6 +692,7 @@ export class OrchestratorEngine {
         const comment = [str(args.comment).trim(), `(ответ передан через ${who})`].filter(Boolean).join(' ');
         mission.remoteSource = sourceAgent;
         this.store.upsertMission(mission);
+        if (source === 'duet') this.dotsBridge.resetDuetWakeCooldownIfNotRateLimited();
         return { ...this.resolveApproval(approvalId, option, comment), selected_option: option };
       }
 
@@ -705,6 +706,7 @@ export class OrchestratorEngine {
           return { ok: false, error: `Project folder not found on the PC: ${projectPath}` };
         }
         const title = str(args.title).trim();
+        if (source === 'duet') this.dotsBridge.resetDuetWakeCooldownIfNotRateLimited();
         const res = await this.sendDirective({ text: prompt, chiefAgent, projectPath, source });
         const created = res.ok ? this.store.getMission(res.missionId) : undefined;
         if (created && title) {
@@ -718,6 +720,7 @@ export class OrchestratorEngine {
       case 'send_directive': {
         const mission = this.store.getMission(str(args.mission_id));
         if (!mission) return { ok: false, error: 'Mission not found.' };
+        if (source === 'duet') this.dotsBridge.resetDuetWakeCooldownIfNotRateLimited();
         const res = await this.sendDirective({ missionId: mission.id, text: str(args.text), source });
         return { ...res, mission_id: res.missionId };
       }
@@ -1761,12 +1764,6 @@ export class OrchestratorEngine {
         status: runLog.status,
         usage: result.usage,
       });
-
-      this.notifyIfEnabled(
-        `Ответ от ${this.cliStatuses[target].name}`,
-        directive.text.slice(0, 90),
-        missionId
-      );
     }
 
     const anyRunning = ALL_AGENTS.some(
@@ -1783,6 +1780,18 @@ export class OrchestratorEngine {
       state: result.ok || result.aborted ? 'idle' : 'error',
     };
     this.emitSnapshot();
+    if (!result.aborted) {
+      this.notifyIfEnabled(
+        `Ответ от ${this.cliStatuses[target].name}`,
+        directive.text.slice(0, 90),
+        missionId,
+        {
+          event: result.ok ? 'direct_reply' : 'direct_failed',
+          status: freshMission.status,
+          remoteSource: freshMission.remoteSource,
+        }
+      );
+    }
     void this.refreshQuotas(false);
     if (!result.aborted && !anyRunning) {
       void this.drainMissionQueue(missionId);
@@ -2042,8 +2051,9 @@ ${directiveBody}`;
       freshMission.sessions[chief] = result.sessionId;
     }
 
+    const reportSubmitted = this.reportSubmittedInTurn.has(missionId);
     // Attach Chief usage to the most recent report submitted during this turn
-    if (this.reportSubmittedInTurn.has(missionId) && freshMission.reports.length > 0) {
+    if (reportSubmitted && freshMission.reports.length > 0) {
       const lastRep = freshMission.reports[freshMission.reports.length - 1];
       if (!lastRep.usage) {
         lastRep.usage = result.usage;
@@ -2051,10 +2061,11 @@ ${directiveBody}`;
     }
 
     // Ensure the user ALWAYS gets a clean executive report card even if Chief answered in plain text
-    if (!result.aborted && !this.reportSubmittedInTurn.has(missionId)) {
+    let fallbackReport: ReportItem | undefined;
+    if (!result.aborted && !reportSubmitted) {
       const diffInfo = await this.getMissionDiff(missionId);
       const workersUsed = Array.from(this.workersUsedInTurn.get(missionId) ?? []);
-      const fallbackReport: ReportItem = {
+      fallbackReport = {
         id: `rep_${crypto.randomBytes(5).toString('hex')}`,
         missionId,
         createdAt: new Date().toISOString(),
@@ -2076,11 +2087,6 @@ ${directiveBody}`;
         usage: result.usage,
       };
       freshMission.reports.push(fallbackReport);
-      this.notifyIfEnabled(
-        `Главный AI (${this.cliStatuses[chief].name})`,
-        fallbackReport.title,
-        missionId
-      );
     }
 
     freshMission.status = result.aborted ? 'aborted' : result.ok ? 'completed' : 'failed';
@@ -2092,7 +2098,41 @@ ${directiveBody}`;
       state: result.ok || result.aborted ? 'idle' : 'error',
     };
     this.workersUsedInTurn.delete(missionId);
+    this.reportSubmittedInTurn.delete(missionId);
     this.emitSnapshot();
+
+    // Notify and wake Claude Duet AFTER mission.status is persisted as completed/failed so
+    // cloud agents waking up immediately see the finished mission state and final report.
+    if (!result.aborted) {
+      const wakeEvent = result.ok ? 'mission_completed' : 'mission_failed';
+      if (fallbackReport) {
+        this.notifyIfEnabled(
+          `Главный AI (${this.cliStatuses[chief].name})`,
+          fallbackReport.title,
+          missionId,
+          {
+            event: wakeEvent,
+            status: freshMission.status,
+            remoteSource: freshMission.remoteSource,
+          }
+        );
+      } else {
+        const lastRep = freshMission.reports[freshMission.reports.length - 1];
+        this.scheduleDriveSync(true);
+        const chiefName = this.cliStatuses[chief]?.name || chief;
+        this.wakeDuetIfEnabled(
+          result.ok ? `Миссия завершена (${chiefName})` : `Ошибка миссии (${chiefName})`,
+          lastRep ? lastRep.title : directive.text.slice(0, 120),
+          missionId,
+          {
+            event: wakeEvent,
+            status: freshMission.status,
+            remoteSource: freshMission.remoteSource,
+          }
+        );
+      }
+    }
+
     void this.refreshQuotas(false);
     if (!result.aborted) {
       void this.drainMissionQueue(missionId);
@@ -2405,10 +2445,23 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     this.store.upsertMission(mission);
     this.emitSnapshot();
 
+    // Avoid waking Duet for its own reports, and defer normal completion wakes while the
+    // Chief turn is still running so Duet wakes once mission.status is actually completed.
+    const deferWakeUntilTurnEnds =
+      mission.status === 'running' &&
+      report.status !== 'needs_approval' &&
+      report.status !== 'blocked';
     this.notifyIfEnabled(
       `Отчёт от ${this.cliStatuses[report.author]?.name || report.author}`,
       report.title,
-      mission.id
+      mission.id,
+      {
+        skipDuetWake: report.author === 'duet' || deferWakeUntilTurnEnds,
+        event: report.status === 'needs_approval' ? 'report_needs_approval' : 'report_submitted',
+        status: mission.status,
+        remoteSource: mission.remoteSource,
+        forceDuetWake: report.status === 'needs_approval',
+      }
     );
 
     return { ok: true, reportId: report.id };
@@ -2458,7 +2511,14 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     this.notifyIfEnabled(
       `Нужен аппрув: ${approval.title}`,
       approval.description.slice(0, 140),
-      mission.id
+      mission.id,
+      {
+        event: 'approval_needed',
+        status: mission.status,
+        remoteSource: mission.remoteSource,
+        approvalId: approval.id,
+        forceDuetWake: true,
+      }
     );
 
     return new Promise((resolve) => {
@@ -2625,18 +2685,55 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     this.runKillers.delete(runId);
   }
 
-  private notifyIfEnabled(title: string, body: string, missionId?: string): void {
+  private wakeDuetIfEnabled(
+    title: string,
+    body: string,
+    missionId?: string,
+    opts?: {
+      event?: string;
+      status?: string;
+      remoteSource?: 'duet' | 'dots';
+      approvalId?: string;
+      forceDuetWake?: boolean;
+    }
+  ): void {
+    const settings = this.store.getSettings();
+    if (!settings.remoteControl?.wakeDuetOnEvents) return;
+    void this.dotsBridge.fireDuetWake(
+      redactSecrets(title).slice(0, 200),
+      {
+        mission_id: missionId,
+        summary: redactSecrets(body).slice(0, 500),
+        ...(opts?.event ? { event: opts.event } : {}),
+        ...(opts?.status ? { status: opts.status } : {}),
+        ...(opts?.remoteSource ? { remote_source: opts.remoteSource } : {}),
+        ...(opts?.approvalId ? { approval_id: opts.approvalId } : {}),
+      },
+      { force: opts?.forceDuetWake }
+    );
+  }
+
+  private notifyIfEnabled(
+    title: string,
+    body: string,
+    missionId?: string,
+    opts?: {
+      skipDuetWake?: boolean;
+      event?: string;
+      status?: string;
+      remoteSource?: 'duet' | 'dots';
+      approvalId?: string;
+      forceDuetWake?: boolean;
+    }
+  ): void {
     const settings = this.store.getSettings();
     if (settings.notificationsEnabled) {
       this.callbacks.onNotify(title, body, missionId);
     }
     // Attention events also refresh the Drive status page right away and wake Claude Duet.
     this.scheduleDriveSync(true);
-    if (settings.remoteControl?.wakeDuetOnEvents) {
-      void this.dotsBridge.fireDuetWake(redactSecrets(title).slice(0, 200), {
-        mission_id: missionId,
-        summary: redactSecrets(body).slice(0, 500),
-      });
+    if (!opts?.skipDuetWake) {
+      this.wakeDuetIfEnabled(title, body, missionId, opts);
     }
   }
 }
