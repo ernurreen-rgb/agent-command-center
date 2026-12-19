@@ -1,8 +1,6 @@
 import React, { useState } from 'react';
 import {
   Brain,
-  Code2,
-  ExternalLink,
   FileText,
   Folder,
   GitBranch,
@@ -27,9 +25,8 @@ import {
   type ProjectContext,
   type WorkspaceMode,
 } from '../types';
-import { formatStopwatch, formatUsageCompact } from '../utils/format';
+import { formatStopwatch } from '../utils/format';
 import { CleanSelect } from './CleanSelect';
-import { isPreviewableFile } from './ReportCard';
 import type { ProjectContextTab } from './ProjectContextModal';
 
 interface TeamDrawerProps {
@@ -54,9 +51,6 @@ interface TeamDrawerProps {
   onRefreshQuotas: () => Promise<void>;
   onOpenQuotas: () => void;
   onOpenAgentContext: (agent: AgentId) => void;
-  onOpenDiff: () => void;
-  onOpenFile: (filePath: string) => void;
-  onOpenRunInCli: (missionId: string, runId: string) => void;
   onDiscardWorktree: () => void;
 }
 
@@ -85,14 +79,9 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
   onRefreshQuotas,
   onOpenQuotas,
   onOpenAgentContext,
-  onOpenDiff,
-  onOpenFile,
-  onOpenRunInCli,
   onDiscardWorktree,
 }) => {
   const [refreshingQuotas, setRefreshingQuotas] = useState(false);
-
-  const runs = mission?.runs ?? [];
 
   const handleRefreshQuotas = async () => {
     setRefreshingQuotas(true);
@@ -110,10 +99,6 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
     : 'Не выбрана';
   const workspaceMode =
     mission && mission.directives.length > 0 ? mission.workspaceMode : settings.workspaceMode;
-
-  const changedFiles = Array.from(
-    new Set((mission?.reports ?? []).flatMap((r) => r.filesChanged))
-  );
 
   const agyQuotas = (authQuotas?.antigravity?.quotas ?? []).filter((q) =>
     q.group.toLowerCase().includes('gemini')
@@ -472,100 +457,6 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
             })}
           </div>
         </section>
-
-        {/* Section 3: Запуски (single-click opens Antigravity UI / native CLI) */}
-        {runs.length > 0 && (
-          <section className="space-y-2">
-            <div className="text-[11.5px] font-medium text-[#8A8983] dark:text-[#7D7C75]">
-              Запуски ({runs.length})
-            </div>
-
-            <div className="space-y-0.5">
-              {runs.map((run) => (
-                <button
-                  key={run.id}
-                  onClick={() => {
-                    if (mission) onOpenRunInCli(mission.id, run.id);
-                  }}
-                  title="Открыть подробности запуска"
-                  className="group w-full flex items-center justify-between gap-2 px-1.5 py-1 rounded-md text-left text-[#3D3D3A] dark:text-[#BDBCB4] hover:bg-[#F7F7F5] dark:hover:bg-[#262523] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] transition cursor-pointer"
-                >
-                  <span className="inline-flex items-center gap-1.5 min-w-0">
-                    {run.status === 'running' ? (
-                      <Loader2 className="w-3.5 h-3.5 text-[#C66547] animate-spin shrink-0" />
-                    ) : (
-                      <Code2 className="w-3.5 h-3.5 text-[#8A8983] shrink-0" />
-                    )}
-                    <span className="truncate text-[12px]">
-                      {AGENT_META[run.agent].label}:{' '}
-                      {run.taskTitle.replace(/^Chief Directive:\s*/i, '')}
-                    </span>
-                  </span>
-                  <span className="inline-flex items-center gap-1.5 shrink-0">
-                    {run.usage?.durationMs && (
-                      <span className="text-[10.5px] font-code text-[#9B9A93]">
-                        {formatUsageCompact({ durationMs: run.usage.durationMs })}
-                      </span>
-                    )}
-                    <ExternalLink className="w-3 h-3 text-[#8A8983] opacity-0 group-hover:opacity-80 transition" />
-                  </span>
-                </button>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {/* Section 4: Изменения (exact Claude Code Desktop bottom-right section) */}
-        {mission && (
-          <section className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11.5px] font-medium text-[#8A8983] dark:text-[#7D7C75]">
-                Изменения
-              </span>
-              <button
-                onClick={onOpenDiff}
-                className="px-2 py-0.5 rounded-md bg-[#F2F1ED] hover:bg-[#E8E6DF] dark:bg-[#2C2B29] dark:hover:bg-[#363532] text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] transition cursor-pointer"
-              >
-                Открыть Diff
-              </button>
-            </div>
-
-            {changedFiles.length === 0 ? (
-              <div className="text-xs text-[#9B9A93] dark:text-[#6E6D66]">
-                Пока нет изменённых файлов
-              </div>
-            ) : (
-              <div className="space-y-1">
-                {changedFiles.slice(0, 8).map((file) => {
-                  const isHtml = isPreviewableFile(file);
-                  return (
-                    <button
-                      key={file}
-                      onClick={() => onOpenFile(file)}
-                      title={isHtml ? `Открыть в превью: ${file}` : `Открыть файл: ${file}`}
-                      className="w-full flex items-center gap-2 text-left text-[12px] text-[#3D3D3A] dark:text-[#C5C4BC] hover:text-[#2C5B8F] dark:hover:text-[#89A8E0] truncate cursor-pointer transition"
-                    >
-                      {isHtml ? (
-                        <ExternalLink className="w-3.5 h-3.5 text-[#4B79A1] dark:text-[#89A8E0] shrink-0" />
-                      ) : (
-                        <Code2 className="w-3.5 h-3.5 text-[#9B9A93] shrink-0" />
-                      )}
-                      <span className="truncate font-code text-[11.5px]">{file}</span>
-                    </button>
-                  );
-                })}
-                {changedFiles.length > 8 && (
-                  <button
-                    onClick={onOpenDiff}
-                    className="text-[11.5px] text-[#8A8983] hover:text-[#1F1F1E] cursor-pointer"
-                  >
-                    Показать ещё ({changedFiles.length - 8})
-                  </button>
-                )}
-              </div>
-            )}
-          </section>
-        )}
       </div>
     </aside>
   );

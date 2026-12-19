@@ -1126,9 +1126,6 @@ export default function App() {
                   void refreshMissionContext(activeMission.id);
                 }
               }}
-              onOpenDiff={() => setDiffOpen(true)}
-              onOpenFile={(f) => void handleOpenFile(f)}
-              onOpenRunInCli={(_missionId, runId) => setViewerRunId(runId)}
               onDiscardWorktree={() => {
                 if (activeMission) void window.commandCenter.discardWorktree(activeMission.id);
               }}
