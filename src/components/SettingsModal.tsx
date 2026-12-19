@@ -83,7 +83,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [showDuetAdvanced, setShowDuetAdvanced] = useState(false);
   const [freshDuetApiKey, setFreshDuetApiKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<
-    'url' | 'prompt' | 'duetUrl' | 'duetPrompt' | 'duetKey' | null
+    'url' | 'prompt' | 'duetUrl' | 'duetPrompt' | 'duetKey' | 'phoneStatus' | null
   >(null);
   const [roleDrafts, setRoleDrafts] = useState<Partial<Record<AgentId, string>>>({});
 
@@ -105,7 +105,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
 
   const copyText = (
-    key: 'url' | 'prompt' | 'duetUrl' | 'duetPrompt' | 'duetKey',
+    key: 'url' | 'prompt' | 'duetUrl' | 'duetPrompt' | 'duetKey' | 'phoneStatus',
     text: string
   ) => {
     void navigator.clipboard.writeText(text);
@@ -743,6 +743,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
 
+                  {dotsStatus?.statusPanelUrl && (
+                    <div className="rounded-lg border p-2 text-xs">
+                      <div>Панель статуса для телефона · только просмотр</div>
+                      {!dotsStatus.tunnelActive && <small>Сейчас адрес доступен только на этом компьютере.</small>}
+                      <code className="break-all select-all">{dotsStatus.statusPanelUrl}</code>{' '}
+                      <button type="button" onClick={() => copyText('phoneStatus',dotsStatus.statusPanelUrl)}>
+                        {copiedKey === 'phoneStatus' ? 'Скопировано' : 'Копировать URL'}
+                      </button>
+                    </div>
+                  )}
                   {dotsStatus?.mcpEndpointUrl && (
                     <div className="flex items-center justify-between gap-2 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#EAEAE6] dark:border-[#343330] px-2.5 py-1.5">
                       <span className="font-code text-[11.5px] text-[#1F1F1E] dark:text-[#ECEBE4] truncate select-all">

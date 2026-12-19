@@ -12,8 +12,10 @@ export function shortPublic(value: unknown, max: number, clean = redactSecrets) 
 export function publicMissionTitle(m: Mission, clean = redactSecrets): string {
   const title = shortPublic(m.title,200,clean);
   const visible = title.replace(/[.…]+$/u,'').trim();
-  return visible && m.directives.some(d => shortPublic(d.text,200,clean).startsWith(visible))
-    ? 'Миссия ' + m.id : title;
+  const rawPrefix = m.title.trim().replace(/[.…]+$/u,'').trim();
+  return rawPrefix && m.directives.some(d => d.text.trim().startsWith(rawPrefix) ||
+    (visible && shortPublic(d.text,200,clean).startsWith(visible)))
+    ? 'Миссия ' + shortPublic(m.id,140,clean) : title;
 }
 
 export function missionNotice(m: Mission, event: string, fallback: string, clean = redactSecrets) {

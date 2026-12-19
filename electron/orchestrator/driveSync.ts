@@ -56,6 +56,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]'],
   [/\b(X-API-Key|x-cc-token)["']?\s*[:=]\s*["']?[^\s"',;]+/gi, '$1: [REDACTED]'],
   [/([?&](?:token|api_key|apikey|secret|access_token|key|code)=)[^&\s"'#]+/gi, '$1[REDACTED]'],
+  [/\bps_[a-f0-9]{64}\b/gi, '[REDACTED]'],
   [/\bcode_[a-f0-9]{20,}\b/gi, '[REDACTED]'],
   [/\b[a-z0-9.-]+\.(?:pinggy-free\.link|pinggy\.link|pinggy\.net)\b/gi, '[tunnel-host]'],
   [/\b(?:acc_status|__Host-acc_status)=[^\s;,'"]+/gi, 'acc_status=[REDACTED]'],

@@ -30,6 +30,7 @@ import type {
 } from './types';
 import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { missionNotice } from './missionNotice';
+import { buildPanelData } from './statusPanel';
 import { RunLogger } from './runLogger';
 import { StateStore } from './store';
 import {
@@ -198,6 +199,12 @@ export class OrchestratorEngine {
       onStatusChanged: () => {
         this.syncDotsStatusIntoAgentMaps();
         this.emitSnapshot();
+      },
+      onGetStatusPanel: () => {
+        this.syncDotsStatusIntoAgentMaps();
+        return buildPanelData({ missions:this.store.getMissions(),live:this.liveAgents,cli:this.cliStatuses,
+          config:this.store.getSettings().agents,remotePaused:this.store.getSettings().remoteControl.paused,
+          clean:s=>this.cleanPublicText(s) });
       },
       onWakeAttempt: (line) => { void this.driveSync?.logRemote(line); },
       onGetTeamStatus: async () => {

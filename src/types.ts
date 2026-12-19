@@ -120,6 +120,7 @@ export interface DotsBridgeStatus {
   port: number;
   localUrl: string;
   publicUrl: string;
+  statusPanelUrl: string;
   mcpEndpointUrl: string;
   duetEndpointUrl: string;
   tunnelActive: boolean;

@@ -12,6 +12,8 @@ import {
   requestedProtocolVersion,
 } from './cloudMcp';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { PanelSessions, credentialBinding, type Binding } from './panelSessions';
+import { statusPage, loginPage, type PanelData } from './statusPanel';
 import { STATE_EVENTS, shortPublic } from './missionNotice';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -99,6 +101,7 @@ export interface DotsTaskRecord {
 }
 
 export interface DotsBridgeCallbacks {
+  onGetStatusPanel?: () => PanelData | Promise<PanelData>;
   onWakeAttempt?: (safeLine: string) => void;
   onStatusChanged: () => void;
   onGetTeamStatus: () => Promise<unknown>;
@@ -641,6 +644,7 @@ export class DotsBridgeServer {
 
   /** Only one desktop consent dialog at a time; short cooldown after a denial/timeout. */
   private consentPending = false;
+  private readonly panelSessions = new PanelSessions();
   private readonly wakeAbort = new AbortController();
   private readonly wakeInFlight = new Set<string>();
   private readonly recentlyWoken = new Map<string,number>();
@@ -840,6 +844,7 @@ export class DotsBridgeServer {
   shutdown(): void {
     this.isShuttingDown = true;
     this.wakeAbort.abort();
+    this.panelSessions.clear();
     this.clearReconnectTimer();
     for (const [taskId, waiter] of Array.from(this.waiters.entries())) {
       waiter.resolve({ ok: false, outputText: '', errorText: 'App closed', aborted: true });
@@ -950,6 +955,14 @@ export class DotsBridgeServer {
   getStatus(): DotsBridgeStatus {
     const localUrl = this.runningPort > 0 ? `http://127.0.0.1:${this.runningPort}` : '';
     const pub = this.getEffectivePublicUrl();
+    let statusPanelUrl = '';
+    try {
+      const u = new URL(pub);
+      if (['http:', 'https:'].includes(u.protocol) && !u.username && !u.password && !u.search && !u.hash)
+        statusPanelUrl = u.origin + '/status';
+    } catch {
+      /* no configured origin */
+    }
     const ngrokExe = findTunnelExecutable('ngrok');
     const cfExe = findTunnelExecutable('cloudflared');
     const sshExe = findTunnelExecutable('ssh');
@@ -984,6 +997,7 @@ export class DotsBridgeServer {
       port: this.runningPort || this.settings.port || 47821,
       localUrl,
       publicUrl: pub,
+      statusPanelUrl,
       mcpEndpointUrl: pub ? `${pub}/mcp` : '',
       duetEndpointUrl: pub ? `${pub}/mcp/duet` : '',
       tunnelActive: Boolean(this.tunnelUrl || this.settings.publicUrl?.trim()),
@@ -1592,7 +1606,7 @@ export class DotsBridgeServer {
    * form) or the local origin. This blocks drive-by requests from arbitrary websites and DNS
    * rebinding (MCP spec: servers MUST validate the Origin header).
    */
-  private isOriginAllowed(originHeader: string | undefined): boolean {
+  private isOriginAllowed(originHeader: string | undefined, req?: http.IncomingMessage): boolean {
     if (!originHeader) return true;
     const origin = originHeader.trim().replace(/\/+$/, '').toLowerCase();
     if (TRUSTED_BROWSER_ORIGINS.has(origin)) return true;
@@ -1606,6 +1620,15 @@ export class DotsBridgeServer {
       })
       .filter(Boolean);
     if (own.includes(origin)) return true;
+    // Only panel callers supply req for forwarded-origin comparison. They require bridge auth
+    // independently of Host/forwarded headers; do not grant this exception to anonymous local MCP.
+    if (req && req.headers['x-forwarded-host'] && this.panelHttps(req)) {
+      try {
+        if (new URL(this.getEffectivePublicUrl(req)).origin.toLowerCase() === origin) return true;
+      } catch {
+        return false;
+      }
+    }
     if (this.runningPort > 0) {
       return (
         origin === `http://127.0.0.1:${this.runningPort}` ||
@@ -1629,13 +1652,13 @@ export class DotsBridgeServer {
     res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate');
   }
 
-  private async readRequestBody(req: http.IncomingMessage): Promise<string> {
+  private async readRequestBody(req: http.IncomingMessage, limit = MAX_REQUEST_BODY_BYTES): Promise<string> {
     const chunks: Buffer[] = [];
     let total = 0;
     for await (const chunk of req) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
-      if (total > MAX_REQUEST_BODY_BYTES) {
+      if (total > limit) {
         throw new Error('Request body too large');
       }
       chunks.push(buf);
@@ -1699,7 +1722,178 @@ export class DotsBridgeServer {
     res.end(JSON.stringify(data));
   }
 
+  private panelHttps(req: http.IncomingMessage): boolean {
+    return Boolean(
+      (req.socket as import('node:tls').TLSSocket).encrypted ||
+        String(req.headers['x-forwarded-proto'] || '')
+          .split(',')[0]
+          .trim()
+          .toLowerCase() === 'https'
+    );
+  }
+
+  private panelCredential(raw: string): Binding | undefined {
+    if (!raw || raw.length > 2048) return undefined;
+    if (this.state.duetApiKey && safeEqual(this.state.duetApiKey, raw)) return credentialBinding('duet', raw);
+    if (this.state.tokens.some((t) => t.expiresAt > Date.now() && safeEqual(t.accessToken, raw)))
+      return credentialBinding('oauth', raw);
+  }
+
+  private activePanelBinding = (binding: Binding) => {
+    const matches = (token: string) =>
+      safeEqual(credentialBinding(binding.kind, token).fingerprint, binding.fingerprint);
+    return binding.kind === 'duet'
+      ? !!this.state.duetApiKey && matches(this.state.duetApiKey)
+      : this.state.tokens.some((t) => t.expiresAt > Date.now() && matches(t.accessToken));
+  };
+
+  private async handleStatus(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+    const api = url.pathname === '/api/status',
+      login = url.pathname === '/status/auth';
+    const nonce = crypto.randomBytes(18).toString('base64');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" +
+        nonce +
+        "'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    );
+    const html = (code: number, body: string) => {
+      res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(body);
+    };
+    const unauthorized = (limited = false) => {
+      res.setHeader('WWW-Authenticate', 'Bearer');
+      if (limited) res.setHeader('Retry-After', '60');
+      if (api) this.sendJson(res, limited ? 429 : 401, { error: limited ? 'rate_limited' : 'unauthorized' });
+      else {
+        const form = this.panelSessions.form(origin, secure);
+        res.setHeader('Set-Cookie',form.cookie);
+        html(limited ? 429 : 401, loginPage(limited, form.proof));
+      }
+    };
+    if (req.method !== (login ? 'POST' : 'GET')) {
+      res.setHeader('Allow', login ? 'POST' : 'GET');
+      this.sendJson(res, 405, { error: 'method_not_allowed' });
+      return;
+    }
+    const forwarded = Boolean(
+      req.headers.forwarded ||
+        req.headers['x-forwarded-host'] ||
+        req.headers['x-forwarded-proto'] ||
+        req.headers['x-forwarded-for']
+    );
+    const loopbackHost = /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers.host || '');
+    const peer = req.socket.remoteAddress || '';
+    const loopbackPeer = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer);
+    const required =
+      this.settings.requireOAuth || this.isPubliclyExposed() || forwarded || !loopbackHost || !loopbackPeer;
+    const external = this.getEffectivePublicUrl(req);
+    const localRequest = !forwarded && loopbackHost && loopbackPeer;
+    const secure = this.panelHttps(req) || (!localRequest && external.startsWith('https://'));
+    let origin: string;
+    try {
+      const u = new URL(localRequest ? (secure ? 'https://' : 'http://') + req.headers.host : external);
+      if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password)
+        throw new Error('Invalid origin');
+      origin = u.origin.toLowerCase();
+    } catch {
+      this.sendJson(res, 400, { error: 'invalid_origin' });
+      return;
+    }
+    // No accepted query parameters. In particular a valid header/cookie does not rescue a token URL.
+    if (url.search) {
+      unauthorized();
+      return;
+    }
+    const from = req.headers.origin;
+    const opaqueForm = login && from === 'null';
+    if ((login && req.headers['sec-fetch-site'] === 'cross-site') ||
+        (from && !opaqueForm && (!this.isOriginAllowed(from, req) || from.toLowerCase() !== origin))) {
+      this.sendJson(res, 403, { error: 'forbidden_origin' });
+      return;
+    }
+    if (login) {
+      if (this.panelSessions.locked(peer)) {
+        unauthorized(true);
+        return;
+      }
+      if ((req.headers['content-type'] || '').split(';')[0].trim() !== 'application/x-www-form-urlencoded') {
+        this.sendJson(res, 415, { error: 'unsupported_media_type' });
+        return;
+      }
+      let form: URLSearchParams;
+      try {
+        form = new URLSearchParams(await this.readRequestBody(req, 8192));
+      } catch {
+        this.sendJson(res, 413, { error: 'request_too_large' });
+        return;
+      }
+      if (opaqueForm && !this.panelSessions.validForm(req.headers.cookie, form.get('proof') || '', origin, secure)) {
+        this.sendJson(res,403,{error:'invalid_form'});return;
+      }
+      const values = form.getAll('token');
+      const binding = values.length === 1 && this.panelCredential(values[0].trim());
+      if (!binding) {
+        this.panelSessions.fail(peer);
+        unauthorized();
+        return;
+      }
+      this.panelSessions.success(peer);
+      res.setHeader('Set-Cookie', this.panelSessions.issue(binding, origin, secure));
+      res.writeHead(303, { Location: '/status' });
+      res.end();
+      return;
+    }
+    const bearer = /^Bearer\s+([^\s]+)$/i.exec(String(req.headers.authorization || ''))?.[1] || '';
+    const binding =
+      this.panelCredential(bearer) || this.panelCredential(String(req.headers['x-api-key'] || '').trim());
+    const session = this.panelSessions.valid(req.headers.cookie, origin, secure, this.activePanelBinding);
+    if (required && !binding && !session) {
+      unauthorized();
+      return;
+    }
+    if (!this.callbacks.onGetStatusPanel) {
+      this.sendJson(res, 503, { error: 'status_unavailable' });
+      return;
+    }
+    // Authenticate first; unauthorized requests must not even obtain the snapshot.
+    const data = await this.callbacks.onGetStatusPanel();
+    // Credentials can be revoked while an asynchronous snapshot is being prepared.
+    if (
+      required &&
+      !(binding && this.activePanelBinding(binding)) &&
+      !this.panelSessions.valid(req.headers.cookie, origin, secure, this.activePanelBinding)
+    ) {
+      unauthorized();
+      return;
+    }
+    if (binding && !api && !session)
+      res.setHeader('Set-Cookie', this.panelSessions.issue(binding, origin, secure));
+    if (api) this.sendJson(res, 200, data);
+    else html(200, statusPage(data, nonce));
+  }
+
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      this.sendJson(res, 400, { error: 'invalid_url' });
+      return;
+    }
+    if (['/status', '/status/', '/api/status', '/status/auth'].includes(reqUrl.pathname)) {
+      try {
+        await this.handleStatus(req, res, reqUrl);
+      } catch {
+        if (!res.headersSent) this.sendJson(res, 503, { error: 'status_unavailable' });
+        else res.end();
+      }
+      return;
+    }
     this.setCorsHeaders(req, res);
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     if (!this.isOriginAllowed(originHeader)) {
@@ -1712,7 +1906,6 @@ export class DotsBridgeServer {
       return;
     }
 
-    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
     const pathname = reqUrl.pathname;
     const origin = this.getEffectivePublicUrl(req);
 
