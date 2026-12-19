@@ -1,4 +1,4 @@
-import { constants, type Stats } from 'node:fs';
+import { constants, type Dirent, type Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -6,12 +6,45 @@ import { createHash } from 'node:crypto';
 import { isAbsoluteLocalSyntax, onLocalVolume } from './localVolume';
 import { isUnlinkedRegular } from './localAudit';
 import { missionWorktreeLocation } from './worktreeLocation';
+import { scratchBaseSpelling } from './privateScratch';
 
 export class PublicError extends Error {}
 export function reject(message: string): never {
   throw new PublicError(message);
 }
-export const key = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+// Windows path keys are case-insensitive and normalized (separators, dot segments, trailing
+// separators, Unicode NFC). A key match is only a prefilter: NTFS case rules differ from
+// JavaScript's (e.g. U+212A KELVIN SIGN lowercases to "k" but is a distinct NTFS name) and a
+// directory may be case-sensitive, so every grant and containment decision is confirmed by the
+// real file identity (see sameId) instead of by string equality.
+export function key(p: string) {
+  if (process.platform !== 'win32') return p;
+  let s = path.win32.normalize(p.normalize('NFC'));
+  if (s.length > path.win32.parse(s).root.length) s = s.replace(/\\+$/, '');
+  return s.toLowerCase();
+}
+/** Exact file identity. bigint: NTFS file IDs exceed 2^53 and lose precision as numbers. */
+export interface FileId {
+  dev: bigint;
+  ino: bigint;
+}
+export const sameId = (a?: FileId, b?: FileId) =>
+  !!a && !!b && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+async function fileId(p: string): Promise<FileId> {
+  const s = await fs.lstat(p, { bigint: true });
+  return { dev: s.dev, ino: s.ino };
+}
+/** A verified directory: the resolved path plus the identity it had when it was approved. */
+export interface RootRef {
+  dir: string;
+  id?: FileId;
+}
+export const LINKS_REFUSED = 'Links are not shared.';
+export const MOUNTS_REFUSED = 'Mounted folders are not shared.';
+export const CHANGED = 'Path changed during verification.';
+/** Entries a walk skips (hidden) instead of failing the whole operation. */
+export const isHiddenEntryError = (e: unknown) =>
+  e instanceof PublicError && (e.message === LINKS_REFUSED || e.message === MOUNTS_REFUSED);
 const winDevice = /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|(?:com|lpt)[1-9¹²³])(?:[.]|$)/i;
 const parts = (s: string) => s.replace(/\\/g, '/').split('/');
 const privateDirs = new Set([
@@ -144,8 +177,9 @@ export function inside(root: string, target: string) {
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 // Reject mapped volumes and every link before following filesystem lookups. The untrusted
-// request string is matched in memory before this function is called.
-async function linkFreeWalk(p: string): Promise<{ path: string; stat: Stats }> {
+// request string is matched in memory before this function is called. `chain` holds the lstat
+// of every component, from the volume root (index 0) to the target.
+async function linkFreeWalk(p: string): Promise<{ path: string; stat: Stats; chain: Stats[] }> {
   const { root } = path.parse(p);
   const segments = p.slice(root.length).split(path.sep).filter(Boolean);
   if (!isAbsoluteLocalSyntax(p) || segments.some(badPathPart)) reject('Local path required.');
@@ -153,20 +187,134 @@ async function linkFreeWalk(p: string): Promise<{ path: string; stat: Stats }> {
     reject('A verified local volume is required.');
   let cur = root,
     stat = await fs.lstat(cur);
-  if (stat.isSymbolicLink()) reject('Links are not shared.');
+  const chain = [stat];
+  if (stat.isSymbolicLink()) reject(LINKS_REFUSED);
   for (const part of segments) {
     cur = path.join(cur, part);
     if (!(await onLocalVolume(cur))) reject('A verified local volume is required.');
     stat = await fs.lstat(cur);
-    if (stat.isSymbolicLink()) reject('Links are not shared.');
+    chain.push(stat);
+    if (stat.isSymbolicLink()) reject(LINKS_REFUSED);
   }
-  return { path: cur, stat };
+  return { path: cur, stat, chain };
 }
-export async function localPath(p: string): Promise<{ path: string; stat: Stats }> {
+export interface Resolved {
+  path: string;
+  stat: Stats;
+  id: FileId;
+}
+export async function localPath(p: string): Promise<Resolved> {
   const walked = await linkFreeWalk(p);
   const real = await fs.realpath(walked.path);
-  if (key(real) !== key(walked.path)) reject('Links are not shared.');
-  return { path: real, stat: walked.stat };
+  if (key(real) !== key(walked.path)) reject(LINKS_REFUSED);
+  return { path: real, stat: walked.stat, id: await fileId(walked.path) };
+}
+
+// Linux bind mounts are neither links nor (on the same filesystem) a device change, and realpath
+// keeps their spelling. The kernel mount table is the authority: no mount point may lie strictly
+// between an approved root and anything read beneath it.
+const unescapeMount = (s: string) =>
+  s.replace(/\\([0-7]{3})/g, (_, n: string) => String.fromCharCode(parseInt(n, 8)));
+export function parseMountPoints(mountinfo: string): string[] {
+  return mountinfo.split('\n').flatMap((line) => {
+    const at = line.split(' - ')[0]?.split(' ')[4];
+    return at && at.startsWith('/') ? [unescapeMount(at)] : [];
+  });
+}
+export function mountBetween(root: string, target: string, points: readonly string[]) {
+  return points.some((m) => key(m) !== key(root) && inside(root, m) && inside(m, target));
+}
+let mountOverride: readonly string[] | undefined;
+let mountCache: { until: number; points: string[] } | undefined;
+/** Test seam: pretend these are mount points (on any platform); undefined restores the OS view. */
+export function setMountPointsForTests(points?: readonly string[]) {
+  mountOverride = points;
+  mountCache = undefined;
+}
+async function mountPoints(): Promise<readonly string[]> {
+  if (mountOverride) return mountOverride;
+  if (process.platform !== 'linux') return []; // Windows/macOS mounts change the device or realpath
+  if (mountCache && Date.now() < mountCache.until) return mountCache.points;
+  let text: string;
+  try {
+    text = await fs.readFile('/proc/self/mountinfo', 'utf8');
+  } catch {
+    reject('The local mount table could not be verified.');
+  }
+  if (text.length > 4 * 1024 * 1024) reject('The local mount table could not be verified.');
+  const points = parseMountPoints(text);
+  mountCache = { until: Date.now() + 2000, points };
+  return points;
+}
+
+/**
+ * Resolves `rel` beneath an approved directory. The target must be link-free, inside the root by
+ * real path, on the root's device all the way down, with no mount point between them, and (when
+ * the root carries its approved identity) the root must still be that same directory.
+ */
+export async function checkedTarget(base: string | RootRef, rel: string): Promise<Resolved> {
+  const root = path.resolve(typeof base === 'string' ? base : base.dir),
+    pinned = typeof base === 'string' ? undefined : base.id;
+  const dest = path.resolve(root, rel);
+  if (!inside(root, dest)) reject('Path outside project.');
+  const walked = await linkFreeWalk(dest);
+  const real = await fs.realpath(walked.path);
+  if (key(real) !== key(walked.path)) reject(LINKS_REFUSED);
+  if (!inside(root, real)) reject('Path outside project.');
+  const depth = root.slice(path.parse(root).root.length).split(path.sep).filter(Boolean).length;
+  const below = walked.chain.slice(depth);
+  if (!below.length || below.some((s) => s.dev !== below[0].dev)) reject(MOUNTS_REFUSED);
+  if (mountBetween(root, real, await mountPoints())) reject(MOUNTS_REFUSED);
+  const id = await fileId(walked.path);
+  if (pinned) {
+    const now = depth === walked.chain.length - 1 ? id : await fileId(root);
+    if (!sameId(now, pinned)) reject(CHANGED);
+  }
+  return { path: real, stat: walked.stat, id };
+}
+
+/**
+ * Lists a directory without letting it be swapped between the check and the read. The checked
+ * directory is held open and must keep its identity; on Linux the entries are read through that
+ * very handle (/proc/self/fd), elsewhere the path is re-verified after the listing. Callers must
+ * still re-verify each entry (checkedTarget) right before using it.
+ */
+export async function readPinnedDir(
+  base: string | RootRef,
+  rel: string,
+  take: (entry: Dirent) => boolean
+): Promise<Resolved & { entries: Dirent[] }> {
+  const before = await checkedTarget(base, rel);
+  if (!before.stat.isDirectory()) reject('Expected a project directory.');
+  const handle = await fs.open(
+    before.path,
+    constants.O_RDONLY | (constants.O_DIRECTORY || 0) | (constants.O_NOFOLLOW || 0)
+  );
+  try {
+    const held = await handle.stat({ bigint: true });
+    if (!held.isDirectory() || !sameId(held, before.id)) reject(CHANGED);
+    let source = before.path;
+    if (process.platform === 'linux') {
+      const viaHandle = '/proc/self/fd/' + handle.fd;
+      const st = await fs.stat(viaHandle, { bigint: true }).catch(() => undefined);
+      if (st && sameId(st, held)) source = viaHandle;
+    }
+    const entries: Dirent[] = [];
+    const dir = await fs.opendir(source);
+    try {
+      for (let e = await dir.read(); e; e = await dir.read()) {
+        if (!take(e)) break;
+        entries.push(e);
+      }
+    } finally {
+      await dir.close();
+    }
+    const [after, still] = await Promise.all([checkedTarget(base, rel), handle.stat({ bigint: true })]);
+    if (!sameId(after.id, held) || !sameId(still, held)) reject(CHANGED);
+    return { ...before, entries };
+  } finally {
+    await handle.close();
+  }
 }
 const shortName = /^[^\s.~]{1,6}~[1-9]\d*(?:\.[^\s.]{1,3})?$/;
 // Windows may spell %TEMP% with 8.3 short names (C:\Users\RUNNER~1\AppData\Local\Temp), which
@@ -211,27 +359,24 @@ export async function localTempDir(raw = os.tmpdir()): Promise<{ path: string; s
   }
   return localPath(long);
 }
-export async function checkedTarget(root: string, rel: string) {
-  const dest = path.resolve(root, rel);
-  if (!inside(root, dest)) reject('Path outside project.');
-  const result = await localPath(dest);
-  if (!inside(root, result.path)) reject('Path outside project.');
-  return result;
-}
-export async function openRegular(p: string) {
-  const before = (await localPath(p)).stat;
-  if (!isUnlinkedRegular(before)) reject('Only regular unlinked files are shared.');
+/**
+ * Opens a verified regular file. `expected` is the identity the caller checked (checkedTarget):
+ * the opened handle must be that very file, so nothing can be swapped in between check and use.
+ */
+export async function openRegular(p: string, expected?: FileId) {
+  const before = await localPath(p);
+  if (!isUnlinkedRegular(before.stat)) reject('Only regular unlinked files are shared.');
+  if (expected && !sameId(before.id, expected)) reject('File changed during verification.');
   const file = await fs.open(
     p,
     constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0)
   );
   try {
-    const st = await file.stat(),
-      after = (await localPath(p)).stat;
+    const [st, held, after] = await Promise.all([file.stat(), file.stat({ bigint: true }), localPath(p)]);
     if (
       !isUnlinkedRegular(st) ||
-      !isUnlinkedRegular(after) ||
-      [before, after].some((s) => s.dev !== st.dev || s.ino !== st.ino)
+      !isUnlinkedRegular(after.stat) ||
+      [before.id, after.id, expected ?? before.id].some((id) => !sameId(id, held))
     )
       reject('File changed during verification.');
     return { file, stat: st };
@@ -262,20 +407,42 @@ export async function linkedGitDirs(wt: string, parents: readonly string[], bran
   if (!hint || /^[\\/]{2}/.test(hint) || /[\0\r\n]/.test(hint)) reject('Unsupported Git worktree.');
   const admin = path.resolve(wt, hint),
     common = path.dirname(path.dirname(admin));
-  if (
-    key(path.basename(path.dirname(admin))) !== 'worktrees' ||
-    key(path.basename(common)) !== '.git' ||
-    !parents.some((g) => key(path.join(g, '.git')) === key(common)) ||
-    !/^[a-z0-9._-]{1,150}$/i.test(path.basename(admin))
-  )
-    reject('Worktree and its parent repository must both be approved.');
+  const approvedParent = async () => {
+    // The pointer's repository must be an approved parent's .git by identity, not only by a
+    // case-insensitive spelling (a case-sensitive folder may hold "Repo" and "repo").
+    const candidates = parents.filter((g) => key(path.join(g, '.git')) === key(common));
+    if (!candidates.length) return undefined; // no filesystem lookup of an unrelated pointer
+    const real = await localPath(common).catch(() => undefined);
+    if (!real?.stat.isDirectory()) return undefined;
+    for (const g of candidates) {
+      const theirs = await localPath(path.join(g, '.git')).catch(() => undefined);
+      if (theirs && sameId(theirs.id, real.id)) return { parent: g, id: real.id };
+    }
+    return undefined;
+  };
+  const parent =
+    key(path.basename(path.dirname(admin))) === 'worktrees' &&
+    key(path.basename(common)) === '.git' &&
+    /^[a-z0-9._-]{1,150}$/i.test(path.basename(admin))
+      ? await approvedParent()
+      : undefined;
+  if (!parent) reject('Worktree and its parent repository must both be approved.');
   const back = await adminText(path.join(admin, 'gitdir'));
   const comp = await adminText(path.join(admin, 'commondir'), 256);
   if (key(path.resolve(admin, back)) !== key(own) || key(path.resolve(admin, comp)) !== key(common))
     reject('Unsupported Git worktree.');
+  const [ownId, backId, compId] = await Promise.all(
+    [own, path.resolve(admin, back), path.resolve(admin, comp)].map((p) =>
+      localPath(p).then(
+        (r) => r.id,
+        () => undefined
+      )
+    )
+  );
+  if (!sameId(backId, ownId) || !sameId(compId, parent.id)) reject('Unsupported Git worktree.');
   if (branch && (await adminText(path.join(admin, 'HEAD'))) !== 'ref: refs/heads/' + branch)
     reject('Worktree does not match the registered mission branch.');
-  return { admin, common };
+  return { admin, common, parent: parent.parent };
 }
 
 export interface RootMission {
@@ -293,12 +460,15 @@ export interface RootContext {
   privateTrees?: readonly string[];
   homeDir?: string;
 }
-export interface ProjectRoot {
+export interface ProjectRoot extends RootRef {
   dir: string;
   label: string;
   missionId?: string;
   approved: readonly string[];
 }
+/** Same approved directory by identity (when both carry one) and by label. */
+export const sameRoot = (a: ProjectRoot, b: ProjectRoot) =>
+  a.label === b.label && (!a.id || !b.id || sameId(a.id, b.id));
 export const rootLabel = (p: string) =>
   'project:' + createHash('sha256').update(key(p)).digest('hex').slice(0, 24);
 function literalAbs(s: unknown): s is string {
@@ -328,8 +498,9 @@ export async function resolveAllowedProjectRoot(
   const normalized = (p: unknown) => (literalAbs(p) ? path.resolve(p) : undefined);
   const privateTrees = (ctx.privateTrees ?? []).filter(literalAbs).map((p) => path.resolve(p));
   const privateWorktreeHome = path.join(home, '.agent-command-center');
-  // Both the raw and the verified (8.3-expanded) spelling of the OS temp directory.
-  const tempDirs = [path.resolve(os.tmpdir())];
+  // Both the raw and the verified (8.3-expanded) spelling of the OS temp directory, and the
+  // private Git scratch location: no shared root may contain either.
+  const tempDirs = [path.resolve(os.tmpdir()), path.resolve(scratchBaseSpelling())];
   const verifiedTemp = await localTempDir().then(
     (t) => t.path,
     () => undefined
@@ -361,6 +532,14 @@ export async function resolveAllowedProjectRoot(
     .map((p) => path.resolve(p))
     .filter((p) => safeRoot(p) || (inside(privateWorktreeHome, p) && safeRoot(p, true)));
   const explicit = (p: string) => grants.some((s) => key(s) === key(p));
+  // Identity of every grant as the owner spelled it. A spelling match (explicit) is only a
+  // prefilter; access requires the very same directory (granted by identity).
+  const grantIds = new Map<string, FileId[]>();
+  for (const g of grants) {
+    const real = await localPath(g).catch(() => undefined);
+    if (real?.stat.isDirectory()) grantIds.set(key(g), [...(grantIds.get(key(g)) ?? []), real.id]);
+  }
+  const granted = (p: string, id: FileId) => (grantIds.get(key(p)) ?? []).some((g) => sameId(g, id));
   const rows = mid !== undefined ? [mission!] : ctx.missions;
   const wx = (p: string) =>
     rows.filter(
@@ -392,11 +571,23 @@ export async function resolveAllowedProjectRoot(
   for (const c of choices) {
     const dir = c.dir;
     if (!dir) continue;
+    // Resolved only once a spelling matched a grant (no probe of an arbitrary registered path),
+    // and never with a raw filesystem error.
+    let selected: Resolved | null | undefined;
+    const resolved = async () =>
+      selected === undefined
+        ? (selected = await localPath(dir).then(
+            (r) => (r.stat.isDirectory() ? r : null),
+            () => null
+          ))
+        : selected;
+    const directMatch = explicit(dir) ? await resolved() : null;
+    const direct = !!directMatch && granted(dir, directMatch.id);
     // A designated worktree may inherit access only from its explicitly shared parent, at the
     // exact ACC-managed location, with reciprocal Git pointers and the assigned mission branch.
     let inherited = false;
     const owner = c.owner ?? rows.find((m) => key(normalized(m.projectPath) ?? '') === key(dir));
-    if (!explicit(dir) || inside(privateWorktreeHome, dir)) {
+    if (!direct || inside(privateWorktreeHome, dir)) {
       for (const row of owner ? [owner] : wx(dir)) {
         const parent = normalized(row.projectPath);
         if (
@@ -409,9 +600,11 @@ export async function resolveAllowedProjectRoot(
           !/^m_[a-f0-9]{12}$/i.test(row.id)
         )
           continue;
+        const parentReal = await localPath(parent).catch(() => undefined);
+        if (!parentReal || !granted(parent, parentReal.id)) continue;
         const expected = missionWorktreeLocation(parent, row.id, home);
         if (
-          (key(dir) !== key(expected.managed) && !(explicit(dir) && key(dir) === key(expected.legacy))) ||
+          (key(dir) !== key(expected.managed) && !(direct && key(dir) === key(expected.legacy))) ||
           row.worktreeBranch !== expected.branch
         )
           continue;
@@ -424,14 +617,19 @@ export async function resolveAllowedProjectRoot(
         }
       }
     }
-    if ((!explicit(dir) && !inherited) || (!inherited && !safeRoot(dir))) continue;
-    try {
-      const selected = await localPath(dir);
-      if (!selected.stat.isDirectory()) continue;
-      return { dir: selected.path, label: rootLabel(selected.path), missionId: owner?.id, approved: grants };
-    } catch {
-      /* No raw filesystem error or probe of an arbitrary remote path. */
-    }
+    if ((!direct && !inherited) || (!inherited && !safeRoot(dir))) continue;
+    const chosen = await resolved();
+    if (!chosen) continue;
+    // Re-verify right before handing the root out: still the same directory that was checked.
+    const now = await localPath(dir).catch(() => undefined);
+    if (!now || !sameId(now.id, chosen.id) || key(now.path) !== key(chosen.path)) continue;
+    return {
+      dir: chosen.path,
+      label: rootLabel(chosen.path),
+      missionId: owner?.id,
+      approved: grants,
+      id: chosen.id,
+    };
   }
   reject('Project not approved for sharing or not available.');
 }

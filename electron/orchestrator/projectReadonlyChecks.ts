@@ -5,22 +5,24 @@ import { StringDecoder } from 'node:string_decoder';
 import {
   checkedTarget,
   inside,
+  isHiddenEntryError,
   linkedGitDirs,
-  PublicError,
   validateRelative,
   key,
-  localPath,
   localTempDir,
   openRegular,
+  readPinnedDir,
   reject,
   skipped,
+  type FileId,
   type ProjectRoot,
+  type RootRef,
 } from './projectReadonlyPaths';
 import { publicText, safeError, type Args, type Clean } from './projectReadonlyTools';
 import { redactSecrets } from './driveSync';
-import { onLocalVolume } from './localVolume';
 import { isUnlinkedRegular } from './localAudit';
 import { systemGit } from './systemGit';
+import { restrictToOwner, scratchBaseSpelling } from './privateScratch';
 
 export const CHECK_NAMES = ['typecheck', 'test', 'build', 'git_status', 'git_log', 'git_diff_stat'] as const;
 const aliases = new Map<string, string>([
@@ -58,8 +60,8 @@ function tick(j: Job) {
   ready(j);
   if (++j.entries > 30_000) reject('Repository exceeds the bounded Git view.');
 }
-async function fileBytes(p: string, cap: number) {
-  const { file, stat } = await openRegular(p);
+async function fileBytes(p: string, cap: number, id?: FileId) {
+  const { file, stat } = await openRegular(p, id);
   try {
     if (stat.size > cap) reject('Repository exceeds the bounded Git view.');
     const data = Buffer.alloc(stat.size);
@@ -82,9 +84,10 @@ async function makeScratchParent(dst: string, j: Job) {
     j.dirs.add(d);
   }
 }
-async function copyOne(src: string, dst: string, j: Job) {
+// `id` is the identity verified by checkedTarget: the copy reads that very file.
+async function copyOne(src: string, dst: string, j: Job, id: FileId) {
   ready(j);
-  const { file, stat } = await openRegular(src);
+  const { file, stat } = await openRegular(src, id);
   try {
     if (stat.size > Math.min(fileLimit, budgetLimit - j.bytes))
       reject('Repository exceeds the bounded Git view.');
@@ -115,38 +118,61 @@ async function copyOne(src: string, dst: string, j: Job) {
   }
 }
 const missing = (e: unknown) => (e as NodeJS.ErrnoException)?.code === 'ENOENT';
-async function copyIfPresent(a: string, b: string, j: Job) {
+// Resolve (link-free, same device, no mount point, pinned base) right before the copy.
+async function copyFrom(base: RootRef, rel: string, dst: string, j: Job) {
+  const t = await checkedTarget(base, rel);
+  if (!isUnlinkedRegular(t.stat)) reject('Unsupported linked Git metadata.');
+  await copyOne(t.path, dst, j, t.id);
+}
+async function copyIfPresent(base: RootRef, rel: string, dst: string, j: Job) {
   try {
-    await copyOne(a, b, j);
+    await copyFrom(base, rel, dst, j);
   } catch (e) {
     if (!missing(e)) throw e;
   }
 }
-async function walkMetadata(src: string, dst: string, j: Job, kind: 'refs' | 'objects', rel = '', depth = 0) {
+async function walkMetadata(
+  git: RootRef,
+  top: 'refs' | 'objects',
+  dst: string,
+  j: Job,
+  rel = '',
+  depth = 0
+) {
   if (depth > 48) reject('Repository exceeds the bounded Git view.');
-  const dir = await checkedTarget(src, rel);
-  if (!dir.stat.isDirectory()) reject('Unsupported repository layout.');
-  const entries = await fs.opendir(dir.path);
-  for await (const e of entries) {
+  const here = rel ? top + '/' + rel : top;
+  const { entries } = await readPinnedDir(git, here, () => {
     tick(j);
+    return true;
+  });
+  for (const e of entries) {
     const r = rel ? rel + '/' + e.name : e.name;
     if (
-      kind === 'refs'
+      top === 'refs'
         ? !/^(?:heads|tags|remotes)(?:\x2f[a-z0-9_.-]+)*$/i.test(r) ||
           r.split('/').some((s) => s === '.' || s === '..')
         : !/^(?:[0-9a-f]{2}(?:\x2f[0-9a-f]{38})?|pack(?:\x2fpack-[0-9a-f]{40}\.(?:pack|idx))?)$/.test(r)
     )
       continue;
     if (e.isSymbolicLink()) reject('Unsupported linked Git metadata.');
-    if (e.isDirectory()) await walkMetadata(src, dst, j, kind, r, depth + 1);
-    else if (e.isFile()) await copyOne(path.join(src, r), path.join(dst, r), j);
+    if (e.isDirectory()) await walkMetadata(git, top, dst, j, r, depth + 1);
+    else if (e.isFile()) await copyFrom(git, top + '/' + r, path.join(dst, top, r), j);
     else reject('Unsupported linked Git metadata.');
   }
 }
-async function gitDirs(root: ProjectRoot) {
-  const own = path.join(root.dir, '.git'),
-    target = await localPath(own);
-  return target.stat.isDirectory() ? { admin: own, common: own } : linkedGitDirs(root.dir, root.approved);
+async function gitDirs(root: ProjectRoot): Promise<{ admin: RootRef; common: RootRef }> {
+  const own = await checkedTarget(root, '.git');
+  if (own.stat.isDirectory()) {
+    const ref = { dir: own.path, id: own.id };
+    return { admin: ref, common: ref };
+  }
+  const { admin, common, parent } = await linkedGitDirs(root.dir, root.approved);
+  // Same device / no mount point between the approved parent and its Git directories.
+  const [a, c] = await Promise.all(
+    [admin, common].map((p) => checkedTarget(parent, path.relative(parent, p)))
+  );
+  if (!a.stat.isDirectory() || !c.stat.isDirectory()) reject('Unsupported Git worktree.');
+  return { admin: { dir: a.path, id: a.id }, common: { dir: c.path, id: c.id } };
 }
 // Only inert metadata enters this private disposable view. Git never reads the live
 // repo's config, alternates, includes, filters or hooks. The working files are staged
@@ -157,23 +183,23 @@ async function snapshotData(root: ProjectRoot, tmp: string, j: Job, index: boole
     git = path.join(tmp, 'repository');
   for (const dir of [wt, git, path.join(git, 'refs'), path.join(git, 'objects'), path.join(tmp, 'empty')])
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  await copyOne(path.join(admin, 'HEAD'), path.join(git, 'HEAD'), j);
-  for (const f of ['packed-refs', 'shallow']) await copyIfPresent(path.join(common, f), path.join(git, f), j);
-  if (index) await copyIfPresent(path.join(admin, 'index'), path.join(git, 'index'), j);
-  await walkMetadata(path.join(common, 'refs'), path.join(git, 'refs'), j, 'refs');
-  await walkMetadata(path.join(common, 'objects'), path.join(git, 'objects'), j, 'objects');
+  await copyFrom(admin, 'HEAD', path.join(git, 'HEAD'), j);
+  for (const f of ['packed-refs', 'shallow']) await copyIfPresent(common, f, path.join(git, f), j);
+  if (index) await copyIfPresent(admin, 'index', path.join(git, 'index'), j);
+  await walkMetadata(common, 'refs', git, j);
+  await walkMetadata(common, 'objects', git, j);
   return { wt, git };
 }
 const trackedKey = key;
-async function addTracked(src: string, dst: string, j: Job, rel: string) {
+async function addTracked(root: RootRef, dst: string, j: Job, rel: string) {
   tick(j);
   try {
-    const entry = await checkedTarget(src, rel);
-    if (isUnlinkedRegular(entry.stat)) await copyOne(entry.path, path.join(dst, rel), j);
+    const entry = await checkedTarget(root, rel);
+    if (isUnlinkedRegular(entry.stat)) await copyOne(entry.path, path.join(dst, rel), j, entry.id);
     else j.hidden.add(rel);
   } catch (e) {
     if (missing(e)) return;
-    if (e instanceof PublicError && e.message === 'Links are not shared.') {
+    if (isHiddenEntryError(e)) {
       j.hidden.add(rel);
       return;
     }
@@ -190,47 +216,63 @@ async function snapshotWork(
   const attrs = new Set<string>(['.gitattributes']);
   const trackedCanonical = new Set([...tracked].map(trackedKey));
   for (const r of tracked) {
-    await addTracked(root.dir, dst, j, r);
+    await addTracked(root, dst, j, r);
     let d = path.posix.dirname(r);
     while (d !== '.') {
       attrs.add(d + '/.gitattributes');
       d = path.posix.dirname(d);
     }
   }
-  for (const r of attrs) if (!tracked.has(r)) await addTracked(root.dir, dst, j, r);
+  for (const r of attrs) if (!tracked.has(r)) await addTracked(root, dst, j, r);
   if (!withUntracked) return;
   const attrsCanonical = new Set([...attrs].map(trackedKey));
   const visit = async (rel: string, depth: number) => {
     if (depth > 48) reject('Repository exceeds the bounded Git view.');
-    const dir = await checkedTarget(root.dir, rel);
-    if (!dir.stat.isDirectory()) return;
-    const entries = await fs.opendir(dir.path);
-    for await (const e of entries) {
-      tick(j);
+    // The directory is pinned while it is listed (see readPinnedDir), and every entry is
+    // re-verified from the approved root right before it is used, so a folder swapped for a
+    // junction, link or mount between the check and the use contributes no outside names.
+    let entries;
+    try {
+      ({ entries } = await readPinnedDir(root, rel || '.', () => {
+        tick(j);
+        return true;
+      }));
+    } catch (e) {
+      if (!rel || !(isHiddenEntryError(e) || missing(e))) throw e;
+      j.hidden.add(rel);
+      return;
+    }
+    for (const e of entries) {
       const r = rel ? rel + '/' + e.name : e.name,
         name = e.name.toLowerCase();
       if (r.length > 2048 || e.name.includes('\\') || skipped(r)) continue;
-      const source = path.join(dir.path, e.name);
-      if (!(await onLocalVolume(source))) {
-        j.hidden.add(r);
-        continue;
-      }
       if (e.isSymbolicLink()) {
         j.hidden.add(r);
         continue;
       }
-      if (e.isDirectory()) {
+      if (!e.isDirectory() && (!e.isFile() || trackedCanonical.has(trackedKey(r)))) continue;
+      let entry;
+      try {
+        entry = await checkedTarget(root, r);
+      } catch (err) {
+        if (missing(err)) continue;
+        if (isHiddenEntryError(err)) {
+          j.hidden.add(r);
+          continue;
+        }
+        throw err;
+      }
+      if (entry.stat.isDirectory()) {
         await visit(r, depth + 1);
         continue;
       }
-      if (!e.isFile() || trackedCanonical.has(trackedKey(r))) continue;
-      const st = await fs.lstat(source);
-      if (!isUnlinkedRegular(st)) {
+      if (trackedCanonical.has(trackedKey(r))) continue;
+      if (!isUnlinkedRegular(entry.stat)) {
         j.hidden.add(r);
         continue;
       }
       if (name === '.gitignore' || name === '.gitattributes') {
-        if (!attrsCanonical.has(trackedKey(r))) await copyOne(source, path.join(dst, r), j);
+        if (!attrsCanonical.has(trackedKey(r))) await copyOne(entry.path, path.join(dst, r), j, entry.id);
       } else {
         // Porcelain only needs untracked names, not their contents or size, for these entries.
         const file = path.join(dst, r);
@@ -419,6 +461,21 @@ async function gitRun(
     if (j.signal.aborted) cancel();
   });
 }
+const SCRATCH_REFUSED = 'Project contains the temporary directory.';
+async function privateScratchBase(shared: readonly string[]): Promise<string> {
+  const wanted = path.resolve(scratchBaseSpelling());
+  if (shared.some((r) => inside(r, wanted))) reject(SCRATCH_REFUSED);
+  await fs.mkdir(wanted, { recursive: true, mode: 0o700 });
+  // Link-free on a verified local volume (an 8.3 spelling of the profile is tolerated).
+  const base = (await localTempDir(wanted)).path;
+  if (shared.some((r) => inside(r, base))) reject(SCRATCH_REFUSED);
+  try {
+    await restrictToOwner(base);
+  } catch {
+    reject('Private scratch directory could not be secured.');
+  }
+  return base;
+}
 export interface CheckResult {
   ok: boolean;
   check: string;
@@ -441,6 +498,8 @@ export class ProjectCheckRunner {
       timeoutMs?: number;
       tailBytes?: number;
       onGitSpawn?: (pid: number) => void;
+      /** Observes the private per-run scratch directory (tests). */
+      onScratch?: (dir: string) => void;
       armTimeout?: (expire: () => void) => () => void;
     } = {}
   ) {}
@@ -469,7 +528,8 @@ export class ProjectCheckRunner {
       // Preflight only. A package script and its hooks are project code, not read-only
       // operations. There is no verified isolated runner provisioned on the desktop.
       try {
-        const { data } = await fileBytes(path.join(root.dir, 'package.json'), 512 * 1024);
+        const manifest = await checkedTarget(root, 'package.json');
+        const { data } = await fileBytes(manifest.path, 512 * 1024, manifest.id);
         const { scripts } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
         if (!scripts || typeof scripts[check] !== 'string' || !scripts[check].trim())
           return refuse('The requested package script is not declared.');
@@ -502,12 +562,16 @@ export class ProjectCheckRunner {
       })();
     const tail = new RecordTail(this.options.tailBytes);
     try {
-      const localTemp = (await localTempDir()).path;
-      // Scratch data must never be reachable through any shared root, not only this one.
-      if ([root.dir, ...root.approved].some((r) => inside(r, localTemp)))
-        reject('Project contains the temporary directory.');
-      tmp = await fs.mkdtemp(path.join(localTemp, 'acc-ro-git-'));
-      const exe = await systemGit(root, [localTemp]);
+      // Scratch data must never be reachable through any shared root, not only this one, and
+      // lives in a per-user owner-only directory, never in a possibly shared %TEMP%.
+      const scratch = await privateScratchBase([root.dir, ...root.approved]);
+      tmp = await fs.mkdtemp(path.join(scratch, 'git-'));
+      this.options.onScratch?.(tmp);
+      const verifiedTemp = await localTempDir().then(
+        (t) => [t.path],
+        () => []
+      );
+      const exe = await systemGit(root, [scratch, ...verifiedTemp]);
       const view = await snapshotData(root, tmp, j, check !== 'git_log'),
         temp = tmp;
       const run = (args: string[], sep: string, f: (s: string) => void) =>

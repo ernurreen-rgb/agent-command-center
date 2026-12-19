@@ -6,11 +6,16 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { beforeAll, afterAll, beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import {
+  key,
+  mountBetween,
+  parseMountPoints,
   resolveAllowedProjectRoot,
   rootLabel,
+  setMountPointsForTests,
   windowsShortNamePairs,
   type ProjectRoot,
 } from '../electron/orchestrator/projectReadonlyPaths';
+import { currentUserSid, isOwnerOnlySddl, scratchBaseSpelling } from '../electron/orchestrator/privateScratch';
 import {
   ProjectCheckRunner,
   readProjectFile,
@@ -24,7 +29,7 @@ import { redactSecrets } from '../electron/orchestrator/driveSync';
 import { gitCandidates } from '../electron/orchestrator/systemGit';
 import { auditArgs } from '../electron/orchestrator/projectReadonlyAudit';
 import { isAbsoluteLocalSyntax, parseWindowsVolumes } from '../electron/orchestrator/localVolume';
-import { withPrivatePaths } from '../electron/orchestrator/projectReadonlyText';
+import { redactAssignments, redactUserinfo, withPrivatePaths } from '../electron/orchestrator/projectReadonlyText';
 import { missionWorktreeLocation } from '../electron/orchestrator/worktreeLocation';
 import { appendLocalAudit, isUnlinkedRegular } from '../electron/orchestrator/localAudit';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
@@ -629,20 +634,16 @@ describe('read-only Git checks', () => {
         }
       };
       expect(await withTemp(short)).toMatchObject({ ok: true, check: 'git_status', exit_code: 0 });
-      expect(await withTemp(junction)).toMatchObject({ ok: false, error: 'Links are not shared.' });
+      // The scratch view lives in the private per-user directory, not in %TEMP%: a junctioned
+      // %TEMP% neither blocks the check nor receives anything.
+      expect(await withTemp(junction)).toMatchObject({ ok: true, check: 'git_status', exit_code: 0 });
       expect(fs.readdirSync(long)).toEqual([]);
-      // The expanded spelling counts for every shared root: no scratch view inside another
-      // approved project, and no approval of a directory that contains %TEMP%.
-      const sharesLong = { ...root, approved: [...root.approved, long] },
-        approvesLong = { projectPath: long, approvedRoots: [long], missions: [] };
+      // The expanded spelling still counts for root approval: no directory containing %TEMP%.
+      const approvesLong = { projectPath: long, approvedRoots: [long], missions: [] };
       fs.mkdirSync(path.join(long, 'tmp'));
       vi.stubEnv('TEMP', path.join(short, 'tmp'));
       vi.stubEnv('TMP', path.join(short, 'tmp'));
       try {
-        expect(await new ProjectCheckRunner().run(sharesLong, { check: 'git_log' })).toMatchObject({
-          ok: false,
-          error: 'Project contains the temporary directory.',
-        });
         await expect(resolveAllowedProjectRoot(approvesLong, {})).rejects.toThrow('approved');
       } finally {
         vi.unstubAllEnvs();
@@ -664,6 +665,383 @@ describe('read-only Git checks', () => {
     t.add('a'.repeat(40));
     t.add('[REDACTED]');
     expect(t.output).toBe('[REDACTED]');
+  });
+});
+
+describe('security hardening from the PR #4 review', () => {
+  const win = process.platform === 'win32';
+  const system32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  const linkType = win ? 'junction' : 'dir';
+  // DACL (SDDL) of a folder as Windows stores it.
+  const sddlOf = (p: string) => {
+    const out = path.join(temp, 'acl-' + createHash('sha1').update(p + Math.random()).digest('hex'));
+    execFileSync(path.join(system32, 'icacls.exe'), [p, '/save', out, '/q'], { windowsHide: true });
+    const text = fs.readFileSync(out).toString('utf16le').replace(/^\uFEFF/, '');
+    fs.rmSync(out);
+    return text.split(/\r?\n/).find((l) => l.startsWith('D:')) ?? '';
+  };
+  const within = (parent: string, child: string) => {
+    const r = path.relative(parent, child);
+    return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+  };
+  const aceSids = (sddl: string) => [...sddl.matchAll(/\(([^()]*)\)/g)].map((m) => m[1].split(';')[5]);
+  const missions = (approved: string, twin: string) => ({
+    projectPath: approved,
+    approvedRoots: [approved],
+    missions: [
+      { id: 'm1', projectPath: approved, workspaceMode: 'direct' },
+      { id: 'm2', projectPath: twin, workspaceMode: 'direct' },
+    ],
+  });
+  async function expectOnlyApproved(approved: string, twin: string) {
+    fs.writeFileSync(path.join(approved, 'note.txt'), 'approved\n');
+    fs.writeFileSync(path.join(twin, 'note.txt'), 'twin-only-data\n');
+    const c = missions(approved, twin);
+    const ok = await resolveAllowedProjectRoot(c, { mission_id: 'm1' });
+    expect(ok.dir).toBe(approved);
+    expect((await readProjectFile(ok, { path: 'note.txt' })).content).toBe('approved');
+    // A remote-created mission on the twin, or the twin as the desktop project, is not the grant.
+    await expect(resolveAllowedProjectRoot(c, { mission_id: 'm2' })).rejects.toThrow('approved');
+    await expect(
+      resolveAllowedProjectRoot({ ...c, projectPath: twin, missions: [] }, {})
+    ).rejects.toThrow('approved');
+    const byPath = await resolveAllowedProjectRoot(c, { project_path: twin }).catch(() => undefined);
+    expect(byPath?.dir).not.toBe(twin);
+  }
+
+  it('1: grants a folder by real identity, never a twin whose name differs only by letter case', async (t) => {
+    // NTFS keeps "key" and "\u212Aey" (KELVIN SIGN) apart, yet JavaScript lowercases both to "key";
+    // elsewhere letter case alone distinguishes "Proj" and "proj".
+    const approved = path.join(temp, win ? 'key' : 'Proj'),
+      twin = path.join(temp, win ? '\u212Aey' : 'proj');
+    fs.mkdirSync(approved);
+    try {
+      fs.mkdirSync(twin);
+    } catch {
+      t.skip(); // a case-insensitive non-Windows volume cannot hold the twin
+    }
+    if (fs.statSync(twin, { bigint: true }).ino === fs.statSync(approved, { bigint: true }).ino) t.skip();
+    if (win) expect(key(twin)).toBe(key(approved)); // the collision the identity check must catch
+    await expectOnlyApproved(approved, twin);
+  });
+  it.runIf(process.platform === 'win32')(
+    '1: keeps "Proj" and "proj" apart in a case-sensitive Windows folder',
+    async (t) => {
+      const cs = path.join(temp, 'case-sensitive');
+      fs.mkdirSync(cs);
+      try {
+        execFileSync(path.join(system32, 'fsutil.exe'), ['file', 'setCaseSensitiveInfo', cs, 'enable'], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+      } catch {
+        t.skip(); // needs administrator rights on this host
+      }
+      fs.mkdirSync(path.join(cs, 'Proj'));
+      fs.mkdirSync(path.join(cs, 'proj'));
+      await expectOnlyApproved(path.join(cs, 'Proj'), path.join(cs, 'proj'));
+    }
+  );
+  it.runIf(process.platform === 'win32')('1: normalizes Windows path keys before comparing', () => {
+    expect(key('E:/Proj/./src/')).toBe(key('e:\\PROJ\\src'));
+    expect(key('E:\\caf\u00e9')).toBe(key('E:\\cafe\u0301'));
+    expect(key('E:\\')).toBe('e:\\');
+  });
+
+  it('2: reads the kernel mount table and refuses a path that crosses a mount point below the root', () => {
+    const info = [
+      '22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw',
+      '40 22 8:1 /home/u/.ssh /srv/proj/keys rw,relatime shared:1 - ext4 /dev/sda1 rw',
+      '41 22 0:5 / /srv/proj/with\\040space rw - tmpfs tmpfs rw',
+    ].join('\n');
+    expect(parseMountPoints(info)).toEqual(['/', '/srv/proj/keys', '/srv/proj/with space']);
+    const points = [path.dirname(dir), path.join(dir, 'keys'), path.join(dir, 'with space')];
+    expect(mountBetween(dir, path.join(dir, 'keys', 'id_rsa'), points)).toBe(true);
+    expect(mountBetween(dir, path.join(dir, 'with space', 'a.txt'), points)).toBe(true);
+    expect(mountBetween(dir, path.join(dir, 'src', 'a.ts'), points)).toBe(false);
+    expect(mountBetween(path.join(dir, 'keys'), path.join(dir, 'keys', 'x'), points)).toBe(false);
+  });
+  it('2: never reads, lists, searches or reports Git status through a bind-mounted folder or file', async () => {
+    setupGit();
+    put('mnt/inner.txt', 'mounted needle\n');
+    put('bound.txt', 'bound needle\n');
+    put('plain.txt', 'plain needle\n');
+    // The root itself may sit inside a mount; only mount points below it are refused.
+    setMountPointsForTests([path.join(dir, 'mnt'), path.join(dir, 'bound.txt'), path.dirname(dir)]);
+    try {
+      for (const p of ['mnt/inner.txt', 'bound.txt'])
+        await expect(readProjectFile(root, { path: p })).rejects.toThrow('Mounted folders are not shared.');
+      expect((await readProjectFile(root, { path: 'plain.txt' })).content).toBe('plain needle');
+      expect((await listProjectFiles(root, {})).files).toEqual(['note.txt', 'plain.txt']);
+      expect((await searchProject(root, { query: 'needle' })).matches.map((m) => m.path)).toEqual([
+        'plain.txt',
+      ]);
+      const status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+      expect(status).toMatchObject({ ok: true });
+      expect(status.output).toContain('?? plain.txt');
+      expect(status.output).not.toMatch(/mnt|bound/);
+    } finally {
+      setMountPointsForTests(undefined);
+    }
+  });
+  it('2: refuses a folder below the root that is on another device', async () => {
+    put('other-device/inner.txt', 'ordinary needle\n');
+    put('plain.txt', 'ordinary needle\n');
+    const target = path.join(dir, 'other-device'),
+      lstat = fsp.lstat.bind(fsp);
+    const spy = vi.spyOn(fsp, 'lstat').mockImplementation((async (p: fs.PathLike, o?: fs.StatOptions) => {
+      const s = await lstat(p, o as never);
+      if (path.resolve(String(p)) !== target) return s;
+      const dev = typeof s.dev === 'bigint' ? s.dev + 1n : s.dev + 1;
+      return Object.assign(Object.create(Object.getPrototypeOf(s)), s, { dev });
+    }) as never);
+    try {
+      await expect(readProjectFile(root, { path: 'other-device/inner.txt' })).rejects.toThrow(
+        'Mounted folders are not shared.'
+      );
+      expect((await listProjectFiles(root, {})).files).toEqual(['plain.txt']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('3: builds the Git view in a per-user, owner-only directory, never in the shared %TEMP%', async () => {
+    setupGit();
+    const seen: Array<{ dir: string; sids?: string[]; mode?: number }> = [];
+    const result = await new ProjectCheckRunner({
+      onScratch(d) {
+        seen.push(win ? { dir: d, sids: aceSids(sddlOf(d)) } : { dir: d, mode: fs.statSync(d).mode & 0o777 });
+      },
+    }).run(root, { check: 'git_status' });
+    expect(result).toMatchObject({ ok: true });
+    expect(seen).toHaveLength(1);
+    const base = fs.realpathSync.native(scratchBaseSpelling());
+    expect(path.dirname(seen[0].dir)).toBe(base);
+    expect(within(fs.realpathSync.native(os.tmpdir()), seen[0].dir)).toBe(false);
+    expect(fs.existsSync(seen[0].dir)).toBe(false); // removed after the run
+    if (win) {
+      const user = await currentUserSid();
+      expect(isOwnerOnlySddl(sddlOf(base), user)).toBe(true); // protected: nothing inherited
+      expect(seen[0].sids?.length).toBeGreaterThan(0);
+      expect(new Set(seen[0].sids)).toEqual(new Set([user]));
+    } else {
+      expect(fs.statSync(base).mode & 0o777).toBe(0o700);
+      expect(seen[0].mode).toBe(0o700);
+    }
+  });
+  it('3: tightens a loosely shared scratch base and refuses one inside a shared root', async () => {
+    setupGit();
+    const local = path.join(temp, 'per-user');
+    fs.mkdirSync(local);
+    vi.stubEnv(win ? 'LOCALAPPDATA' : 'XDG_STATE_HOME', local);
+    try {
+      const base = scratchBaseSpelling();
+      expect(within(local, base)).toBe(true);
+      fs.mkdirSync(base, { recursive: true, mode: 0o755 });
+      if (win)
+        execFileSync(path.join(system32, 'icacls.exe'), [base, '/grant', '*S-1-1-0:(OI)(CI)R', '/q'], {
+          windowsHide: true,
+        });
+      else fs.chmodSync(base, 0o755);
+      expect(await new ProjectCheckRunner().run(root, { check: 'git_log' })).toMatchObject({ ok: true });
+      if (win) {
+        const sddl = sddlOf(base);
+        expect(isOwnerOnlySddl(sddl, await currentUserSid())).toBe(true);
+        expect(sddl).not.toContain('S-1-1-0');
+        expect(sddl).not.toContain(';WD)');
+      } else expect(fs.statSync(base).mode & 0o777).toBe(0o700);
+      const shares = { ...root, approved: [...root.approved, local] };
+      expect(await new ProjectCheckRunner().run(shares, { check: 'git_log' })).toMatchObject({
+        ok: false,
+        error: 'Project contains the temporary directory.',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('4: redacts credential fields and URL userinfo in reads and matches without mangling code', async () => {
+    const secrets = ['Pa55-quoted', 'Pa55-inline', 'Pa55-nested', 'Pa55-url', 'Pa55-pwd', 'Pa55-auth', 'Pa55-block'];
+    put(
+      'src/settings.ts',
+      [
+        'const route = "/mcp/duet";',
+        '"credentials": "Pa55-quoted",',
+        'const credentials = {"user":"u","pass":"Pa55-inline"};',
+        "export const config = { credentials: 'Pa55-nested', region: \"eu\" };",
+        'DATABASE_URL=postgres://admin:Pa55-url@db.internal/prod',
+        'pwd: Pa55-pwd',
+        '{"auths": {"registry": {"auth": "Pa55-auth"}}}',
+        'credentials: {',
+        '  "client_id": "Pa55-block"',
+        '}',
+        'if (token === expected) return author;',
+        'const after = "https://example.com/docs";',
+      ].join('\n')
+    );
+    const read = await readProjectFile(root, { path: 'src/settings.ts' });
+    for (const secret of secrets) expect(read.content).not.toContain(secret);
+    for (const kept of [
+      'const route = "/mcp/duet";',
+      '"credentials": [REDACTED],',
+      'region: "eu"',
+      'postgres://[REDACTED]@db.internal/prod',
+      'pwd: [REDACTED]',
+      'if (token === expected) return author;',
+      'const after = "https://example.com/docs";',
+    ])
+      expect(read.content).toContain(kept);
+    expect(read.lines_returned).toBe(12);
+    expect((await searchProject(root, { query: 'Pa55' })).count).toBe(0);
+    expect((await searchProject(root, { query: 'credentials' })).count).toBeGreaterThan(0);
+    expect(redactAssignments('a == b; f = x => y; std::string; token === t; s != "pwd"')).toBe(
+      'a == b; f = x => y; std::string; token === t; s != "pwd"'
+    );
+    expect(redactAssignments('auth=Pa55-x, pwd = "a b" ; "credentials":["k","v"] end')).toBe(
+      'auth=[REDACTED], pwd = [REDACTED] ; "credentials":[REDACTED] end'
+    );
+    expect(redactUserinfo('redis://:Pa55@cache:6379 git+https://u:Pa55@host/x https://example.com')).toBe(
+      'redis://[REDACTED]@cache:6379 git+https://[REDACTED]@host/x https://example.com'
+    );
+  });
+  it('4: redacts credentials in Git log commit subjects and in Git status lines', async () => {
+    setupGit();
+    put('note.txt', 'changed\n');
+    git(dir, 'commit', '-q', '-am', 'rotate credentials=Pa55-subject pwd: Pa55-pwd via postgres://svc:Pa55-url@db');
+    put('pwd=Pa55-name.txt', 'x');
+    put('untracked.txt', 'x');
+    const log = await new ProjectCheckRunner().run(root, { check: 'git_log' }),
+      status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+    expect(log).toMatchObject({ ok: true });
+    expect(status).toMatchObject({ ok: true });
+    for (const out of [log.output, status.output]) expect(out).not.toContain('Pa55');
+    expect(log.output).toContain('rotate credentials=[REDACTED] pwd: [REDACTED] via postgres://[REDACTED]@db');
+    expect(log.output).toContain('fixture [REDACTED]');
+    expect(status.output).toContain('?? pwd=[REDACTED]');
+    expect(status.output).toContain('?? untracked.txt');
+  });
+
+  describe('5: no swap between check and use', () => {
+    let outside: string,
+      parked: string,
+      sub: string,
+      swapped = false;
+    beforeEach(() => {
+      swapped = false;
+      outside = path.join(temp, 'outside');
+      parked = path.join(temp, 'parked');
+      sub = path.join(dir, 'sub');
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, 'outside-only-name.txt'), 'outside needle\n');
+      fs.writeFileSync(path.join(outside, 'note.txt'), 'outside data\n');
+      put('sub/inside.txt', 'inside needle\n');
+      put('sub/note.txt', 'inside data\n');
+    });
+    const swapIn = () => {
+      fs.renameSync(sub, parked);
+      fs.symlinkSync(outside, sub, linkType);
+      swapped = true;
+    };
+    const swapBack = () => {
+      if (!swapped) return;
+      fs.unlinkSync(sub);
+      fs.renameSync(parked, sub);
+      swapped = false;
+    };
+    // Runs `swap` once, right before the first fs.<method> call on `target`.
+    function before(method: 'open' | 'opendir', target: string, swap: 'in' | 'in-and-back') {
+      const real = (fsp[method] as (...a: unknown[]) => Promise<unknown>).bind(fsp);
+      let done = false;
+      return vi.spyOn(fsp, method).mockImplementation((async (...a: unknown[]) => {
+        if (done || path.resolve(String(a[0])) !== target) return real(...a);
+        done = true;
+        swapIn();
+        try {
+          return await real(...a);
+        } finally {
+          if (swap === 'in-and-back') swapBack();
+        }
+      }) as never);
+    }
+    it('refuses a folder swapped for a link right before its handle is opened', async () => {
+      setupGit();
+      let spy = before('open', sub, 'in');
+      try {
+        const status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+        expect(status).toMatchObject({ ok: false, output: '' });
+      } finally {
+        spy.mockRestore();
+        swapBack();
+      }
+      spy = before('open', sub, 'in');
+      try {
+        expect(JSON.stringify(await listProjectFiles(root, {}))).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+        swapBack();
+      }
+    });
+    it('never reports outside names in Git status when the folder is swapped after its check', async () => {
+      setupGit();
+      let spy = before('opendir', sub, 'in');
+      try {
+        const status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+        expect(status).toMatchObject({ ok: true });
+        expect(status.output).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+        swapBack();
+      }
+      spy = before('opendir', sub, 'in');
+      try {
+        const listed = await listProjectFiles(root, {});
+        expect(JSON.stringify(listed)).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+        swapBack();
+      }
+    });
+    it('lists no outside names when the folder is swapped during the listing and swapped back', async () => {
+      setupGit();
+      let spy = before('opendir', sub, 'in-and-back');
+      try {
+        const status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+        expect(status).toMatchObject({ ok: true });
+        expect(status.output).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+      }
+      spy = before('opendir', sub, 'in-and-back');
+      try {
+        const listed = await listProjectFiles(root, {});
+        const found = await searchProject(root, { query: 'needle' });
+        expect(JSON.stringify([listed, found])).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+    it('reads only the very file that was checked', async () => {
+      const spy = before('open', path.join(sub, 'note.txt'), 'in-and-back');
+      try {
+        await expect(readProjectFile(root, { path: 'sub/note.txt' })).rejects.toThrow(
+          'File changed during verification.'
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      expect((await readProjectFile(root, { path: 'sub/note.txt' })).content).toBe('inside data');
+    });
+    it('keeps the approved root pinned for the whole request', async () => {
+      setupGit();
+      fs.renameSync(dir, dir + '-old');
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'note.txt'), 'replacement\n');
+      await expect(readProjectFile(root, { path: 'note.txt' })).rejects.toThrow(
+        'Path changed during verification.'
+      );
+      await expect(listProjectFiles(root, {})).rejects.toThrow('Path changed during verification.');
+      expect(await new ProjectCheckRunner().run(root, { check: 'git_status' })).toMatchObject({ ok: false });
+    });
   });
 });
 

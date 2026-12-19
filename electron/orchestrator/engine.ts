@@ -35,7 +35,7 @@ import { buildPanelData } from './statusPanel';
 import {
   ProjectCheckRunner, publicText, validReadonlyArgs, readProjectFile, listProjectFiles, searchProject, safeError
 } from './projectReadonlyTools';
-import { resolveAllowedProjectRoot, type ProjectRoot } from './projectReadonlyPaths';
+import { resolveAllowedProjectRoot, sameRoot, type ProjectRoot } from './projectReadonlyPaths';
 import { auditArgs, writeReadonlyAudit } from './projectReadonlyAudit';
 import { withPrivatePaths } from './projectReadonlyText';
 import { RunLogger } from './runLogger';
@@ -741,7 +741,7 @@ export class OrchestratorEngine {
           }
         }
         if (paused()) result = pauseResult;
-        else if (this.isShutdown || (await resolveAllowedProjectRoot(context(), args)).label !== root.label)
+        else if (this.isShutdown || !sameRoot(await resolveAllowedProjectRoot(context(), args), root))
           result = { ok: false, error: 'Project selection changed.' };
       }
     } catch (e) {

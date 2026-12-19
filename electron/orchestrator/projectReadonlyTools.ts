@@ -1,15 +1,17 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { redactSecrets } from './driveSync';
 import {
   checkedTarget,
   openRegular,
+  readPinnedDir,
   reject,
   skipped,
   isBinaryName,
   validateRelative,
   PublicError,
+  type FileId,
   type ProjectRoot,
+  type RootRef,
 } from './projectReadonlyPaths';
 import { clipBytes, publicText, redactedLines, type Clean } from './projectReadonlyText';
 import { isUnlinkedRegular } from './localAudit';
@@ -54,8 +56,9 @@ function booleanArg(v: unknown) {
   if (v !== undefined && typeof v !== 'boolean') reject('Expected a boolean.');
   return v === true;
 }
-async function readBounded(p: string, cap: number, whole = false) {
-  const { file, stat } = await openRegular(p);
+// `id` is the identity checkedTarget verified: the read uses that very file (no swap in between).
+async function readBounded(p: string, id: FileId, cap: number, whole = false) {
+  const { file, stat } = await openRegular(p, id);
   try {
     if (whole && stat.size > cap) reject('Text file exceeds scan limit.');
     const chunks: Buffer[] = [];
@@ -102,10 +105,8 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
     start = numberArg(args.start_line, 1, Number.MAX_SAFE_INTEGER),
     max = numberArg(args.max_lines, 2000, 2000);
   if (isBinaryName(rel)) reject('Binary files are not shared.');
-  const { text, size, partial } = await readBounded(
-    (await checkedTarget(root.dir, rel)).path,
-    FILE_LIMITS.read
-  );
+  const target = await checkedTarget(root, rel);
+  const { text, size, partial } = await readBounded(target.path, target.id, FILE_LIMITS.read);
   const out: string[] = [];
   let n = 0,
     bytes = 0,
@@ -215,20 +216,21 @@ interface WalkState {
   truncated: boolean;
   end: number;
 }
-async function* walk(root: string, rel: string, state: WalkState, depth = 0): AsyncGenerator<string> {
+async function* walk(root: RootRef, rel: string, state: WalkState, depth = 0): AsyncGenerator<string> {
   if (depth > 48 || Date.now() > state.end) {
     state.truncated = true;
     return;
   }
-  const target = await checkedTarget(root, rel);
-  if (!target.stat.isDirectory()) reject('Expected a project directory.');
-  const dir = await fs.opendir(target.path);
-  const children: string[] = [];
-  for await (const entry of dir) {
+  // Pinned listing; each child is re-verified from the root (checkedTarget) before it is used.
+  const { entries } = await readPinnedDir(root, rel, () => {
     if (++state.count > FILE_LIMITS.entries || Date.now() > state.end) {
       state.truncated = true;
-      break;
+      return false;
     }
+    return true;
+  });
+  const children: string[] = [];
+  for (const entry of entries) {
     const r = rel === '.' ? entry.name : rel + '/' + entry.name;
     if (entry.name.includes('\\') || r.length > 2048 || skipped(r) || entry.isSymbolicLink()) continue;
     if (entry.isDirectory() || entry.isFile()) children.push(r);
@@ -264,7 +266,7 @@ export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean 
   const { base, match, state, relative } = scanArgs(root, a),
     max = numberArg(a.max_results, 500, 1000),
     files: string[] = [];
-  for await (const r of walk(root.dir, base, state)) {
+  for await (const r of walk(root, base, state)) {
     if (!match(relative(r))) continue;
     if (files.length >= max) {
       state.truncated = true;
@@ -296,7 +298,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     searched = 0,
     bytes = 0,
     output = 2;
-  outer: for await (const r of walk(root.dir, base, state)) {
+  outer: for await (const r of walk(root, base, state)) {
     if (!match(relative(r)) || isBinaryName(r)) continue;
     if (++scanned > FILE_LIMITS.searchFiles) {
       state.truncated = true;
@@ -304,14 +306,14 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     }
     let text: string;
     try {
-      const { path: p, stat } = await checkedTarget(root.dir, r);
+      const { path: p, stat, id } = await checkedTarget(root, r);
       if (stat.size > FILE_LIMITS.searchFile) continue;
       if (bytes + stat.size > FILE_LIMITS.searchBytes) {
         state.truncated = true;
         break;
       }
       bytes += stat.size;
-      text = (await readBounded(p, FILE_LIMITS.searchFile, true)).text;
+      text = (await readBounded(p, id, FILE_LIMITS.searchFile, true)).text;
       searched++;
     } catch {
       continue;
