@@ -66,26 +66,59 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     vi.spyOn(cli, 'discoverAllModels').mockResolvedValue(seed.availableModels);
     vi.spyOn(cli, 'probeAllAuthQuotas').mockResolvedValue(seed.authQuotas);
     cliRun.mockReset().mockImplementation(async (opts) => success('answer from ' + opts.agent));
-    await engine.init();
-    base = engine.getSnapshot().dotsStatus.localUrl;
+    await engine.init(); // Resolves only after the MCP bridge is listening.
+    const dotsStatus = engine.getSnapshot().dotsStatus;
+    expect(dotsStatus.running).toBe(true);
+    base = dotsStatus.localUrl;
     duetKey = engine.generateDuetApiKey().apiKey;
   });
   afterEach(async () => {
-    engine.shutdown();
-    if (hook) {
-      hook.closeAllConnections(); await new Promise<void>((resolve) => hook!.close(() => resolve())); hook = undefined;
+    try {
+      engine?.shutdown();
+      const server = hook;
+      hook = undefined;
+      if (server?.listening) {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => err ? reject(err) : resolve());
+          server.closeAllConnections();
+        });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
-    vi.unstubAllEnvs();
-    fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  async function rpc(agent: AgentId, key: string, method: string, params: object) {
-    const res = await fetch(base + (agent === 'duet' ? '/mcp/duet' : '/mcp'), {
-      method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json', Connection: 'close' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  function postLocal(route: string, payload: string | URLSearchParams, key?: string) {
+    const requestBody = payload.toString();
+    return new Promise<{ status: number; body: string; location?: string }>((resolve, reject) => {
+      const req = http.request(new URL(route, base), {
+        method: 'POST',
+        // A close header on the next request alone doesn't prevent reusing an idle OAuth socket.
+        agent: false,
+        headers: {
+          Connection: 'close',
+          'Content-Type': typeof payload === 'string' ? 'application/json' : 'application/x-www-form-urlencoded',
+          'Content-Length': Buffer.byteLength(requestBody),
+          ...(key ? { Authorization: 'Bearer ' + key } : {}),
+        },
+      }, (res) => {
+        res.setEncoding('utf8');
+        let body = '';
+        res.on('data', (chunk: string) => { body += chunk; });
+        res.once('end', () => resolve({ status: res.statusCode ?? 0, body, location: res.headers.location }));
+        res.once('error', reject);
+      });
+      req.once('error', reject);
+      req.end(requestBody);
     });
+  }
+
+  async function rpc(agent: AgentId, key: string, method: string, params: object) {
+    const res = await postLocal(agent === 'duet' ? '/mcp/duet' : '/mcp',
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), key);
     expect(res.status).toBe(200);
-    const json = await res.json(); expect(json.error).toBeUndefined();
+    const json = JSON.parse(res.body); expect(json.error).toBeUndefined();
     return json.result;
   }
   async function tool(agent: 'dots' | 'duet', key: string, name: string, args: object = {}) {
@@ -94,31 +127,47 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
   // Exercise normal client registration + desktop consent + PKCE. All HTTP stays on loopback.
   async function connectDots() {
     const redirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
-    const reg = await fetch(base + '/oauth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_name: 'ChatGPT Test', redirect_uris: [redirect], token_endpoint_auth_method: 'none' }) });
-    const { client_id } = await reg.json();
+    const reg = await postLocal('/oauth/register',
+      JSON.stringify({ client_name: 'ChatGPT Test', redirect_uris: [redirect], token_endpoint_auth_method: 'none' }));
+    expect(reg.status).toBe(201);
+    const { client_id } = JSON.parse(reg.body);
     const verifier = crypto.randomBytes(32).toString('base64url');
-    const auth = await fetch(base + '/oauth/authorize', { method: 'POST', redirect: 'manual',
-      body: new URLSearchParams({ client_id, redirect_uri: redirect, state: 'fixture', decision: 'approve',
-        code_challenge_method: 'S256', code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url') }) });
-    const code = new URL(auth.headers.get('location')!).searchParams.get('code')!;
-    const token = await fetch(base + '/oauth/token', { method: 'POST', body: new URLSearchParams({
+    const auth = await postLocal('/oauth/authorize', new URLSearchParams({
+      client_id, redirect_uri: redirect, state: 'fixture', decision: 'approve',
+      code_challenge_method: 'S256', code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'),
+    }));
+    expect(auth.status).toBe(302);
+    // Read the redirect without following it outside the fixture.
+    const location = new URL(auth.location!);
+    expect(location.searchParams.get('state')).toBe('fixture');
+    const code = location.searchParams.get('code')!;
+    expect(code).toBeTruthy();
+    const token = await postLocal('/oauth/token', new URLSearchParams({
       grant_type: 'authorization_code', code_verifier: verifier, code, client_id, redirect_uri: redirect,
-    }) });
+    }));
     expect(token.status).toBe(200);
-    return (await token.json()).access_token;
+    return JSON.parse(token.body).access_token;
   }
   async function receiver() {
     const events: Array<Record<string, any>> = [];
-    hook = http.createServer(async (req, res) => {
+    const server = http.createServer(async (req, res) => {
       const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk);
       const event = JSON.parse(Buffer.concat(chunks).toString());
-      if (event.type !== 'verification') events.push(event);
+      res.setHeader('Connection', 'close');
       res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify(event.type === 'verification' ? { challenge: event.challenge } : { ok: true }));
+      res.end(JSON.stringify(event.type === 'verification' ? { challenge: event.challenge } : { ok: true }), () => {
+        if (event.type !== 'verification') events.push(event);
+      });
     });
-    await new Promise<void>((resolve) => hook!.listen(0, '127.0.0.1', resolve));
-    return { events, url: 'http://127.0.0.1:' + (hook.address() as { port: number }).port + '/hook' };
+    hook = server;
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    return { events, url: 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/hook' };
   }
 
   it('uses real Dots task/reply, full worker output, mission diff, and an independently actionable Duet webhook approval', async () => {
