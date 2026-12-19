@@ -31,6 +31,11 @@ import type {
 import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
 import { buildPanelData } from './statusPanel';
+import {
+  ProjectCheckRunner, publicText, validReadonlyArgs, readProjectFile, listProjectFiles, searchProject, safeError
+} from './projectReadonlyTools';
+import { resolveAllowedProjectRoot, type ProjectRoot } from './projectReadonlyPaths';
+import { auditArgs, writeReadonlyAudit } from './projectReadonlyAudit';
 import { RunLogger } from './runLogger';
 import { clipVisible, isPrivateStreamLine } from './streamPrivacy';
 import { StateStore } from './store';
@@ -57,6 +62,7 @@ import { decideLocalOpen, isNetworkPath } from './safeOpen';
 import { DriveSync, redactSecrets } from './driveSync';
 import {
   RUN_STARTING_TOOLS,
+  PAUSE_GATED_READONLY_TOOLS,
   buildFeedEntries,
   effectivePresetForMission,
   matchApprovalOption,
@@ -130,6 +136,11 @@ export class OrchestratorEngine {
   private readonly acceptanceNotices = new Map<string, () => void>();
   private reportSubmittedInTurn = new Set<string>();
   private readonly runLogger: RunLogger;
+  private readonly projectChecks = new ProjectCheckRunner();
+  private readonly readonlyAuditDir: string;
+  private activeFileReads = 0;
+  private readonly pendingProjectReads = new Set<Promise<unknown>>();
+  private readonlyPolicyVersion = 0;
   private driveSync: DriveSync | null = null;
   private driveSyncKey = '';
   private driveSyncTimer: NodeJS.Timeout | null = null;
@@ -145,6 +156,7 @@ export class OrchestratorEngine {
     bridgeResourcesDir?: string
   ) {
     this.store = new StateStore(dataDir);
+    this.readonlyAuditDir = path.join(dataDir, 'readonly-audit');
     this.runLogger = new RunLogger(value => this.cleanPublicText(value), () => {
       if (!this.isShutdown) this.emitSnapshot();
     });
@@ -389,6 +401,7 @@ export class OrchestratorEngine {
 
   shutdown(): Promise<void> {
     this.isShutdown = true;
+    const checksClosed = this.projectChecks.cancelAll();
     if (this.driveSyncTimer) clearTimeout(this.driveSyncTimer);
     if (this.inboxTimer) clearInterval(this.inboxTimer);
     this.driveSyncTimer = null;
@@ -406,7 +419,7 @@ export class OrchestratorEngine {
     this.dotsBridge.shutdown();
     this.bridge.stop();
     this.store.flushSync();
-    return this.runLogger.shutdown();
+    return Promise.allSettled([checksClosed, this.runLogger.shutdown(), ...this.pendingProjectReads]).then(() => undefined);
   }
 
   private syncDotsStatusIntoAgentMaps(): void {
@@ -655,6 +668,136 @@ export class OrchestratorEngine {
     );
   }
 
+  private async handleProjectReadonly(
+    source: CloudBridgeAgent,
+    name: string,
+    raw: Record<string, unknown>,
+    credential: boolean
+  ) {
+    const at = Date.now(),
+      clean = (v: string) => this.cleanPublicText(v);
+    const missions = this.store.getMissions(), policy = this.readonlyPolicyVersion;
+    const args = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    let mission =
+      args.mission_id !== undefined
+        ? missions.find((m) => m.id === args.mission_id)
+        : args.project_path === undefined
+          ? missions.find((m) => !m.archived)
+          : missions.find((m) => m.projectPath === args.project_path || m.worktreePath === args.project_path);
+    let root: ProjectRoot | undefined, result: Record<string, unknown>;
+    const paused = () => Boolean(this.store.getSettings().remoteControl?.paused);
+    const pauseResult = {
+      ok: false,
+      paused: true,
+      error: 'Remote tasks are paused in Agent Command Center (kill switch is on).',
+    };
+    const context = () => {
+      const settings = this.store.getSettings();
+      return {
+        projectPath: settings.projectPath,
+        missions: this.store.getMissions(),
+        approvedRoots: settings.remoteControl?.readonlyProjectRoots ?? [],
+        privateTrees: [
+          path.dirname(this.readonlyAuditDir),
+          settings.driveSync?.rootPath || '',
+          settings.driveSync?.agentLogsPath || '',
+        ],
+      };
+    };
+    const auditLogs = () =>
+      this.store.getSettings().driveSync?.agentLogsEnabled === false
+        ? null
+        : (this.runLogger.dir ?? (this.driveSync ? path.join(this.driveSync.rootPath, 'logs') : null));
+    try {
+      if (paused()) result = pauseResult;
+      else if (source !== 'duet' || !credential)
+        result = { ok: false, error: 'A Duet-specific credential is required.' };
+      else if (this.isShutdown) result = { ok: false, error: 'Agent Command Center is shutting down.' };
+      else if (args !== raw) result = { ok: false, error: 'Expected an argument object.' };
+      else if (!validReadonlyArgs(name, args)) result = { ok: false, error: 'Unknown tool argument.' };
+      else {
+        root = resolveAllowedProjectRoot(context(), args);
+        mission = missions.find((m) => m.id === root?.missionId);
+        if (name === 'run_project_check') result = { ...(await this.projectChecks.run(root, args, clean)) };
+        else if (this.activeFileReads >= 2)
+          result = { ok: false, busy: true, error: 'File check capacity reached.' };
+        else {
+          this.activeFileReads++;
+          try {
+            result =
+              name === 'read_project_file'
+                ? await readProjectFile(root, args, clean)
+                : name === 'list_project_files'
+                  ? await listProjectFiles(root, args, clean)
+                  : await searchProject(root, args, clean);
+          } finally {
+            this.activeFileReads--;
+          }
+        }
+        if (paused()) result = pauseResult;
+        else if (this.isShutdown || resolveAllowedProjectRoot(context(), args).label !== root.label)
+          result = { ok: false, error: 'Project selection changed.' };
+      }
+    } catch (e) {
+      result = { ok: false, error: safeError(e) };
+    }
+    const base = {
+      request_id: crypto.randomUUID(),
+      at: new Date(at).toISOString(),
+      source,
+      tool: name,
+      mission_id: mission?.id,
+      args: auditArgs(args, clean),
+      duration_ms: Date.now() - at,
+    };
+    const rec = (r: Record<string, unknown>) => ({
+      ...base,
+      ok: r.ok === true,
+      outcome: r.audit_failed
+        ? 'audit_failed'
+        : r.paused
+          ? 'paused'
+          : r.busy
+            ? 'busy'
+            : r.timed_out
+              ? 'timed_out'
+              : r.ok
+                ? 'ok'
+                : 'refused',
+      result_bytes: Buffer.byteLength(JSON.stringify(r)),
+      ...(typeof r.error === 'string' ? { error: publicText(r.error, clean) } : {}),
+    });
+    try {
+      await writeReadonlyAudit(rec(result), this.driveSync, auditLogs(), this.readonlyAuditDir);
+      if (result.ok && (this.isShutdown || policy !== this.readonlyPolicyVersion || paused())) {
+        result = paused() ? pauseResult : {ok:false,error:'Project sharing changed before delivery.'};
+        await writeReadonlyAudit(rec(result), this.driveSync, auditLogs(), this.readonlyAuditDir);
+      }
+      if (!this.isShutdown && this.driveSync) this.scheduleDriveSync();
+    } catch {
+      // Withhold repository data if a configured audit destination cannot confirm its append.
+      result = {
+        ok: false,
+        audit_failed: true,
+        error: 'Audit unavailable; project data withheld.',
+        ...(result.paused ? { paused: true } : {}),
+      };
+      // Sinks are not transactional. Publish the terminal correction with the same request ID to
+      // every remaining sink, including the private local journal; never send the candidate data.
+      try {
+        await writeReadonlyAudit(rec(result), this.driveSync, auditLogs(), this.readonlyAuditDir);
+      } catch {
+        /* at least one unavailable */
+      }
+      try {
+        await writeReadonlyAudit(rec(result), null, null, this.readonlyAuditDir);
+      } catch {
+        /* no data released */
+      }
+    }
+    return result;
+  }
+
   private async handleCloudControl(
     sourceAgent: CloudBridgeAgent,
     name: string,
@@ -664,6 +807,11 @@ export class OrchestratorEngine {
     const source: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
     const str = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : String(v));
 
+    if (PAUSE_GATED_READONLY_TOOLS.has(name)) {
+      const read = this.handleProjectReadonly(sourceAgent, name, args, duetCredential);
+      this.pendingProjectReads.add(read);
+      try { return await read; } finally { this.pendingProjectReads.delete(read); }
+    }
     if (name === 'answer_approval' && !duetCredential && this.store.getMissions().some((m) =>
       m.pipeline?.approvalId === str(args.approval_id))) {
       return { ok: false, error: 'Используйте подключение с ключом или OAuth Claude Duet, либо подтвердите на рабочем столе.' };
@@ -895,6 +1043,8 @@ export class OrchestratorEngine {
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
     const updated = this.store.updateSettings(patch);
+    if (patch.remoteControl || patch.driveSync || patch.projectPath !== undefined) this.readonlyPolicyVersion++;
+    if (patch.remoteControl?.paused || patch.remoteControl?.readonlyProjectRoots) void this.projectChecks.cancelAll();
     if (patch.dotsBridge) {
       void this.dotsBridge.applySettings(updated.dotsBridge);
     }

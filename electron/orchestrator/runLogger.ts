@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { FileHandle } from 'node:fs/promises';
 import { redactSecrets } from './driveSync';
+import { ensureLocalDir, safeId } from './localAudit';
 import { isNetworkPath } from './safeOpen';
 import { isPrivateStreamLine } from './streamPrivacy';
 import type { AgentRunLog, DriveSyncSettings } from './types';
@@ -16,33 +17,6 @@ export function resolveAgentLogsDir(cfg: Config): string | null {
   if (!p || !path.isAbsolute(p) || /^[\\/]{2}/.test(p) || p.includes('\0')) return null;
   if (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(p)) return null;
   return custom ? path.resolve(p) : path.resolve(p, 'logs');
-}
-
-function safeId(raw: string): string {
-  const s = raw.replace(/[^A-Za-z0-9._-]/g, '_');
-  if (!s || s.length > 140 || /\.$/.test(s) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s))
-    throw new Error('Некорректный идентификатор журнала.');
-  return s;
-}
-
-async function ensureLocalDir(dir: string) {
-  let current = path.parse(dir).root;
-  for (const part of dir.slice(current.length).split(path.sep).filter(Boolean)) {
-    current = path.join(current, part);
-    let st;
-    try {
-      st = await fs.lstat(current);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      try {
-        await fs.mkdir(current, { mode: 0o700 });
-      } catch (race) {
-        if ((race as NodeJS.ErrnoException).code !== 'EEXIST') throw race;
-      }
-      st = await fs.lstat(current);
-    }
-    if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('Папка журнала не может быть ссылкой.');
-  }
 }
 
 interface ActiveLog {
