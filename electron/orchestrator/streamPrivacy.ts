@@ -2,12 +2,16 @@ import { stripVTControlCharacters } from 'node:util';
 import { redactSecrets } from './driveSync';
 
 export type CleanText = (value: string) => string;
-const privateTag = /<\/?(system-reminder|thinking|analysis|developer(?:_message)?|system(?:_message)?)\b[^>]*>/gi;
-const privatePrefix = /^(?:\[(?:thought|thinking|reasoning|analysis|debug|trace|system-reminder)(?:[: ][^\]]*)?\]|(?:DEBUG|TRACE)(?:[\s:]|$)|(?:system|developer)\s+(?:prompt|message|instructions)\s*:)/i;
+const privateTag =
+  /<\/?(system-reminder|thinking|analysis|developer(?:_message)?|system(?:_message)?)\b[^>]*>/gi;
+const privatePrefix =
+  /^(?:\[(?:thought|thinking|reasoning|analysis|debug|trace|system-reminder)(?:[: ][^\]]*)?\]|(?:DEBUG|TRACE)(?:[\s:]|$)|(?:system|developer)\s+(?:prompt|message|instructions)\s*:)/i;
 
 /** A protocol marker is not public commentary. Never turn private events into UI text. */
 export function isPrivateStreamLine(value: string): boolean {
-  const text = stripVTControlCharacters(value).trim().replace(/^\[(?:say|progress|stderr|error|tool_error)\]\s*/i, '');
+  const text = stripVTControlCharacters(value)
+    .trim()
+    .replace(/^\[(?:say|progress|stderr|error|tool_error)\]\s*/i, '');
   return privatePrefix.test(text);
 }
 
@@ -40,8 +44,17 @@ export function cliPlainTextGate(clean: CleanText = redactSecrets) {
       }
       // Whether open, closed, or both, do not project the line carrying the boundary.
     }
-    if (concealed || /<\/?(?:system-reminder|thinking|analysis|developer(?:_message)?|system(?:_message)?)\b/i.test(text)) return '';
-    if (!text || isPrivateStreamLine(text) || /^(?:[{}]|\[\s*(?:[{["\]]|$)|\]\s*$|"[^"]+"\s*:|at\s+\S+\s*\(|\w+\s*=|env\s|headers?\s*:)/i.test(text)) return '';
+    if (
+      concealed ||
+      /<\/?(?:system-reminder|thinking|analysis|developer(?:_message)?|system(?:_message)?)\b/i.test(text)
+    )
+      return '';
+    if (
+      !text ||
+      isPrivateStreamLine(text) ||
+      /^(?:[{}]|\[\s*(?:[{["\]]|$)|\]\s*$|"[^"]+"\s*:|at\s+\S+\s*\(|\w+\s*=|env\s|headers?\s*:)/i.test(text)
+    )
+      return '';
     return clean(text).trim();
   };
 }
@@ -49,7 +62,10 @@ export function cliPlainTextGate(clean: CleanText = redactSecrets) {
 export function clipVisible(value: string, limit: number): string {
   if (value.length <= limit) return value;
   // Do not emit half a UTF-16 surrogate or half of the redaction marker on a label.
-  const clipped = value.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+  const clipped = value
+    .slice(0, limit - 1)
+    .replace(/[\uD800-\uDBFF]$/, '')
+    .trimEnd();
   const open = clipped.lastIndexOf('[');
   const partialMarker = open >= 0 && '[REDACTED]'.startsWith(clipped.slice(open));
   return (partialMarker ? clipped.slice(0, open).trimEnd() : clipped) + '…';

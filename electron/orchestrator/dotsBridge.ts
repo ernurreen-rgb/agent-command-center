@@ -1510,8 +1510,7 @@ export class DotsBridgeServer {
             `${tag} Webhook пробуждения вернул HTTP ${res.status} (задача остаётся в get_pending_tasks())`
           );
           return;
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
+        } catch {
           this.appendDuetWebhookLog({
             trigger: 'task',
             outcome: 'network_error',
@@ -1519,10 +1518,10 @@ export class DotsBridgeServer {
             isAnthropicRoutine: reqSpec.isAnthropicRoutine,
             missionId: task.missionId,
             reason: task.title,
-            detail: errMsg,
+            detail: 'network or timeout',
           });
           onProgress?.(
-            `${tag} Ошибка webhook пробуждения: ${redactSecrets(errMsg)} (задача остаётся в get_pending_tasks())`
+            `${tag} Ошибка сети при пробуждении (задача остаётся в get_pending_tasks())`
           );
           return;
         }
@@ -1577,10 +1576,8 @@ export class DotsBridgeServer {
         } else {
           onProgress?.(`${tag} Webhook ${sub.id} вернул HTTP ${res.status}`);
         }
-      } catch (err) {
-        onProgress?.(
-          `${tag} Ошибка доставки webhook ${sub.id}: Ошибка сети.`
-        );
+      } catch {
+        onProgress?.(`${tag} Ошибка сети при доставке webhook ${sub.id}.`);
       }
     }
 
@@ -2851,6 +2848,8 @@ export class DotsBridgeServer {
       last_report_summary: clean(details.last_report_summary ?? details.summary, 500),
       ...(details.report_title ? { report_title: clean(details.report_title) } : {}),
       ...(details.approval_id ? { approval_id: clean(details.approval_id, 140) } : {}),
+      ...(details.approval_title ? { approval_title: clean(details.approval_title, 160) } : {}),
+      ...(details.approval_description ? { approval_description: clean(details.approval_description, 360) } : {}),
       ...(details.remote_source ? { remote_source: clean(details.remote_source, 32) } : {}),
       ...(details.task_id ? { task_id: clean(details.task_id, 140) } : {}),
     };
@@ -2863,6 +2862,8 @@ export class DotsBridgeServer {
       'Last report summary: ' + info.last_report_summary,
       ...(info.report_title ? ['Report: ' + info.report_title] : []),
       ...(info.approval_id ? ['Approval ID: ' + info.approval_id] : []),
+      ...(info.approval_title ? ['Approval: ' + info.approval_title] : []),
+      ...(info.approval_description ? ['Approval details: ' + info.approval_description] : []),
       ...(info.remote_source ? ['Remote source: ' + info.remote_source] : []),
       'Read get_approvals() and list_missions() for details.',
     ].join('\n');
@@ -2917,11 +2918,8 @@ export class DotsBridgeServer {
             );
           }
         } catch {
-          result = {
-            ok: false,
-            isAnthropicRoutine,
-            error: signal.aborted ? 'shutdown' : 'network or timeout',
-          };
+          if (signal.aborted) return { ok: false, skipped: 'shutdown' };
+          result = { ok: false, isAnthropicRoutine, error: 'network or timeout' };
           outcome = 'network_error';
         }
         this.appendDuetWebhookLog({

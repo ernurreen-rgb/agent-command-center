@@ -29,10 +29,10 @@ import type {
   WorktreeDiffInfo,
 } from './types';
 import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
-import { missionNotice } from './missionNotice';
+import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
 import { buildPanelData } from './statusPanel';
 import { RunLogger } from './runLogger';
-import { isPrivateStreamLine } from './streamPrivacy';
+import { clipVisible, isPrivateStreamLine } from './streamPrivacy';
 import { StateStore } from './store';
 import {
   checkAgyMcpStatus,
@@ -1581,7 +1581,7 @@ export class OrchestratorEngine {
     }
     const fallbackLabel =
       attachments.length > 1 ? `Скриншоты (${attachments.length})` : 'Скриншот';
-    const titleSource = cleanText || fallbackLabel;
+    const autoTitle = shortPublic(cleanText || fallbackLabel, 53, (value) => this.cleanPublicText(value)) || fallbackLabel;
 
     const settings = this.store.getSettings();
     let mission = params.missionId ? this.store.getMission(params.missionId) : undefined;
@@ -1616,8 +1616,6 @@ export class OrchestratorEngine {
     }
 
     if (!mission) {
-      const autoTitle =
-        titleSource.length > 52 ? `${titleSource.slice(0, 52).trim()}…` : titleSource;
       mission = this.createMission({
         title: autoTitle,
         projectPath: chosenProject,
@@ -1630,8 +1628,7 @@ export class OrchestratorEngine {
       mission.missionMode = mode;
       if (mode !== 'pipeline') mission.pipeline = undefined;
       if (mission.directives.length === 0) {
-        mission.title =
-          titleSource.length > 52 ? `${titleSource.slice(0, 52).trim()}…` : titleSource;
+        mission.title = autoTitle;
         mission.workspaceMode = chosenMode;
         mission.projectPath = chosenProject;
       }
@@ -1726,7 +1723,7 @@ export class OrchestratorEngine {
     }
     const fallbackLabel =
       attachments.length > 1 ? `Скриншоты (${attachments.length})` : 'Скриншот';
-    const titleSource = cleanText || fallbackLabel;
+    const autoTitle = shortPublic(cleanText || fallbackLabel, 53, (value) => this.cleanPublicText(value)) || fallbackLabel;
 
     const settings = this.store.getSettings();
     const target = params.targetAgent;
@@ -1755,8 +1752,6 @@ export class OrchestratorEngine {
     const chosenProject = params.projectPath || mission?.projectPath || settings.projectPath;
 
     if (!mission) {
-      const autoTitle =
-        titleSource.length > 52 ? `${titleSource.slice(0, 52).trim()}…` : titleSource;
       mission = this.createMission({
         title: autoTitle,
         projectPath: chosenProject,
@@ -1765,8 +1760,7 @@ export class OrchestratorEngine {
         workspaceMode: chosenMode,
       });
     } else if (mission.directives.length === 0) {
-      mission.title =
-        titleSource.length > 52 ? `${titleSource.slice(0, 52).trim()}…` : titleSource;
+      mission.title = autoTitle;
       mission.workspaceMode = chosenMode;
       mission.projectPath = chosenProject;
     }
@@ -1931,11 +1925,11 @@ export class OrchestratorEngine {
       freshMission.sessions[target] = result.sessionId;
     }
 
+    const replyBody = result.ok
+      ? result.outputText || 'Задача выполнена без текстового комментария.'
+      : [result.errorText || 'Ошибка выполнения.', result.outputText].filter(Boolean).join('\n\n');
     if (!result.aborted) {
       if (!freshMission.messages) freshMission.messages = [];
-      const replyBody = result.ok
-        ? result.outputText || 'Задача выполнена без текстового комментария.'
-        : `${result.errorText || 'Ошибка выполнения.'}${result.outputText ? `\n\n${result.outputText}` : ''}`;
 
       freshMission.messages.push({
         id: `msg_${crypto.randomBytes(5).toString('hex')}`,
@@ -1969,7 +1963,7 @@ export class OrchestratorEngine {
     if (!result.aborted) {
       this.notifyIfEnabled(
         `Ответ от ${this.cliStatuses[target].name}`,
-        directive.text.slice(0, 90),
+        clipVisible(this.cleanPublicText(directive.text), 90),
         missionId,
         {
           skipDuetWake: true,
@@ -1978,7 +1972,7 @@ export class OrchestratorEngine {
         }
       );
     }
-    if (!anyRunning) this.notifyTerminal(freshMission);
+    if (!anyRunning) this.notifyTerminal(freshMission, result.aborted ? undefined : replyBody);
     void this.refreshQuotas(false);
     if (!result.aborted && !anyRunning) {
       void this.drainMissionQueue(missionId);
@@ -2227,7 +2221,7 @@ ${directiveBody}`;
       void notice.promise.finally(() => this.acceptanceNotices.delete(approval.id));
       if (!isOpenAcceptance(m, approval)) this.closeAcceptanceNotice(approval.id);
     }
-    this.notifyIfEnabled(approval.title, 'Ожидается решение владельца.', m.id, { skipDuetWake: !canWake,
+    this.notifyIfEnabled(approval.title, publicApprovalDescription(m, approval, (value) => this.cleanPublicText(value)), m.id, { skipDuetWake: !canWake,
       event: 'approval_needed', approvalId: approval.id, taskId, status: m.status, forceDuetWake:true });
   }
 
@@ -2375,7 +2369,7 @@ ${directiveBody}`;
         createdAt: new Date().toISOString(),
         author: chief,
         title: result.ok
-          ? `Отчёт: ${directive.text.slice(0, 64)}`
+          ? `Отчёт: ${clipVisible(this.cleanPublicText(directive.text), 64)}`
           : `Ошибка выполнения (${this.cliStatuses[chief].name})`,
         summary: result.ok
           ? result.outputText || 'Задача выполнена без текстового комментария.'
@@ -2810,7 +2804,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
 
     this.notifyIfEnabled(
       `Нужен аппрув: ${approval.title}`,
-      approval.description.slice(0, 140),
+      publicApprovalDescription(mission, approval, (value) => this.cleanPublicText(value)),
       mission.id,
       {
         event: 'approval_needed',
@@ -2994,13 +2988,15 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     this.runKillers.delete(runId);
   }
 
-  private notifyTerminal(m: Mission): void {
+  private notifyTerminal(m: Mission, body = ''): void {
     if (!['completed', 'aborted', 'failed'].includes(m.status) || this.isShutdown) return;
     const key = (m.pipeline?.directiveId ?? m.directives.at(-1)?.id ?? '') + ':' + m.status;
     if (this.terminalNotices.get(m) === key) return;
     this.terminalNotices.set(m, key);
     this.scheduleDriveSync(true);
-    this.wakeDuetIfEnabled('Изменился статус миссии', '', m.id, {
+    const title = m.status === 'completed' ? 'Миссия завершена' :
+      m.status === 'aborted' ? 'Миссия остановлена' : 'Миссия завершилась ошибкой';
+    this.wakeDuetIfEnabled(title, body, m.id, {
       event: 'mission_' + m.status,
       transition: key,
     });
@@ -3024,19 +3020,21 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     const mission = this.store.getMission(missionId);
     if (!mission) return;
     const event = opts?.event || 'report_submitted';
-    const fallback =
-      event === 'approval_needed'
-        ? 'Ожидается решение владельца.'
-        : event === 'mission_aborted'
-          ? 'Задание остановлено.'
-          : event === 'mission_failed'
-            ? 'Не удалось завершить задание.'
-            : 'Откройте карточку миссии в ACC.';
-    const details = missionNotice(mission, event, fallback, (value) => this.cleanPublicText(value));
+    const clean = (value: string) => this.cleanPublicText(value);
+    const approval = event === 'approval_needed' && opts?.approvalId
+      ? mission.approvals.find(a => a.id === opts.approvalId) : undefined;
+    const description = approval ? publicApprovalDescription(mission, approval, clean) : '';
+    const fallback = shortPublic(body || description, 500, clean) ||
+      (event === 'approval_needed' ? 'Ожидается решение владельца.' :
+        event === 'mission_aborted' ? 'Задание остановлено.' :
+        event === 'mission_failed' ? 'Не удалось завершить задание.' :
+        'Откройте карточку миссии в ACC.');
+    const details = missionNotice(mission, event, fallback, clean);
     void this.dotsBridge.fireDuetWake(
-      'Обновление ACC',
+      shortPublic(title, 200, clean) || 'Обновление ACC',
       {
         ...details,
+        ...(approval ? { approval_title: shortPublic(approval.title, 160, clean), approval_description: description } : {}),
         ...(opts?.approvalId ? { approval_id: opts.approvalId } : {}),
         ...(opts?.taskId ? { task_id: opts.taskId } : {}),
       },

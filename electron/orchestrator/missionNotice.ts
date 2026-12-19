@@ -1,30 +1,66 @@
-import type { Mission } from './types';
+import type { ApprovalRequest, Mission } from './types';
 import { redactSecrets } from './driveSync';
+import { clipVisible, type CleanText } from './streamPrivacy';
+import { ACCEPTANCE_DETAILS_SEPARATOR } from './pipeline';
 
-export const STATE_EVENTS = new Set(['mission_completed', 'mission_failed', 'mission_aborted', 'report_needs_approval', 'approval_needed']);
-export function shortPublic(value: unknown, max: number, clean = redactSecrets) {
-  return clean(typeof value === 'string' ? value : '').replace(/https?:\/\/[^\s<>"']+/gi, '[URL скрыт]')
-    .replace(/\s+/g, ' ').trim().slice(0,max);
+export const STATE_EVENTS = new Set([
+  'mission_completed',
+  'mission_failed',
+  'mission_aborted',
+  'report_needs_approval',
+  'approval_needed',
+]);
+export function shortPublic(value: unknown, max: number, clean: CleanText = redactSecrets): string {
+  return clipVisible(
+    clean(typeof value === 'string' ? value : '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+    max
+  );
 }
 
-/** The desktop synthesizes titles by copying the beginning of a directive. Do not send a
- * raw prompt under the guise of a title. Deliberately assigned human titles remain intact. */
-export function publicMissionTitle(m: Mission, clean = redactSecrets): string {
-  const title = shortPublic(m.title,200,clean);
-  const visible = title.replace(/[.…]+$/u,'').trim();
-  const rawPrefix = m.title.trim().replace(/[.…]+$/u,'').trim();
-  return rawPrefix && m.directives.some(d => d.text.trim().startsWith(rawPrefix) ||
-    (visible && shortPublic(d.text,200,clean).startsWith(visible)))
-    ? 'Миссия ' + shortPublic(m.id,140,clean) : title;
+export function publicMissionTitle(m: Mission, clean: CleanText = redactSecrets): string {
+  // Old automatically generated titles could have been clipped across a token. If the
+  // stored title is that exact prefix, re-create the same label from the redacted source.
+  if (m.title.endsWith('…')) {
+    const prefix = m.title.slice(0, -1).trimEnd();
+    const directive = prefix && m.directives.find((d) => d.text.trim().startsWith(prefix));
+    if (directive) {
+      const original = directive.text.trim();
+      const safe = clean(original);
+      if (safe !== original) return shortPublic(safe, Math.min(200, m.title.length), clean);
+    }
+  }
+  return shortPublic(m.title, 200, clean) || 'Миссия ' + shortPublic(m.id, 140, clean);
 }
 
-export function missionNotice(m: Mission, event: string, fallback: string, clean = redactSecrets) {
+export function publicApprovalDescription(
+  m: Mission,
+  a: ApprovalRequest,
+  clean: CleanText = redactSecrets
+): string {
+  if (a.kind !== 'pipeline_acceptance') return shortPublic(a.description, 360, clean);
+  const separator = a.description.indexOf(ACCEPTANCE_DETAILS_SEPARATOR);
+  if (separator === -1) return shortPublic(a.description, 360, clean);
+  // Full acceptance cards embed raw directives and Git diff. Expose the actual opening
+  // paragraph and the already user-visible reviewer report, never the evidence envelope.
+  const report = m.reports.find(
+    (r) => r.createdAt === a.createdAt && r.author === a.author && r.status === 'needs_approval'
+  );
+  const lead = a.description.slice(0, separator);
+  const verdict = shortPublic(report?.summary || report?.title, 200, clean);
+  return shortPublic(verdict ? lead + '\nВердикт: ' + verdict : lead, 360, clean);
+}
+
+export function missionNotice(m: Mission, event: string, fallback: string, clean: CleanText = redactSecrets) {
   const report = m.reports.at(-1);
-  // Auto-generated cards may consist entirely of the raw runner reply/error.
-  const auto = report && m.runs.some(r => (r.outputText && report.summary.includes(r.outputText))
-    || (r.errorText && report.summary.includes(r.errorText)));
-  return { mission_id: shortPublic(m.id,140,clean), event, title: publicMissionTitle(m,clean), status: m.status,
-    last_report_summary: shortPublic(report && !auto ? (report.summary || report.title) : fallback,500,clean),
-    ...(report && !auto ? { report_title: shortPublic(report.title,140,clean) } : {}),
-    ...(m.remoteSource ? { remote_source: m.remoteSource } : {}) };
+  return {
+    mission_id: shortPublic(m.id, 140, clean),
+    event,
+    title: publicMissionTitle(m, clean),
+    status: m.status,
+    last_report_summary: shortPublic(report?.summary || report?.title || fallback, 500, clean),
+    ...(report ? { report_title: shortPublic(report.title, 140, clean) } : {}),
+    ...(m.remoteSource ? { remote_source: m.remoteSource } : {}),
+  };
 }

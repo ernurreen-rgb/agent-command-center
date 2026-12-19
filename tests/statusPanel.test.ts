@@ -4,6 +4,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import { DotsBridgeServer } from '../electron/orchestrator/dotsBridge';
+import { acceptanceBody } from '../electron/orchestrator/pipeline';
+import * as cli from '../electron/orchestrator/cliDetect';
+import * as runners from '../electron/orchestrator/runners';
 import { credentialBinding, PanelSessions } from '../electron/orchestrator/panelSessions';
 
 describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () => {
@@ -106,6 +109,7 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
   afterEach(async () => {
     await e.shutdown();
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   it.each(['/status', '/status/', '/api/status'])('rejects anonymous %s without data', async (route) => {
@@ -197,7 +201,7 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
       expect(r.status).toBe(303);
       expect(r.headers.get('location')).toBe('/status');
       const raw = r.headers.get('set-cookie')!;
-      for (const x of ['HttpOnly', 'SameSite=Strict', 'Path=/']) expect(raw).toContain(x);
+      for (const x of ['HttpOnly', 'SameSite=Strict', 'Path=/', 'Max-Age=43200']) expect(raw).toContain(x);
       expect(raw).not.toMatch(/Domain=/);
       expect(raw).not.toContain(access);
       expect(raw).not.toContain(key);
@@ -211,6 +215,16 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
       for (const route of ['/status', '/api/status']) expect((await get(route, { Cookie })).status).toBe(401);
     }
   );
+  it('rejects an unrevoked cookie as soon as the underlying OAuth token expires', async () => {
+    const r = await login(access);
+    expect(r.status).toBe(303);
+    const Cookie = r.headers.get('set-cookie')!.split(';')[0];
+    expect((await get('/api/status', { Cookie })).status).toBe(200);
+    (b as any).state.tokens.find((entry: { accessToken: string }) => entry.accessToken === access).expiresAt =
+      Date.now() - 1;
+    expect((await get('/api/status', { Cookie })).status).toBe(401);
+  });
+
   it('throttles repeated bad form logins without consulting forwarded-for', async () => {
     for (let i = 0; i < 5; i++) expect((await login('not-a-key')).status).toBe(401);
     const r = await login('still-invalid', { 'X-Forwarded-For': '127.0.0.3' });
@@ -250,20 +264,102 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
       ).status
     ).toBe(401);
   });
-  it('omits generated labels and acceptance bodies that copy an assignment; does not reveal a truncated key', async () => {
+  it('preserves meaningful redacted labels and a concise approval excerpt, not the raw pipeline evidence', async () => {
     const m = e.getSnapshot().missions.find((x) => x.id === missionId)!;
-    const directive = 'Task: ' + key + ' private instructions';
-    m.directives[0].text = directive;
-    m.title = directive.slice(0, 32) + '…';
+    const task = 'Сверить отчёт по демо: ' + key;
+    m.directives[0].text = task;
+    m.title = task.slice(0, 32) + '…'; // emulate a legacy label clipped inside the token
+    m.reports[0].title = 'Проверка: ' + key;
+    m.reports[0].summary = 'Вердикт: можно принять.';
+    m.reports[0].status = 'needs_approval';
     m.approvals[0].kind = 'pipeline_acceptance';
-    m.approvals[0].description = directive;
-    e.getSnapshot().liveAgents.codex.currentTask = 'Прямой диалог: ' + directive.slice(0, 28);
-    const r = await get('/api/status', { 'X-API-Key': key }),
-      raw = await r.text();
+    m.approvals[0].title = 'Принять ' + key;
+    m.approvals[0].options = ['Сверить ' + key, 'Отложить'];
+    m.approvals[0].description = acceptanceBody(marker, 'fixture-worker-output', 'fixture-review-internal', {
+      isGitRepo: true,
+      diff: 'fixture-raw-diff',
+      changedFiles: [],
+      worktreePath: '',
+      canMerge: false,
+    });
+    e.getSnapshot().liveAgents.codex.currentTask = 'Сверка по демо: ' + key;
+    const r = await get('/api/status', { 'X-API-Key': key });
+    const raw = await r.text(),
+      data = JSON.parse(raw);
     expect(r.status).toBe(200);
-    expect(raw).not.toContain(key.slice(0, 20));
-    expect(raw).not.toContain('private instructions');
-    expect(JSON.parse(raw).missions[0].title).toBe('Миссия ' + m.id);
+    expect(data.missions[0].title).toContain('Сверить отчёт по демо');
+    expect(data.missions[0].lastReport.title).toBe('Проверка: [REDACTED]');
+    expect(data.agents[1].currentTask).toBe('Сверка по демо: [REDACTED]');
+    expect(data.pendingApprovals[0]).toMatchObject({
+      title: 'Принять [REDACTED]',
+      options: ['Сверить [REDACTED]', 'Отложить'],
+    });
+    expect(data.pendingApprovals[0].description).toContain('Решение не сливает ветку');
+    expect(data.pendingApprovals[0].description).toContain(m.reports[0].summary);
+    for (const privatePart of [
+      key.slice(0, 20),
+      marker,
+      'fixture-worker-output',
+      'fixture-review-internal',
+      'fixture-raw-diff',
+    ])
+      expect(raw).not.toContain(privatePart);
+  });
+
+  it.each(['chief', 'direct'] as const)(
+    'sanitizes %s titles when starting a new mission or an empty draft',
+    async (mode) => {
+      e.updateSettings({ workspaceMode: 'direct', missionMode: 'chief', projectPath: dir });
+      const snapshot = e.getSnapshot();
+      snapshot.cliStatuses.codex.installed = true;
+      snapshot.liveAgents.codex = { agent: 'codex', state: 'idle' };
+      vi.spyOn(cli, 'probeAllAuthQuotas').mockResolvedValue(snapshot.authQuotas);
+      vi.spyOn(e, 'getMissionDiff').mockResolvedValue({
+        isGitRepo: false,
+        diff: '',
+        changedFiles: [],
+        worktreePath: '',
+        canMerge: false,
+      });
+      vi.spyOn(runners, 'runCliAgent').mockResolvedValue({
+        ok: true,
+        aborted: false,
+        exitCode: 0,
+        outputText: 'Ready',
+        usage: {},
+      });
+      for (const draft of [
+        undefined,
+        e.createMission({ workspaceMode: 'direct', projectPath: dir, missionMode: 'chief' }).id,
+      ]) {
+        const prefix = 'Открытая задача: ' + 'x'.repeat(20) + ' ';
+        const text = prefix + key + ' и итоговая сверка';
+        const started =
+          mode === 'chief'
+            ? await e.sendDirective({ missionId: draft, text, chiefAgent: 'codex' })
+            : await e.sendDirectMessage({ missionId: draft, text, targetAgent: 'codex' });
+        expect(started.ok).toBe(true);
+        const m = e.getSnapshot().missions.find((x) => x.id === started.missionId)!;
+        expect(m.title).toContain(prefix + '[REDACTED]');
+        expect(m.title).not.toContain(key.slice(0, 12));
+        expect(m.title.length).toBeLessThanOrEqual(53);
+        const res = await get('/api/status', { 'X-API-Key': key });
+        const data = (await res.json()) as { missions: { id: string; title: string }[] };
+        expect(data.missions.find((x) => x.id === m.id)?.title).toBe(m.title);
+        await vi.waitFor(() => expect(m.status).toBe('completed'));
+      }
+    }
+  );
+
+  it('clips redacted descriptions but keeps ordinary links in approval metadata', async () => {
+    const m = e.getSnapshot().missions.find((x) => x.id === missionId)!;
+    const pr = 'https://github.com/example/project/pull/12';
+    m.approvals[0].description = 'Check ' + pr + ' with Bearer ' + key + ' ' + 'ordinary text '.repeat(40);
+    const r = await get('/api/status', { 'X-API-Key': key });
+    const { pendingApprovals } = (await r.json()) as { pendingApprovals: { description: string }[] };
+    expect(pendingApprovals[0].description).toContain('Check ' + pr + ' with Bearer [REDACTED]');
+    expect(pendingApprovals[0].description.length).toBe(360);
+    expect(pendingApprovals[0].description).toMatch(/…$/);
   });
   it('accepts a no-referrer browser form with Origin:null only when its cookie-bound proof matches', async () => {
     const page = await get('/status');
@@ -287,7 +383,9 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
       binding = credentialBinding('oauth', access);
     const cookie = s.issue(binding, 'https://fixture.test', true).split(';')[0];
     expect(s.valid(cookie, 'https://fixture.test', true, () => true)).toBe(true);
-    now += 16 * 60 * 1000;
+    now += 12 * 60 * 60_000 - 1;
+    expect(s.valid(cookie, 'https://fixture.test', true, () => true)).toBe(true);
+    now += 1;
     expect(s.valid(cookie, 'https://fixture.test', true, () => true)).toBe(false);
   });
 });

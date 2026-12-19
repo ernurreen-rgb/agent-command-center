@@ -41,12 +41,14 @@ export function reviewPrompt(text: string, workerOutput: string, diff: WorktreeD
   ].join('\n\n');
 }
 
+const ACCEPTANCE_INTRO = 'Проверьте материалы и явно примите или отклоните результат здесь либо через Claude Duet. Решение не сливает ветку.';
+export const ACCEPTANCE_DETAILS_SEPARATOR = '\n\nЗадание:\n';
+
 export function acceptanceBody(text: string, workerOutput: string, verdict: string, diff: WorktreeDiffInfo): string {
   const summary = workerOutput.length <= 3000 ? workerOutput : workerOutput.slice(0, 3000) + '\n… Полный ответ доступен в журнале исполнителя.';
-  return [
-    'Проверьте материалы и явно примите или отклоните результат здесь либо через Claude Duet. Решение не сливает ветку.',
-    `Задание:\n${text}`, `Итог исполнителя:\n${summary || '(нет текстового ответа)'}`,
-    `Вердикт рецензента:\n${verdict || '(нет текстового ответа)'}`, diffEvidence(diff),
+  return ACCEPTANCE_INTRO + ACCEPTANCE_DETAILS_SEPARATOR + [
+    text, 'Итог исполнителя:\n' + (summary || '(нет текстового ответа)'),
+    'Вердикт рецензента:\n' + (verdict || '(нет текстового ответа)'), diffEvidence(diff),
   ].join('\n\n');
 }
 

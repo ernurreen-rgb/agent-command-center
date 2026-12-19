@@ -14,8 +14,9 @@ describe('bounded Duet mission notices, loopback only', () => {
   let dir: string, url: string, server: http.Server, bridge: DotsBridgeServer;
   const signed = 'whsec_' + Buffer.alloc(32, 7).toString('base64');
   const secret = 'private-fixture-token';
+  const pr = 'https://github.com/example/project/pull/12';
   type Call = { path: string; body: string; headers: http.IncomingHttpHeaders };
-  let calls: Call[], responses: Record<string, (number | 'disconnect')[]>;
+  let calls: Call[], responses: Record<string, (number | 'disconnect' | 'pending')[]>;
   beforeEach(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acc-notices-'));
     calls = [];
@@ -28,6 +29,7 @@ describe('bounded Duet mission notices, loopback only', () => {
           route = (req.url ?? '').split('?')[0];
         calls.push({ path: route, body, headers: req.headers });
         const status = responses[route]?.shift() ?? 200;
+        if (status === 'pending') return;
         if (status === 'disconnect') {
           req.socket.destroy();
           return;
@@ -171,6 +173,37 @@ describe('bounded Duet mission notices, loopback only', () => {
     expect((await pending).skipped).toBe('shutdown');
     expect(calls).toHaveLength(1);
   });
+  it('cancels an in-flight request on shutdown without a spurious error entry', async () => {
+    setup();
+    responses['/hook'] = ['pending'];
+    const pending = bridge.fireDuetWake('Update', meta());
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    bridge.shutdown();
+    expect(await pending).toMatchObject({ ok: false, skipped: 'shutdown' });
+    expect(fs.existsSync(path.join(dir, 'duet-webhook.log'))).toBe(false);
+  });
+
+  it('preserves an approval title, a redacted description and a normal PR URL in the webhook', async () => {
+    setup();
+    expect(
+      (
+        await bridge.fireDuetWake('Review requested', {
+          ...meta('approval_needed'),
+          approval_id: 'a_fixture',
+          approval_title: 'Review PR',
+          approval_description: 'Check ' + pr + ' (key: ' + signed + ')',
+        })
+      ).ok
+    ).toBe(true);
+    expect(JSON.parse(calls[0].body)).toMatchObject({
+      approval_id: 'a_fixture',
+      approval_title: 'Review PR',
+      approval_description: 'Check ' + pr + ' (key: [REDACTED])',
+    });
+    expect(calls[0].body).toContain('Approval details: Check ' + pr);
+    expect(calls[0].body).not.toContain(signed);
+  });
+
   it.each(['direct', 'chief'])(
     'engine sends terminal %s notifications and suppresses late duplicate aborts and self-authored report wakes',
     async (mode) => {
@@ -203,14 +236,15 @@ describe('bounded Duet mission notices, loopback only', () => {
           );
           const { missionId } =
             mode === 'direct'
-              ? await e.sendDirectMessage({ text: 'Private fixture directive', targetAgent: 'codex' })
-              : await e.sendDirective({ text: 'Private fixture directive', chiefAgent: 'codex' });
+              ? await e.sendDirectMessage({ text: 'Проверка ' + signed, targetAgent: 'codex' })
+              : await e.sendDirective({ text: 'Проверка ' + signed, chiefAgent: 'codex' });
           if (status === 'aborted') e.abortMission(missionId);
           settle({
             ok: status === 'completed',
             aborted: status === 'aborted',
             exitCode: 0,
-            outputText: 'fixture reply',
+            outputText: 'Проверка готова: ' + pr + ' ' + signed,
+            errorText: status === 'failed' ? 'Error: fixture failed' : undefined,
             usage: {},
           });
           await vi.waitFor(() =>
@@ -218,8 +252,13 @@ describe('bounded Duet mission notices, loopback only', () => {
           );
           const used = wake.mock.calls.filter((x) => x[1]?.mission_id === missionId);
           expect(used).toHaveLength(1);
-          expect(used[0][1]?.event).toBe('mission_' + status);
-          expect(JSON.stringify(used[0])).not.toMatch(/Private fixture directive|fixture reply/);
+          const [reason, notice] = used[0];
+          expect(notice).toMatchObject({ event: 'mission_' + status, title: 'Проверка [REDACTED]' });
+          expect(reason).toMatch(/^Миссия /);
+          expect(JSON.stringify(used[0])).not.toContain(signed);
+          if (status !== 'aborted') expect(notice?.last_report_summary).toContain(pr);
+          if (status === 'failed') expect(notice?.last_report_summary).toContain('Error: fixture failed');
+          if (status === 'aborted') expect(notice?.last_report_summary).not.toContain(pr);
         }
         const m = e.getSnapshot().missions[0];
         const before = wake.mock.calls.length;
@@ -227,7 +266,7 @@ describe('bounded Duet mission notices, loopback only', () => {
           missionId: m.id,
           author: 'codex',
           title: 'Confirm',
-          summary: 'Clip ' + signed,
+          summary: 'Clip ' + signed + ' ' + pr,
           status: 'needs_approval',
         };
         await (e as any).handleReport(report);
@@ -235,8 +274,24 @@ describe('bounded Duet mission notices, loopback only', () => {
         expect(wake).toHaveBeenCalledTimes(before + 1);
         expect(wake.mock.calls.at(-1)?.[1]).toMatchObject({
           event: 'report_needs_approval',
-          last_report_summary: 'Clip [REDACTED]',
+          last_report_summary: 'Clip [REDACTED] ' + pr,
         });
+        const pending = (e as any).handleRequestApproval({
+          missionId: m.id,
+          author: 'codex',
+          title: 'Сверить ' + signed,
+          description: 'Детали: ' + pr,
+        });
+        const approval = m.approvals.at(-1)!;
+        const [reason, notice] = wake.mock.calls.at(-1)!;
+        expect(reason).toContain('Сверить [REDACTED]');
+        expect(notice).toMatchObject({
+          event: 'approval_needed',
+          approval_title: 'Сверить [REDACTED]',
+          approval_description: 'Детали: ' + pr,
+        });
+        e.resolveApproval(approval.id, 'Одобрить');
+        await pending;
       } finally {
         await e.shutdown();
       }

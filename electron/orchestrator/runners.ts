@@ -181,7 +181,7 @@ export function extractAssistantBlocks(content: unknown, clean: CleanText = reda
   return { texts, tools };
 }
 
-const diagnosticLine = /^(?:(?:\d{4}-\d{2}-\d{2}T[\w:.+-]+\s+)?(?:\[(?:stderr|error|warning|warn|fatal)\]|(?:error|fatal|warn(?:ing)?)(?:[\s:!]|$))|(?:ошибка|failed|cannot|could not|unable to|unexpected|invalid (?:argument|option)|unknown (?:argument|option|flag)|permission denied|access denied|no such file|connection (?:refused|reset)|request timed out|authentication failed|rate limit)(?:[\s:.!?]|$))/i;
+const diagnosticLine = /^(?:(?:\d{4}-\d{2}-\d{2}T[\w:.+-]+\s+)?(?:\[(?:stderr|error|warning|warn|fatal)\]|(?:error|fatal|warn(?:ing)?)(?:[\s:!]|$))|(?:ошибка|failed|cannot|could not|unable to|unexpected|invalid (?:argument|option)|unknown (?:argument|option|flag)|permission denied|access denied|no such file|connection (?:refused|reset|error)|request timed out|authentication failed|rate limit|not logged in|you are not logged in|invalid api key|npm (?:err!|error)|api (?:error|rate limit|request failed))(?:[\s:.!?]|$))/i;
 const internalField = /^(?:thoughts?|thinking|reasoning(?:_content)?|analysis|debug|trace|system(?:_prompt|_message)?|developer(?:_message|_instructions)?|headers?|environment|env)$/i;
 
 function fallbackOutput(obj: Record<string, unknown>, clean: CleanText): { text: string; progress: boolean } | undefined {
@@ -407,6 +407,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
   return new Promise<RunAgentResult>((resolve) => {
     const startedWallMs = Date.now();
     let aborted = false;
+    let providerFailed = false;
     let capturedSessionId: string | undefined = opts.sessionId;
     const textParts: string[] = [];
     let finalResultText = '';
@@ -513,8 +514,10 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         }
         if (evType === 'result') {
           const resultText = publicCliText(obj.result, clean);
-          if (obj.is_error === true && resultText) addDiagnostic('Ошибка: ' + resultText, 'error');
-          else if (resultText) finalResultText = resultText;
+          if (obj.is_error === true) {
+            providerFailed = true;
+            if (resultText) addDiagnostic('Ошибка: ' + resultText, 'error');
+          } else if (resultText) finalResultText = resultText;
           if (typeof obj.duration_ms === 'number') {
             usage.durationMs = obj.duration_ms;
           }
@@ -618,6 +621,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
           return;
         }
         if (evType === 'error' || evType === 'turn.failed') {
+          if (evType === 'turn.failed') providerFailed = true;
           const text = publicCliText(obj.message ?? asRecord(obj.error).message, clean);
           if (text && diagnosticLine.test(text)) addDiagnostic(text, 'error');
           else opts.onStreamLine('[error] Codex не завершил ход.');
@@ -747,13 +751,13 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
 
       const joinedText = textParts.join('\n');
       const combinedOutput = (finalResultText || joinedText).trim();
-      const ok = !aborted && code === 0;
+      const ok = !aborted && !providerFailed && code === 0;
       resolve({
         ok,
         aborted,
         exitCode: code,
         outputText: combinedOutput,
-        errorText: ok ? undefined : stderrLines.slice(-6).join('\n') || `Process exited with code ${String(code)}`,
+        errorText: ok ? undefined : stderrLines.join('\n') || (providerFailed ? 'CLI сообщил об ошибке.' : `Process exited with code ${String(code)}`),
         sessionId: capturedSessionId,
         usage,
       });

@@ -6,7 +6,7 @@ export const credentialBinding = (kind: Binding['kind'], token: string): Binding
   kind,
   fingerprint: hash(token),
 });
-const TTL = 15 * 60_000,
+const TTL = 12 * 60 * 60_000,
   LOCK = 60_000,
   LIMIT = 256;
 /** Cookie bearers & bridge tokens are never stored here. No cookie parser is shared with MCP. */

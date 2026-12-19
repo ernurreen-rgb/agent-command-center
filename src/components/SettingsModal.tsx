@@ -743,16 +743,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
 
-                  {dotsStatus?.statusPanelUrl && (
-                    <div className="rounded-lg border p-2 text-xs">
-                      <div>Панель статуса для телефона · только просмотр</div>
-                      {!dotsStatus.tunnelActive && <small>Сейчас адрес доступен только на этом компьютере.</small>}
-                      <code className="break-all select-all">{dotsStatus.statusPanelUrl}</code>{' '}
-                      <button type="button" onClick={() => copyText('phoneStatus',dotsStatus.statusPanelUrl)}>
-                        {copiedKey === 'phoneStatus' ? 'Скопировано' : 'Копировать URL'}
-                      </button>
-                    </div>
-                  )}
                   {dotsStatus?.mcpEndpointUrl && (
                     <div className="flex items-center justify-between gap-2 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#EAEAE6] dark:border-[#343330] px-2.5 py-1.5">
                       <span className="font-code text-[11.5px] text-[#1F1F1E] dark:text-[#ECEBE4] truncate select-all">
@@ -1037,6 +1027,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     В claude.ai → Customize → Connectors → Add custom connector вставь <span className="font-code">/mcp/duet</span> URL выше (OAuth 2.1 подхватится автоматически), нажми Connect и подтверди окно в ACC. Duet автоматически унаследует коннектор.
                   </div>
                 </div>
+                {dotsStatus?.statusPanelUrl && (
+                  <div className="rounded-xl border border-[#EAEAE6] dark:border-[#343330] bg-white dark:bg-[#1F1E1D] p-3 space-y-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-[#3D8B68]" />
+                      <span className="font-semibold text-[#1F1F1E] dark:text-[#ECEBE4]">Панель статуса для телефона</span>
+                      <span className="text-[11px] text-[#7A7974] dark:text-[#BDBCB4]">Только просмотр</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#EAEAE6] dark:border-[#343330] px-2.5 py-1.5">
+                      <code className="min-w-0 break-all select-all text-[11.5px] text-[#1F1F1E] dark:text-[#ECEBE4]">
+                        {dotsStatus.statusPanelUrl}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => copyText('phoneStatus', dotsStatus.statusPanelUrl)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-[#EFECE6] dark:bg-[#32312E] border border-[#E2E1DC] dark:border-[#3E3D39] text-[11px] text-[#1F1F1E] dark:text-[#ECEBE4] shrink-0 cursor-pointer"
+                      >
+                        {copiedKey === 'phoneStatus' ? (
+                          <><Check className="w-3 h-3 text-[#3D8B68]" /> Скопировано</>
+                        ) : (
+                          <><Copy className="w-3 h-3" /> Копировать URL</>
+                        )}
+                      </button>
+                    </div>
+                    {!dotsStatus.tunnelActive && (
+                      <div className="text-[11px] text-[#7A7974] dark:text-[#BDBCB4]">Сейчас адрес доступен только на этом компьютере.</div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -1083,17 +1101,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <span>Полная лента миссий (с выводом агентов)</span>
             </label>
-            <label className="flex items-center gap-2">
-              <input type="checkbox" checked={driveCfg.agentLogsEnabled !== false}
-                onChange={e => onUpdateSettings({ driveSync: { ...driveCfg, agentLogsEnabled: e.target.checked } })} />
-              Полные логи запусков агентов (live .jsonl)
+            <label className="flex items-center gap-2 cursor-pointer text-[#1F1F1E] dark:text-[#ECEBE4]">
+              <input
+                type="checkbox"
+                className="cursor-pointer"
+                checked={driveCfg.agentLogsEnabled !== false}
+                onChange={(e) => onUpdateSettings({ driveSync: { ...driveCfg, agentLogsEnabled: e.target.checked } })}
+              />
+              <span>Полные логи запусков агентов (live .jsonl)</span>
             </label>
-            <input aria-label="Папка журналов запусков" className="w-full rounded-lg border px-2 py-1 dark:bg-[#191817]"
-              value={logsInput} onChange={e => setLogsInput(e.target.value)}
+            <input
+              type="text"
+              aria-label="Папка журналов запусков"
+              value={logsInput}
+              onChange={(e) => setLogsInput(e.target.value)}
               placeholder={(driveCfg.rootPath || 'G:\\My Drive\\ACC') + '\\logs'}
-              onBlur={() => onUpdateSettings({ driveSync: { ...driveCfg, agentLogsPath: logsInput.trim() } })} />
-            <div className="break-all" role="status">{driveSyncStatus?.agentLogsError
-              || (driveSyncStatus?.agentLogsDir ? 'Журналы: ' + driveSyncStatus.agentLogsDir : 'Запись журналов не активна.')}</div>
+              onBlur={() => {
+                const agentLogsPath = logsInput.trim();
+                if (agentLogsPath !== (driveCfg.agentLogsPath ?? '')) {
+                  onUpdateSettings({ driveSync: { ...driveCfg, agentLogsPath } });
+                }
+              }}
+              className="w-full px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#191817] border border-[#E2E1DC] dark:border-[#3A3935] text-[11px] font-code text-[#1F1F1E] dark:text-[#ECEBE4] focus:outline-none focus:border-[#B25480]"
+            />
+            <div
+              role="status"
+              className={`text-[11px] break-all ${driveSyncStatus?.agentLogsError
+                ? 'text-[#B5483B] dark:text-[#E28F72]'
+                : driveSyncStatus?.agentLogsDir
+                  ? 'text-[#3D8B68] dark:text-[#84CEAD]'
+                  : 'text-[#7A7974] dark:text-[#BDBCB4]'}`}
+            >
+              {driveSyncStatus?.agentLogsError
+                ? 'Ошибка журналов: ' + driveSyncStatus.agentLogsError
+                : driveSyncStatus?.agentLogsDir
+                  ? 'Журналы: ' + driveSyncStatus.agentLogsDir
+                  : 'Запись журналов не активна.'}
+            </div>
             {driveSyncStatus?.enabled && (
               <div className={`text-[11px] ${driveSyncStatus.lastError ? 'text-[#B5483B]' : 'text-[#3D8B68]'}`}>
                 {driveSyncStatus.lastError
