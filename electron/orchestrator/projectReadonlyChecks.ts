@@ -1,6 +1,5 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import os from 'node:os';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import {
@@ -11,6 +10,7 @@ import {
   validateRelative,
   key,
   localPath,
+  localTempDir,
   openRegular,
   reject,
   skipped,
@@ -502,9 +502,7 @@ export class ProjectCheckRunner {
       })();
     const tail = new RecordTail(this.options.tailBytes);
     try {
-      const tempRoot =
-        process.platform === 'darwin' ? os.tmpdir().replace(/^\/var\//, '/private/var/') : os.tmpdir();
-      const localTemp = (await localPath(path.resolve(tempRoot))).path;
+      const localTemp = (await localTempDir()).path;
       if (inside(root.dir, localTemp)) reject('Project contains the temporary directory.');
       tmp = await fs.mkdtemp(path.join(localTemp, 'acc-ro-git-'));
       const exe = await systemGit(root);

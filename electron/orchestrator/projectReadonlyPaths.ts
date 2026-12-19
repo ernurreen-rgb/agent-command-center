@@ -145,7 +145,7 @@ export function inside(root: string, target: string) {
 }
 // Reject mapped volumes and every link before following filesystem lookups. The untrusted
 // request string is matched in memory before this function is called.
-export async function localPath(p: string): Promise<{ path: string; stat: Stats }> {
+async function linkFreeWalk(p: string): Promise<{ path: string; stat: Stats }> {
   const { root } = path.parse(p);
   const segments = p.slice(root.length).split(path.sep).filter(Boolean);
   if (!isAbsoluteLocalSyntax(p) || segments.some(badPathPart)) reject('Local path required.');
@@ -160,9 +160,56 @@ export async function localPath(p: string): Promise<{ path: string; stat: Stats 
     stat = await fs.lstat(cur);
     if (stat.isSymbolicLink()) reject('Links are not shared.');
   }
-  const real = await fs.realpath(cur);
-  if (key(real) !== key(cur)) reject('Links are not shared.');
-  return { path: real, stat };
+  return { path: cur, stat };
+}
+export async function localPath(p: string): Promise<{ path: string; stat: Stats }> {
+  const walked = await linkFreeWalk(p);
+  const real = await fs.realpath(walked.path);
+  if (key(real) !== key(walked.path)) reject('Links are not shared.');
+  return { path: real, stat: walked.stat };
+}
+const shortName = /^[^\s.~]{1,6}~[1-9]\d*(?:\.[^\s.]{1,3})?$/;
+// Windows may spell %TEMP% with 8.3 short names (C:\Users\RUNNER~1\AppData\Local\Temp), which
+// realpath expands although nothing is a link. Returns the [short, long] prefixes that differ when
+// `long` is `short` with only 8.3-shaped segments expanded (same drive and depth), otherwise null.
+export function windowsShortNamePairs(short: string, long: string): Array<[string, string]> | null {
+  const w = path.win32;
+  if (!isAbsoluteLocalSyntax(short, 'win32') || !isAbsoluteLocalSyntax(long, 'win32')) return null;
+  const a = w.parse(short).root,
+    b = w.parse(long).root;
+  if (a.toLowerCase() !== b.toLowerCase()) return null;
+  const from = short.slice(a.length).split(/[\\/]/).filter(Boolean),
+    to = long.slice(b.length).split(/[\\/]/).filter(Boolean);
+  if (from.length !== to.length || [...from, ...to].some(badPathPart)) return null;
+  const pairs: Array<[string, string]> = [];
+  for (let i = 0; i < from.length; i++) {
+    if (from[i].toLowerCase() === to[i].toLowerCase()) continue;
+    if (!shortName.test(from[i]) || from[i].split('.')[0].length > 8) return null;
+    pairs.push([w.join(a, ...from.slice(0, i + 1)), w.join(b, ...to.slice(0, i + 1))]);
+  }
+  return pairs;
+}
+// Only the OS temp directory (scratch space for Git checks, never a shared root) may be spelled
+// with 8.3 names: both spellings must be link-free and each expanded prefix the same directory.
+export async function localTempDir(raw = os.tmpdir()): Promise<{ path: string; stat: Stats }> {
+  const dir = path.resolve(
+    process.platform === 'darwin' ? raw.replace(/^\/var\//, '/private/var/') : raw
+  );
+  try {
+    return await localPath(dir);
+  } catch (err) {
+    if (process.platform !== 'win32') throw err;
+  }
+  await linkFreeWalk(dir);
+  const long = await fs.realpath(dir),
+    pairs = windowsShortNamePairs(dir, long);
+  if (!pairs?.length) reject('Links are not shared.');
+  for (const [a, b] of pairs) {
+    const [x, y] = await Promise.all([fs.lstat(a, { bigint: true }), fs.lstat(b, { bigint: true })]);
+    if (x.isSymbolicLink() || y.isSymbolicLink() || x.ino === 0n || x.dev !== y.dev || x.ino !== y.ino)
+      reject('Links are not shared.');
+  }
+  return localPath(long);
 }
 export async function checkedTarget(root: string, rel: string) {
   const dest = path.resolve(root, rel);

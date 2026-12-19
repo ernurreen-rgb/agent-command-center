@@ -4,10 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
+import { beforeAll, afterAll, beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 import {
   resolveAllowedProjectRoot,
   rootLabel,
+  windowsShortNamePairs,
   type ProjectRoot,
 } from '../electron/orchestrator/projectReadonlyPaths';
 import {
@@ -66,8 +67,37 @@ const ctx = () => ({
   approvedRoots: [dir],
   missions: [{ id: 'm1', projectPath: dir, workspaceMode: 'direct' }],
 });
+// The root policy deliberately refuses AppData, which holds the default Windows %TEMP% (also on
+// CI runners). Place fixtures in the first base the real policy accepts instead of relying on
+// the developer's TEMP setting; the policy itself is never relaxed for tests.
+let fixtureBase = '',
+  createdFixtureBase = false;
+beforeAll(async () => {
+  const fallback = path.join(os.homedir(), 'acc-test-fixtures');
+  const candidates = [process.env.ACC_TEST_TMPDIR, fs.realpathSync.native(os.tmpdir()), fallback];
+  for (const base of candidates) {
+    if (!base) continue;
+    const existed = fs.existsSync(base);
+    fs.mkdirSync(base, { recursive: true });
+    const probe = fs.mkdtempSync(path.join(fs.realpathSync.native(base), 'acc-probe-'));
+    try {
+      await resolveAllowedProjectRoot({ projectPath: probe, approvedRoots: [probe], missions: [] }, {});
+      fixtureBase = fs.realpathSync.native(base);
+      createdFixtureBase = base === fallback && !existed;
+      return;
+    } catch {
+      if (!existed) fs.rmSync(base, { recursive: true, force: true });
+    } finally {
+      fs.rmSync(probe, { recursive: true, force: true });
+    }
+  }
+  throw new Error('No fixture directory is accepted by the project root policy.');
+});
+afterAll(() => {
+  if (createdFixtureBase && !fs.readdirSync(fixtureBase).length) fs.rmdirSync(fixtureBase);
+});
 beforeEach(async () => {
-  temp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'acc-readonly-'));
+  temp = fs.mkdtempSync(path.join(fixtureBase, 'acc-readonly-'));
   dir = path.join(temp, 'project');
   fs.mkdirSync(dir);
   root = await resolveAllowedProjectRoot(ctx(), {});
@@ -550,6 +580,35 @@ describe('read-only Git checks', () => {
     expect(() => process.kill(pid, 0)).toThrow();
     expect((await r.run(root, { check: 'git_log' })).busy).toBeUndefined();
   });
+  it.runIf(process.platform === 'win32')(
+    'runs Git checks when %TEMP% is spelled with 8.3 names, but never through a junction',
+    async (t) => {
+      setupGit();
+      const long = path.join(temp, 'AccLongNameTempDirectory'),
+        junction = path.join(temp, 'temp-junction');
+      fs.mkdirSync(long);
+      const short = execFileSync('cmd.exe', ['/d', '/s', '/c', `"for %I in ("${long}") do @echo %~sI"`], {
+        encoding: 'utf8',
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+      }).trim();
+      if (short.toLowerCase() === long.toLowerCase()) t.skip(); // 8.3 names disabled on this volume
+      fs.symlinkSync(long, junction, 'junction');
+      const withTemp = async (tempDir: string) => {
+        vi.stubEnv('TEMP', tempDir);
+        vi.stubEnv('TMP', tempDir);
+        try {
+          expect(os.tmpdir()).toBe(tempDir);
+          return await new ProjectCheckRunner().run(root, { check: 'git_status' });
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      };
+      expect(await withTemp(short)).toMatchObject({ ok: true, check: 'git_status', exit_code: 0 });
+      expect(await withTemp(junction)).toMatchObject({ ok: false, error: 'Links are not shared.' });
+      expect(fs.readdirSync(long)).toEqual([]);
+    }
+  );
   it('caps output while streaming, drops old complete records and preserves the tail', async () => {
     setupGit();
     for (let i = 0; i < 25; i++) put('note-' + String(i).padStart(2, '0') + '.txt', 'x');
@@ -729,6 +788,30 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
 });
 
 describe('Windows compatibility without accessing a real Windows host', () => {
+  it('accepts only same-drive, same-depth 8.3 expansions as temp-directory aliases', () => {
+    const a = 'C:\\Users\\SAMPLE~1',
+      b = 'C:\\Users\\SampleUser';
+    expect(windowsShortNamePairs(a + '\\AppData\\Local\\Temp', b + '\\AppData\\Local\\Temp')).toEqual([
+      [a, b],
+    ]);
+    expect(windowsShortNamePairs('C:\\PROGRA~1\\LONGNA~2', 'c:\\Program Files\\LongName')).toEqual([
+      ['C:\\PROGRA~1', 'c:\\Program Files'],
+      ['C:\\PROGRA~1\\LONGNA~2', 'c:\\Program Files\\LongName'],
+    ]);
+    expect(windowsShortNamePairs(b + '\\Temp', b.toLowerCase() + '\\temp')).toEqual([]);
+    for (const [short, long] of [
+      [a + '\\Temp', 'D:\\Users\\SampleUser\\Temp'], // other drive
+      [a + '\\Temp', b + '\\AppData\\Temp'], // other depth
+      [b + '\\Temp', b + '\\Other'], // a changed segment that is not an 8.3 name
+      [a + '\\Temp', b + '\\Roaming'], // a changed segment after the 8.3 one
+      ['C:\\Users\\LONGERNAME~1', b], // too long for an 8.3 name
+      [a, '\\\\fixture.invalid\\share\\SampleUser'], // network target
+      ['\\\\fixture.invalid\\SAMPLE~1', b],
+      [a + '\\..\\Temp', b + '\\x\\Temp'],
+      ['C:\\Users\\SAMPLE~1:stream', b],
+    ])
+      expect(windowsShortNamePairs(short, long)).toBe(null);
+  });
   it('filters mapped/network/relative/target paths before looking for custom Windows Git', () => {
     const candidates = gitCandidates(
       'win32',
