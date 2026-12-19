@@ -64,6 +64,8 @@ export function getDefaultSettings(): AppSettings {
       duetWebhookToken: '',
     },
     driveSync: {
+      agentLogsEnabled: true,
+      agentLogsPath: '',
       enabled: false,
       rootPath: '',
       inboxPollSeconds: 30,

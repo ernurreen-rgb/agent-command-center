@@ -29,6 +29,7 @@ import type {
   WorktreeDiffInfo,
 } from './types';
 import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
+import { RunLogger } from './runLogger';
 import { StateStore } from './store';
 import {
   checkAgyMcpStatus,
@@ -123,6 +124,7 @@ export class OrchestratorEngine {
   // Only transient delivery receipts live here; acceptance itself is persisted.
   private readonly acceptanceNotices = new Map<string, () => void>();
   private reportSubmittedInTurn = new Set<string>();
+  private readonly runLogger: RunLogger;
   private driveSync: DriveSync | null = null;
   private driveSyncKey = '';
   private driveSyncTimer: NodeJS.Timeout | null = null;
@@ -138,6 +140,10 @@ export class OrchestratorEngine {
     bridgeResourcesDir?: string
   ) {
     this.store = new StateStore(dataDir);
+    this.runLogger = new RunLogger(value => this.cleanPublicText(value), () => {
+      if (!this.isShutdown) this.emitSnapshot();
+    });
+    this.runLogger.configure(this.store.getSettings().driveSync);
     const preferredMcp = bridgeResourcesDir
       ? path.join(bridgeResourcesDir, 'mcpServer.mjs')
       : path.join(appRootDir, 'dist-electron', 'bridge', 'mcpServer.mjs');
@@ -363,7 +369,13 @@ export class OrchestratorEngine {
     this.configureDriveSync();
   }
 
-  shutdown(): void {
+  private cleanPublicText(value: string): string {
+    return this.dotsBridge.redactForSharing(value.split(this.bridge.token).join('[REDACTED]'));
+  }
+
+  flushRunLogs(): Promise<void> { return this.runLogger.flush(); }
+
+  shutdown(): Promise<void> {
     this.isShutdown = true;
     if (this.driveSyncTimer) clearTimeout(this.driveSyncTimer);
     if (this.inboxTimer) clearInterval(this.inboxTimer);
@@ -382,6 +394,7 @@ export class OrchestratorEngine {
     this.dotsBridge.shutdown();
     this.bridge.stop();
     this.store.flushSync();
+    return this.runLogger.shutdown();
   }
 
   private syncDotsStatusIntoAgentMaps(): void {
@@ -477,6 +490,8 @@ export class OrchestratorEngine {
       bridgePort: this.bridge.port,
       agyMcpConnected: this.agyMcpConnected,
       driveSyncStatus: {
+        agentLogsDir: this.runLogger.dir ?? undefined,
+        agentLogsError: this.runLogger.lastError,
         enabled: Boolean(this.driveSync),
         rootPath: this.driveSync?.rootPath ?? '',
         lastSyncAt: this.driveSync?.lastSyncAt,
@@ -872,6 +887,7 @@ export class OrchestratorEngine {
       void this.dotsBridge.applySettings(updated.dotsBridge);
     }
     if (patch.driveSync) {
+      this.runLogger.configure(updated.driveSync);
       this.configureDriveSync();
     }
     this.emitSnapshot();
@@ -949,6 +965,8 @@ export class OrchestratorEngine {
     // ("…\worktrees\<Project>-<hash>\mission-…"), leaving cloud agents to guess the repo from it.
     const mission = this.store.getMission(params.missionId);
     const workspacePath = mission ? this.getMissionCwd(mission) : this.store.getSettings().projectPath;
+    let collecting = true;
+    const beforeSession: string[] = [];
     const { taskId, promise, abort } = this.dotsBridge.dispatchTask({
       targetAgent: params.targetAgent,
       missionId: params.missionId,
@@ -958,10 +976,14 @@ export class OrchestratorEngine {
       projectPath: mission?.projectPath || workspacePath,
       workspacePath,
       onProgress: (line) => {
-        this.pushStreamLine(params.missionId, params.runLog, line);
+        if (collecting) beforeSession.push(line);
+        else this.pushStreamLine(params.missionId, params.runLog, line);
       },
     });
     params.runLog.sessionId = taskId;
+    this.runLogger.session(params.runId, taskId, taskId);
+    collecting = false;
+    for (const line of beforeSession) this.pushStreamLine(params.missionId, params.runLog, line);
     this.registerKiller(params.missionId, params.runId, abort);
     try {
       const res = await promise;
@@ -1794,7 +1816,7 @@ export class OrchestratorEngine {
       missionId,
       agent: target,
       isChief: false,
-      taskTitle: `Прямой запрос: ${displayLabel.slice(0, 60)}`,
+      taskTitle: `Прямой запрос: ${this.cleanPublicText(displayLabel).slice(0, 60)}`,
       prompt: directive.text || displayLabel,
       cwd,
       worktreeBranch: mission.worktreeBranch,
@@ -1805,6 +1827,7 @@ export class OrchestratorEngine {
       streamLines: [],
     };
 
+    this.runLogger.start(runLog, directive.text || displayLabel);
     mission.runs.push(runLog);
     this.store.upsertMission(mission);
 
@@ -1814,7 +1837,7 @@ export class OrchestratorEngine {
       missionId,
       runId,
       isChief: false,
-      currentTask: `Прямой диалог: ${displayLabel.slice(0, 70)}`,
+      currentTask: `Прямой диалог: ${this.cleanPublicText(displayLabel).slice(0, 70)}`,
       startedAt: runLog.startedAt,
     };
     this.emitSnapshot();
@@ -1827,9 +1850,8 @@ export class OrchestratorEngine {
       settings.agents[target].effort
     );
 
-    const result =
-      target === 'dots' || target === 'duet'
-        ? await this.runCloudAgentTurn({
+    const result = await (target === 'dots' || target === 'duet'
+        ? this.runCloudAgentTurn({
             targetAgent: target,
             missionId,
             runId,
@@ -1838,7 +1860,7 @@ export class OrchestratorEngine {
             prompt,
             runLog,
           })
-        : await runCliAgent({
+        : runCliAgent({
             agent: target,
             cliStatus: this.cliStatuses[target],
             prompt,
@@ -1858,6 +1880,7 @@ export class OrchestratorEngine {
               this.registerKiller(missionId, runId, killFn);
             },
             onSessionId: (sid) => {
+              this.runLogger.session(runId, sid);
               const m = this.store.getMission(missionId);
               if (m) {
                 m.sessions[target] = sid;
@@ -1871,21 +1894,22 @@ export class OrchestratorEngine {
             onStreamLine: (line) => {
               this.pushStreamLine(missionId, runLog, line);
             },
-          });
+          })).catch((e): RunAgentResult => ({ ok: false, aborted: false, exitCode: null,
+            outputText: '', usage: {}, errorText: e instanceof Error ? e.message : 'Runner failed.' }));
 
     if (killHandle) {
       this.unregisterKiller(missionId, runId, killHandle);
     }
 
     const freshMission = this.store.getMission(missionId);
-    if (!freshMission) return;
-
     runLog.finishedAt = new Date().toISOString();
     runLog.outputText = result.outputText;
     runLog.errorText = result.errorText;
     runLog.usage = result.usage;
     runLog.sessionId = result.sessionId || runLog.sessionId;
     runLog.status = result.aborted ? 'aborted' : result.ok ? 'completed' : 'failed';
+    this.runLogger.finish(runLog);
+    if (!freshMission) return;
     if (result.sessionId) {
       freshMission.sessions[target] = result.sessionId;
     }
@@ -2209,8 +2233,8 @@ ${directiveBody}`;
       missionId,
       agent: chief,
       isChief: true,
-      taskTitle: `Chief Directive: ${displayLabel.slice(0, 60)}`,
-      prompt,
+      taskTitle: `Chief Directive: ${this.cleanPublicText(displayLabel).slice(0, 60)}`,
+      prompt: directive.text || displayLabel,
       cwd,
       worktreeBranch: mission.worktreeBranch,
       status: 'running',
@@ -2220,6 +2244,7 @@ ${directiveBody}`;
       streamLines: [],
     };
 
+    this.runLogger.start(runLog, directive.text || displayLabel);
     mission.runs.push(runLog);
     this.store.upsertMission(mission);
 
@@ -2232,7 +2257,7 @@ ${directiveBody}`;
       missionId,
       runId,
       isChief: true,
-      currentTask: displayLabel.slice(0, 90),
+      currentTask: this.cleanPublicText(displayLabel).slice(0, 90),
       startedAt: runLog.startedAt,
     };
     this.emitSnapshot();
@@ -2245,9 +2270,8 @@ ${directiveBody}`;
       settings.agents[chief].effort
     );
 
-    const result =
-      chief === 'dots' || chief === 'duet'
-        ? await this.runCloudAgentTurn({
+    const result = await (chief === 'dots' || chief === 'duet'
+        ? this.runCloudAgentTurn({
             targetAgent: chief,
             missionId,
             runId,
@@ -2256,7 +2280,7 @@ ${directiveBody}`;
             prompt,
             runLog,
           })
-        : await runCliAgent({
+        : runCliAgent({
             agent: chief,
             cliStatus: this.cliStatuses[chief],
             prompt,
@@ -2276,6 +2300,7 @@ ${directiveBody}`;
               this.registerKiller(missionId, runId, killFn);
             },
             onSessionId: (sid) => {
+              this.runLogger.session(runId, sid);
               const m = this.store.getMission(missionId);
               if (m) {
                 m.sessions[chief] = sid;
@@ -2289,21 +2314,22 @@ ${directiveBody}`;
             onStreamLine: (line) => {
               this.pushStreamLine(missionId, runLog, line);
             },
-          });
+          })).catch((e): RunAgentResult => ({ ok: false, aborted: false, exitCode: null,
+            outputText: '', usage: {}, errorText: e instanceof Error ? e.message : 'Runner failed.' }));
 
     if (killHandle) {
       this.unregisterKiller(missionId, runId, killHandle);
     }
 
     const freshMission = this.store.getMission(missionId);
-    if (!freshMission) return;
-
     runLog.finishedAt = new Date().toISOString();
     runLog.outputText = result.outputText;
     runLog.errorText = result.errorText;
     runLog.usage = result.usage;
     runLog.sessionId = result.sessionId || runLog.sessionId;
     runLog.status = result.aborted ? 'aborted' : result.ok ? 'completed' : 'failed';
+    this.runLogger.finish(runLog);
+    if (!freshMission) return;
     if (result.sessionId) {
       freshMission.sessions[chief] = result.sessionId;
     }
@@ -2520,6 +2546,8 @@ Be thorough, verify your changes when possible, and return a clear technical sum
       streamLines: [],
     };
 
+    // The reviewer's constructed transport prompt also contains raw Git diff and diagnostics.
+    this.runLogger.start(runLog, step?.phase === 'reviewer' ? step.directive.text : payload.prompt);
     mission.runs.push(runLog);
     if (!mission.messages) mission.messages = [];
     const delegationMsgId = `msg_${crypto.randomBytes(5).toString('hex')}`;
@@ -2596,6 +2624,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
               this.registerKiller(mission.id, runId, killFn);
             },
             onSessionId: (sid) => {
+              this.runLogger.session(runId, sid);
               const m = this.store.getMission(mission.id);
               if (m && (!step || m.pipeline?.directiveId === step.directive.id)) {
                 m.sessions[target] = sid;
@@ -2626,6 +2655,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     const stopped = result.aborted || Boolean(step &&
       (mission.pipeline?.directiveId !== step.directive.id || mission.status === 'aborted'));
     runLog.status = stopped ? 'aborted' : result.ok ? 'completed' : 'failed';
+    this.runLogger.finish(runLog);
 
     const freshMission = this.store.getMission(mission.id);
     if (freshMission) {
@@ -2932,7 +2962,12 @@ Be thorough, verify your changes when possible, and return a clear technical sum
   }
 
   private pushStreamLine(missionId: string, runLog: AgentRunLog, line: string): void {
+    // Provider internals have no public representation, even in the local activity view.
+    if (/^\[(thought|thinking|debug)\]/i.test(line)) return;
+    line = this.cleanPublicText(line);
     const ts = new Date().toISOString();
+    // This sink accepts only explicitly public event families.
+    this.runLogger.event(runLog.id, line, ts);
     runLog.streamTotalCount = (runLog.streamTotalCount ?? runLog.streamLines.length) + 1;
     runLog.streamLines.push(line);
     if (runLog.streamLines.length > 1500) {

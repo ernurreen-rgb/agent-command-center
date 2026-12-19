@@ -144,6 +144,8 @@ export interface DotsBridgeStatus {
 }
 
 export interface DriveSyncSettings {
+  agentLogsEnabled?: boolean;
+  agentLogsPath?: string;
   /** Mirror shared memory, mission journal and status into a Google Drive for desktop folder. */
   enabled: boolean;
   /** Local path of the synced folder, e.g. G:\\My Drive\\ACC. Secrets never go here. */
@@ -359,6 +361,8 @@ export interface OrchestratorSnapshot {
   bridgePort: number;
   agyMcpConnected: boolean;
   driveSyncStatus?: {
+    agentLogsDir?: string;
+    agentLogsError?: string;
     enabled: boolean;
     rootPath: string;
     lastSyncAt?: string;

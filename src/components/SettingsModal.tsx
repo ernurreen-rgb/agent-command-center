@@ -35,7 +35,7 @@ interface SettingsModalProps {
   dotsStatus?: DotsBridgeStatus;
   bridgePort: number;
   agyMcpConnected: boolean;
-  driveSyncStatus?: { enabled: boolean; rootPath: string; lastSyncAt?: string; lastError?: string };
+  driveSyncStatus?: { enabled: boolean; rootPath: string; lastSyncAt?: string; lastError?: string; agentLogsDir?: string; agentLogsError?: string };
   onClose: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onRefreshClis: () => Promise<void>;
@@ -70,6 +70,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     maxPreset: 'standard' as PermissionPreset,
     wakeDuetOnEvents: true,
   };
+  const [logsInput, setLogsInput] = useState(driveCfg.agentLogsPath ?? '');
   const [drivePathInput, setDrivePathInput] = useState(driveCfg.rootPath);
   const [mcpMsg, setMcpMsg] = useState<string | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
@@ -1072,6 +1073,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <span>Полная лента миссий (с выводом агентов)</span>
             </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={driveCfg.agentLogsEnabled !== false}
+                onChange={e => onUpdateSettings({ driveSync: { ...driveCfg, agentLogsEnabled: e.target.checked } })} />
+              Полные логи запусков агентов (live .jsonl)
+            </label>
+            <input aria-label="Папка журналов запусков" className="w-full rounded-lg border px-2 py-1 dark:bg-[#191817]"
+              value={logsInput} onChange={e => setLogsInput(e.target.value)}
+              placeholder={(driveCfg.rootPath || 'G:\\My Drive\\ACC') + '\\logs'}
+              onBlur={() => onUpdateSettings({ driveSync: { ...driveCfg, agentLogsPath: logsInput.trim() } })} />
+            <div className="break-all" role="status">{driveSyncStatus?.agentLogsError
+              || (driveSyncStatus?.agentLogsDir ? 'Журналы: ' + driveSyncStatus.agentLogsDir : 'Запись журналов не активна.')}</div>
             {driveSyncStatus?.enabled && (
               <div className={`text-[11px] ${driveSyncStatus.lastError ? 'text-[#B5483B]' : 'text-[#3D8B68]'}`}>
                 {driveSyncStatus.lastError

@@ -234,58 +234,34 @@ export function formatToolStep(rawName: string, rawInput: unknown): string {
         .filter(Boolean)
         .join('.')
     : name;
-  const preferredKeys = ['query', 'path', 'file_path', 'url', 'title', 'name', 'command', 'id', 'prompt'];
-  let summary = '';
-  for (const k of preferredKeys) {
-    const v = inp[k];
-    if (typeof v === 'string' && v.trim()) {
-      summary = k.includes('path') ? shortenPathForLog(v) : v.trim().replace(/\s+/g, ' ');
-      break;
-    }
-  }
-  if (!summary) {
-    for (const [k, v] of Object.entries(inp)) {
-      if (typeof v === 'string' && v.trim()) {
-        summary = `${k}: ${v.trim().replace(/\s+/g, ' ')}`;
-        break;
-      }
-      if (typeof v === 'number' || typeof v === 'boolean') {
-        summary = `${k}=${String(v)}`;
-        break;
-      }
-    }
-  }
-  return `[tool:${cleanName}]${summary ? ` ${summary.slice(0, 180)}` : ''}`;
+  // Never guess which arbitrary argument of an unknown tool is safe for an activity log.
+  // Unknown tools may carry complete authorization objects, opaque session IDs or keys.
+  return `[tool:${cleanName}]`;
 }
 
 export function extractAssistantBlocks(content: unknown): {
-  thoughts: string[];
   texts: string[];
   tools: string[];
 } {
-  const thoughts: string[] = [];
   const texts: string[] = [];
   const tools: string[] = [];
   if (typeof content === 'string') {
     const cleaned = content.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '').trim();
     if (cleaned) texts.push(cleaned);
-    return { thoughts, texts, tools };
+    return { texts, tools };
   }
-  if (!Array.isArray(content)) return { thoughts, texts, tools };
+  if (!Array.isArray(content)) return { texts, tools };
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
     const b = block as Record<string, unknown>;
-    if (b.type === 'thinking' && typeof b.thinking === 'string') {
-      const t = b.thinking.trim();
-      if (t) thoughts.push(t);
-    } else if (b.type === 'text' && typeof b.text === 'string') {
+    if (b.type === 'text' && typeof b.text === 'string') {
       const t = b.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '').trim();
       if (t) texts.push(t);
     } else if (b.type === 'tool_use' && typeof b.name === 'string') {
       tools.push(formatToolStep(b.name, b.input));
     }
   }
-  return { thoughts, texts, tools };
+  return { texts, tools };
 }
 
 function extractToolResultErrors(content: unknown): string[] {
@@ -525,9 +501,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
     let finalResultText = '';
     const stderrLines: string[] = [];
     let stdoutBuf = '';
-    let stderrBuf = '';
     let agyResponseBuf = '';
-    let agyThoughtBuf = '';
     let claudeInitEmitted = false;
     const usage: UsageMetrics = {};
 
@@ -565,11 +539,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         }
       }
 
-      if (!obj) {
-        opts.onStreamLine(trimmed);
-        textParts.push(trimmed);
-        return;
-      }
+      if (!obj) return; // Ignore raw debug output from a structured CLI.
 
       // Common session/thread/conversation id fields across all 3 CLIs
       handleSession(obj.session_id ?? obj.sessionId ?? obj.thread_id ?? obj.conversation_id ?? obj.conversationId);
@@ -598,13 +568,10 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         }
         if (evType === 'assistant' && obj.message && typeof obj.message === 'object') {
           const msg = obj.message as Record<string, unknown>;
-          const { thoughts, texts, tools } = extractAssistantBlocks(msg.content);
-          for (const th of thoughts) {
-            opts.onStreamLine(`[thought] ${th.length > 1600 ? `${th.slice(0, 1600)}…` : th}`);
-          }
+          const { texts, tools } = extractAssistantBlocks(msg.content);
           for (const t of texts) {
             textParts.push(t);
-            opts.onStreamLine(`[say] ${t.length > 2400 ? `${t.slice(0, 2400)}…` : t}`);
+            opts.onStreamLine(`[say] ${t}`);
           }
           for (const tl of tools) {
             opts.onStreamLine(tl);
@@ -679,20 +646,12 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
               if (t) {
                 textParts.push(t);
                 finalResultText = t;
-                opts.onStreamLine(`[say] ${t.length > 2400 ? `${t.slice(0, 2400)}…` : t}`);
+                opts.onStreamLine(`[say] ${t}`);
               }
             }
             return;
           }
-          if (itemType === 'reasoning' && typeof item.text === 'string') {
-            if (evType === 'item.completed') {
-              const t = item.text.trim();
-              if (t) {
-                opts.onStreamLine(`[thought] ${t.length > 1600 ? `${t.slice(0, 1600)}…` : t}`);
-              }
-            }
-            return;
-          }
+          if (itemType === 'reasoning') return;
           if (itemType === 'command_execution') {
             const cmd = typeof item.command === 'string' ? stripShellWrapper(item.command) : '';
             if (evType === 'item.started' && cmd) {
@@ -747,20 +706,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
           return;
         }
         if (evType === 'error' || evType === 'turn.failed') {
-          let errMsg =
-            typeof obj.message === 'string'
-              ? obj.message
-              : typeof (obj.error as Record<string, unknown> | undefined)?.message === 'string'
-                ? String((obj.error as Record<string, unknown>).message)
-                : JSON.stringify(obj.error ?? obj).slice(0, 300);
-          // Unwrap nested JSON error strings emitted by Codex
-          try {
-            const nested = JSON.parse(errMsg) as Record<string, unknown>;
-            const inner = (nested.error as Record<string, unknown> | undefined)?.message ?? nested.message;
-            if (typeof inner === 'string') errMsg = inner;
-          } catch {
-            // keep original
-          }
+          const errMsg = 'Codex не завершил ход.';
           stderrLines.push(errMsg);
           opts.onStreamLine(`[error] ${errMsg}`);
           return;
@@ -780,23 +726,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
           handleSession(step.conversation_id);
           const stepType = String(step.step_type ?? '');
           const state = String(step.state ?? '');
-          if (stepType === 'thought' || stepType === 'thinking' || stepType === 'reasoning') {
-            const delta =
-              typeof step.text_delta === 'string'
-                ? step.text_delta
-                : typeof step.thought === 'string'
-                  ? step.thought
-                  : typeof step.text === 'string'
-                    ? step.text
-                    : '';
-            if (delta) agyThoughtBuf += delta;
-            if (state === 'DONE' && agyThoughtBuf.trim()) {
-              const t = agyThoughtBuf.trim();
-              opts.onStreamLine(`[thought] ${t.length > 1600 ? `${t.slice(0, 1600)}…` : t}`);
-              agyThoughtBuf = '';
-            }
-            return;
-          }
+          if (['thought', 'thinking', 'reasoning'].includes(stepType)) return;
           if (stepType === 'agent_response') {
             if (typeof step.text_delta === 'string') {
               textParts.push(step.text_delta);
@@ -806,13 +736,13 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
                 agyResponseBuf = paras.pop() ?? '';
                 for (const p of paras) {
                   const t = p.trim();
-                  if (t) opts.onStreamLine(`[say] ${t.length > 2400 ? `${t.slice(0, 2400)}…` : t}`);
+                  if (t) opts.onStreamLine(`[say] ${t}`);
                 }
               }
             }
             if (state === 'DONE' && agyResponseBuf.trim()) {
               const t = agyResponseBuf.trim();
-              opts.onStreamLine(`[say] ${t.length > 2400 ? `${t.slice(0, 2400)}…` : t}`);
+              opts.onStreamLine(`[say] ${t}`);
               agyResponseBuf = '';
             }
             return;
@@ -824,13 +754,8 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
               // Flush any buffered intermediate commentary before the tool call
               if (agyResponseBuf.trim()) {
                 const t = agyResponseBuf.trim();
-                opts.onStreamLine(`[say] ${t.length > 2400 ? `${t.slice(0, 2400)}…` : t}`);
+                opts.onStreamLine(`[say] ${t}`);
                 agyResponseBuf = '';
-              }
-              if (agyThoughtBuf.trim()) {
-                const th = agyThoughtBuf.trim();
-                opts.onStreamLine(`[thought] ${th.length > 1600 ? `${th.slice(0, 1600)}…` : th}`);
-                agyThoughtBuf = '';
               }
               opts.onStreamLine(formatToolStep(toolName, toolInfo.parameters));
             } else if (state === 'ERROR') {
@@ -845,13 +770,8 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         if (agyEvent === 'result' && obj.result && typeof obj.result === 'object') {
           if (agyResponseBuf.trim()) {
             const t = agyResponseBuf.trim();
-            opts.onStreamLine(`[say] ${t.length > 2400 ? `${t.slice(0, 2400)}…` : t}`);
+            opts.onStreamLine(`[say] ${t}`);
             agyResponseBuf = '';
-          }
-          if (agyThoughtBuf.trim()) {
-            const th = agyThoughtBuf.trim();
-            opts.onStreamLine(`[thought] ${th.length > 1600 ? `${th.slice(0, 1600)}…` : th}`);
-            agyThoughtBuf = '';
           }
           const res = obj.result as Record<string, unknown>;
           handleSession(res.conversation_id);
@@ -884,39 +804,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         return;
       }
 
-      // 4. Generic stream-json fallback
-      if (typeof obj.result === 'string' && obj.result.trim()) {
-        finalResultText = obj.result.trim();
-        opts.onStreamLine(`[say] ${finalResultText.length > 2400 ? `${finalResultText.slice(0, 2400)}…` : finalResultText}`);
-        return;
-      }
-      if (typeof obj.response === 'string' && obj.response.trim()) {
-        finalResultText = obj.response.trim();
-        opts.onStreamLine(`[say] ${finalResultText.length > 2400 ? `${finalResultText.slice(0, 2400)}…` : finalResultText}`);
-        return;
-      }
-      if (typeof obj.text === 'string' && obj.text.trim()) {
-        textParts.push(obj.text);
-        opts.onStreamLine(`[say] ${obj.text.length > 2400 ? `${obj.text.slice(0, 2400)}…` : obj.text}`);
-        return;
-      }
-      if (typeof obj.delta === 'string' && obj.delta.trim()) {
-        textParts.push(obj.delta);
-        return;
-      }
-      if (obj.message && typeof obj.message === 'object') {
-        const msg = obj.message as Record<string, unknown>;
-        const { thoughts, texts, tools } = extractAssistantBlocks(msg.content);
-        for (const th of thoughts) {
-          opts.onStreamLine(`[thought] ${th.length > 1600 ? `${th.slice(0, 1600)}…` : th}`);
-        }
-        for (const t of texts) {
-          textParts.push(t);
-          opts.onStreamLine(`[say] ${t.length > 2400 ? `${t.slice(0, 2400)}…` : t}`);
-        }
-        for (const tl of tools) opts.onStreamLine(tl);
-        return;
-      }
+      // Unknown provider records are not public output.
     };
 
     proc.stdout?.setEncoding('utf8');
@@ -929,19 +817,8 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
       }
     });
 
-    proc.stderr?.setEncoding('utf8');
-    proc.stderr?.on('data', (chunk: string) => {
-      stderrBuf += chunk;
-      const lines = stderrBuf.split(/\r?\n/);
-      stderrBuf = lines.pop() ?? '';
-      for (const line of lines) {
-        const t = line.trim();
-        if (t) {
-          stderrLines.push(t);
-          opts.onStreamLine(`[stderr] ${t.slice(0, 240)}`);
-        }
-      }
-    });
+    // Drain stderr so the child cannot block; never persist unstructured diagnostics.
+    proc.stderr?.resume();
 
     const cleanupTempFiles = () => {
       for (const f of tempFilesToCleanup) {
@@ -969,7 +846,6 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
 
     proc.on('close', (code) => {
       if (stdoutBuf.trim()) parseJsonLine(stdoutBuf);
-      if (stderrBuf.trim()) stderrLines.push(stderrBuf.trim());
 
       cleanupTempFiles();
       if (!usage.durationMs) usage.durationMs = Date.now() - startedWallMs;

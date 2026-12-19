@@ -711,6 +711,15 @@ export class DotsBridgeServer {
     }
   }
 
+  /** Remove configured opaque credentials even when quoted without a recognizable prefix. */
+  redactForSharing(value: string): string {
+    const secrets = [this.settings.duetWebhookToken, this.settings.duetWebhookUrl, this.settings.publicUrl, this.tunnelUrl,
+      this.state.duetApiKey, ...this.state.subscriptions.flatMap(s => [s.url, s.secret]),
+      ...this.state.clients.map(c => c.clientSecret), ...this.state.tokens.flatMap(t => [t.accessToken, t.refreshToken])];
+    for (const secret of secrets) if (secret) value = value.split(secret).join('[REDACTED]');
+    return redactSecrets(value);
+  }
+
   private loadState(): PersistedDotsState {
     if (!fs.existsSync(this.statePath)) {
       return { clients: [], tokens: [], subscriptions: [] };
@@ -2496,7 +2505,7 @@ export class DotsBridgeServer {
       task.status = 'in_progress';
       if (message) {
         task.progressLines.push(message);
-        this.waiters.get(taskId)?.onProgress?.(`${tag} ${message}`);
+        this.waiters.get(taskId)?.onProgress?.(`[progress] ${message}`);
       }
       const nowIso = new Date().toISOString();
       if (cloudAgent === 'duet') {

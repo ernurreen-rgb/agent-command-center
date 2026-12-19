@@ -49,6 +49,16 @@ const MAX_MEMORY_CHARS = 60_000;
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED PRIVATE KEY]'],
+  [/<(system-reminder|thinking|analysis|developer(?:_message)?|system(?:_message)?)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, '[OMITTED]'],
+  [/\b(?:set-cookie|cookie)\s*:\s*[^\r\n]+/gi, '[REDACTED COOKIE]'],
+  [/\b([a-z0-9_-]*(?:password|passwd|token|api[_-]?key|client[_-]?secret|private[_-]?key))["']?(\s*[:=]\s*)(["'])(?:\\.|(?!\3)[\s\S])*\3/gi, '$1$2[REDACTED]'],
+  [/\bwhsec_[A-Za-z0-9+/=_-]{16,}/gi, '[REDACTED]'],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]'],
+  [/\b(X-API-Key|x-cc-token)["']?\s*[:=]\s*["']?[^\s"',;]+/gi, '$1: [REDACTED]'],
+  [/([?&](?:token|api_key|apikey|secret|access_token|key|code)=)[^&\s"'#]+/gi, '$1[REDACTED]'],
+  [/\bcode_[a-f0-9]{20,}\b/gi, '[REDACTED]'],
+  [/\b[a-z0-9.-]+\.(?:pinggy-free\.link|pinggy\.link|pinggy\.net)\b/gi, '[tunnel-host]'],
+  [/\b(?:acc_status|__Host-acc_status)=[^\s;,'"]+/gi, 'acc_status=[REDACTED]'],
   [/\bsk-ant-[A-Za-z0-9_-]{10,}/g, '[REDACTED]'],
   [/\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}/g, '[REDACTED]'],
   [/\bacc_(?:at|rt|sec|duet)_[a-f0-9]{16,}/g, '[REDACTED]'],
@@ -58,7 +68,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'],
   [/\bAIza[0-9A-Za-z_-]{30,}/g, '[REDACTED]'],
   [/\bya29\.[0-9A-Za-z_-]{20,}/g, '[REDACTED]'],
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/gi, '$1 [REDACTED]'],
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]'],
   [/(https?:\/\/)[^\s/:@]+:[^\s/@]+@/g, '$1[REDACTED]@'],
   [
     /\b([A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd|pwd|authtoken|client[_-]?secret|access[_-]?key)[A-Za-z0-9_]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{6,})/gi,
@@ -376,6 +386,7 @@ const README = `# Agent Command Center — общая папка
   ACC раз в несколько секунд переносит факты в память и складывает файл в inbox/_processed/.
 - **missions/<id>/** — статус и полная лента каждой миссии.
 - **status.md / status.json** — что сейчас ждёт решения и что выполняется.
+- **logs/<mission_id>/<run_id>.jsonl** — живой журнал задания, публичных ответов и названий инструментов. Не включает скрытые рассуждения, служебные инструкции, аргументы инструментов или необработанную диагностику. Настройте папку и доступ к ней в ACC.
 - **remote-log/** — каждое действие облачных агентов через мост.
 
 Сюда никогда не пишутся токены, ключи и адрес туннеля. Не кладите их в inbox.
@@ -419,7 +430,7 @@ export class DriveSync {
       throw new Error('Drive folder path must be an absolute path.');
     }
     await fs.promises.mkdir(this.root, { recursive: true });
-    for (const dir of ['projects', 'missions', 'remote-log', path.join('inbox', '_processed')]) {
+    for (const dir of ['projects', 'missions', 'logs', 'remote-log', path.join('inbox', '_processed')]) {
       await fs.promises.mkdir(path.join(this.root, dir), { recursive: true });
     }
     for (const agent of INBOX_AGENTS) {

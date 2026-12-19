@@ -1079,11 +1079,16 @@ if (!gotLock) {
     }
   };
 
-  app.on('before-quit', () => {
+  let flushing: Promise<void> | undefined;
+  let flushed = false;
+  app.on('before-quit', (event) => {
     isQuitting = true;
     destroyTray();
     previewServer?.stop();
-    engine?.shutdown();
+    if (engine && !flushed) {
+      event.preventDefault();
+      flushing ??= engine.shutdown().finally(() => { flushed = true; app.quit(); });
+    }
   });
 
   app.on('will-quit', () => {

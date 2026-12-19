@@ -8,7 +8,7 @@ import {
 } from '../src/utils/streamFormat';
 
 describe('CLI stream log parser and CLI-style formatter', () => {
-  it('extracts thinking blocks, clean assistant text, and human-readable tools from Claude messages', () => {
+  it('omits private blocks, extracts public assistant text, and human-readable tools from Claude messages', () => {
     const blocks = extractAssistantBlocks([
       {
         type: 'thinking',
@@ -33,14 +33,17 @@ describe('CLI stream log parser and CLI-style formatter', () => {
       },
     ]);
 
-    expect(blocks.thoughts).toEqual([
-      'Checking the PPTX builder imports before copying them to MCP.',
-    ]);
+    expect(JSON.stringify(blocks)).not.toContain('Checking the PPTX builder imports');
     expect(blocks.texts).toEqual(['Next: checking exact site settings.']);
     expect(blocks.tools[0]).toBe(
       '[tool:Bash] Search author and topics in pptx modules — git status'
     );
     expect(blocks.tools[1]).toBe('[tool:Read] …/lib/pptx/task-deck.ts');
+  });
+
+  it('does not copy arbitrary arguments of an unknown tool to the activity stream', () => {
+    expect(formatToolStep('custom_lookup', { session: 'fixture-session-handle', prompt: 'private input' }))
+      .toBe('[tool:custom_lookup]');
   });
 
   it('strips shell wrappers and formats ACC delegation tools cleanly', () => {
