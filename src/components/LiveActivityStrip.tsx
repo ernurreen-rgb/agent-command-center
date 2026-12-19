@@ -2,6 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Loader2, Square } from 'lucide-react';
 import { AGENT_META, type AgentRunLog } from '../types';
 import { formatStopwatch } from '../utils/format';
+import {
+  countToolSteps,
+  formatToolCategoryLabel,
+  getLatestLiveSummary,
+  groupStreamLines,
+} from '../utils/streamFormat';
 
 interface LiveActivityStripProps {
   runningRuns: AgentRunLog[];
@@ -10,26 +16,6 @@ interface LiveActivityStripProps {
   defaultExpanded?: boolean;
   onInspectRun: (runId: string) => void;
   onAbortRun: (runId: string) => void;
-}
-
-function summarizeStepLine(line: string): string {
-  const clean = line.trim();
-  if (!clean) return '';
-  if (clean.startsWith('Tool →')) {
-    return clean.replace(/^Tool →\s*/, 'Инструмент: ').slice(0, 120);
-  }
-  return clean.slice(0, 120);
-}
-
-function isStepLine(line: string): boolean {
-  const c = line.trim();
-  return (
-    c.startsWith('Tool →') ||
-    c.startsWith('[tool]') ||
-    c.startsWith('Running ') ||
-    c.startsWith('Command:') ||
-    c.startsWith('Step ')
-  );
 }
 
 export const LiveActivityStrip: React.FC<LiveActivityStripProps> = React.memo(({
@@ -50,7 +36,7 @@ export const LiveActivityStrip: React.FC<LiveActivityStripProps> = React.memo(({
 
   const summary = useMemo(() => {
     let totalSteps = 0;
-    let latestLine = '';
+    let latest: { kind: string; text: string; toolCategory?: string } | null = null;
     let earliestStart = runningRuns[0]?.startedAt;
 
     for (const run of runningRuns) {
@@ -58,19 +44,14 @@ export const LiveActivityStrip: React.FC<LiveActivityStripProps> = React.memo(({
         earliestStart = run.startedAt;
       }
       const lines = liveStreams[run.id] ?? run.streamLines ?? [];
-      for (const l of lines) {
-        if (isStepLine(l)) totalSteps++;
-      }
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const candidate = lines[i].trim();
-        if (candidate && !candidate.startsWith('[system]') && candidate.length > 2) {
-          latestLine = summarizeStepLine(candidate);
-          break;
-        }
+      totalSteps += countToolSteps(lines);
+      const runLatest = getLatestLiveSummary(lines);
+      if (runLatest) {
+        latest = runLatest;
       }
     }
 
-    return { totalSteps, latestLine, earliestStart };
+    return { totalSteps, latest, earliestStart };
   }, [runningRuns, liveStreams]);
 
   if (runningRuns.length === 0) {
@@ -101,11 +82,13 @@ export const LiveActivityStrip: React.FC<LiveActivityStripProps> = React.memo(({
         {summary.totalSteps > 0 && (
           <span className="text-[12px] text-[#8A8983]">
             · {summary.totalSteps}{' '}
-            {summary.totalSteps === 1
-              ? 'шаг'
-              : summary.totalSteps < 5
-                ? 'шага'
-                : 'шагов'}
+            {summary.totalSteps % 100 >= 11 && summary.totalSteps % 100 <= 19
+              ? 'шагов'
+              : summary.totalSteps % 10 === 1
+                ? 'шаг'
+                : summary.totalSteps % 10 >= 2 && summary.totalSteps % 10 <= 4
+                  ? 'шага'
+                  : 'шагов'}
           </span>
         )}
         {elapsed && (
@@ -118,19 +101,30 @@ export const LiveActivityStrip: React.FC<LiveActivityStripProps> = React.memo(({
         )}
       </button>
 
-      {!expanded && summary.latestLine && (
-        <div className="pl-5.5 text-[12px] text-[#8A8983] dark:text-[#7D7C75] font-code truncate">
-          {summary.latestLine}
+      {!expanded && summary.latest && (
+        <div
+          className={`pl-5.5 text-[12.5px] truncate ${
+            summary.latest.kind === 'error'
+              ? 'text-[#B84A39] dark:text-[#E28F72]'
+              : summary.latest.kind === 'tool'
+                ? 'text-[#7A7974] dark:text-[#8E8D86] font-code text-[12px]'
+                : 'text-[#5C5B57] dark:text-[#A8A79F]'
+          }`}
+        >
+          {summary.latest.kind === 'tool'
+            ? `${formatToolCategoryLabel(summary.latest.toolCategory)}: ${summary.latest.text}`
+            : summary.latest.kind === 'thought'
+              ? `Мысль: ${summary.latest.text}`
+              : summary.latest.text}
         </div>
       )}
 
       {expanded && (
         <div className="ml-1.5 pl-3.5 border-l-2 border-[#E6E5E0] dark:border-[#343330] space-y-2.5 py-1">
           {runningRuns.map((run) => {
-            const lines = (liveStreams[run.id] ?? run.streamLines ?? []).filter(
-              (l) => l.trim().length > 0
-            );
-            const recent = lines.slice(-24);
+            const rawLines = liveStreams[run.id] ?? run.streamLines ?? [];
+            const grouped = groupStreamLines(rawLines);
+            const recentBlocks = grouped.blocks.slice(-16);
             const runElapsed = formatStopwatch(run.startedAt, nowMs);
 
             return (
@@ -167,24 +161,69 @@ export const LiveActivityStrip: React.FC<LiveActivityStripProps> = React.memo(({
                   </div>
                 </div>
 
-                <div className="rounded-lg bg-[#F7F7F5] dark:bg-[#191817] border border-[#EAEAE6] dark:border-[#2E2D2A] px-3 py-2.5 font-code text-[11.5px] leading-relaxed max-h-72 overflow-y-auto space-y-0.5 select-text">
-                  {recent.length === 0 ? (
-                    <div className="text-[#9B9A93]">Инициализация…</div>
+                <div className="rounded-lg bg-[#F7F7F5] dark:bg-[#191817] border border-[#EAEAE6] dark:border-[#2E2D2A] px-3.5 py-2.5 text-[12.5px] leading-relaxed max-h-72 overflow-y-auto space-y-2 select-text">
+                  {recentBlocks.length === 0 ? (
+                    <div className="text-[#9B9A93] text-[12px]">Инициализация…</div>
                   ) : (
-                    recent.map((line, idx) => (
-                      <div
-                        key={idx}
-                        className={`break-words whitespace-pre-wrap ${
-                          line.startsWith('[error]') || line.startsWith('[stderr]')
-                            ? 'text-[#B84A39] dark:text-[#E28F72]'
-                            : line.startsWith('Tool →')
-                              ? 'text-[#3B5998] dark:text-[#89A8E0]'
-                              : 'text-[#4B4A46] dark:text-[#BDBCB4]'
-                        }`}
-                      >
-                        {line}
-                      </div>
-                    ))
+                    recentBlocks.map((block) => {
+                      if (block.type === 'tool_group') {
+                        const lastTool = block.tools[block.tools.length - 1];
+                        return (
+                          <div
+                            key={block.id}
+                            className="text-[11.5px] text-[#7A7974] dark:text-[#8E8D86] space-y-0.5"
+                          >
+                            <div>{block.summary}</div>
+                            <div className="font-code text-[11px] text-[#8A8983] dark:text-[#75746E] truncate">
+                              {formatToolCategoryLabel(lastTool.toolCategory)}: {lastTool.text}
+                            </div>
+                          </div>
+                        );
+                      }
+                      const { entry } = block;
+                      if (entry.kind === 'error') {
+                        return (
+                          <div
+                            key={block.id}
+                            className="font-code text-[11.5px] text-[#B84A39] dark:text-[#E28F72] break-words whitespace-pre-wrap"
+                          >
+                            {entry.text}
+                          </div>
+                        );
+                      }
+                      if (entry.kind === 'thought') {
+                        return (
+                          <div
+                            key={block.id}
+                            className="flex items-start gap-2 text-[12px] text-[#6B6A64] dark:text-[#96958D]"
+                          >
+                            <span className="mt-[7px] w-1 h-1 rounded-full bg-[#B6B5AE] shrink-0" />
+                            <span className="break-words whitespace-pre-wrap">
+                              {entry.text}
+                              <span className="ml-1.5 text-[10.5px] text-[#9B9A93]">· мысль</span>
+                            </span>
+                          </div>
+                        );
+                      }
+                      if (entry.kind === 'say') {
+                        return (
+                          <div
+                            key={block.id}
+                            className="flex items-start gap-2 text-[12.5px] text-[#1F1F1E] dark:text-[#ECEBE4]"
+                          >
+                            <span
+                              className={`mt-[7px] w-1.5 h-1.5 rounded-full shrink-0 ${AGENT_META[run.agent].dotColor}`}
+                            />
+                            <span className="break-words whitespace-pre-wrap">{entry.text}</span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div key={block.id} className="text-[11px] text-[#9B9A93]">
+                          {entry.text}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </div>

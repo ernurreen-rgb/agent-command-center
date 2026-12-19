@@ -245,6 +245,7 @@ export default function App() {
   const [zoomToast, setZoomToast] = useState<number | null>(null);
   const zoomToastTimerRef = useRef<number | null>(null);
   const [liveStreams, setLiveStreams] = useState<Record<string, string[]>>({});
+  const [liveStreamTotals, setLiveStreamTotals] = useState<Record<string, number>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const feedEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -309,6 +310,15 @@ export default function App() {
         }
         return next;
       });
+      setLiveStreamTotals((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.every((k) => activeRunIds.has(k))) return prev;
+        const next: Record<string, number> = {};
+        for (const k of keys) {
+          if (activeRunIds.has(k)) next[k] = prev[k];
+        }
+        return next;
+      });
       setSelectedMissionId((prev) => {
         if (prev && snap.missions.some((m) => m.id === prev)) return prev;
         const firstActive = snap.missions.find((m) => !m.archived) ?? snap.missions[0];
@@ -320,9 +330,16 @@ export default function App() {
       setLiveStreams((prev) => {
         const existing = prev[ev.runId] ?? [];
         const next = [...existing, ev.line];
-        if (next.length > 300) next.splice(0, next.length - 300);
+        if (next.length > 2000) next.splice(0, next.length - 2000);
         return { ...prev, [ev.runId]: next };
       });
+      setLiveStreamTotals((prev) => ({
+        ...prev,
+        [ev.runId]:
+          typeof ev.totalCount === 'number'
+            ? ev.totalCount
+            : (prev[ev.runId] ?? 0) + 1,
+      }));
     });
 
     const unsubFocus = window.commandCenter.onFocusMission((mid) => {
@@ -1179,6 +1196,7 @@ export default function App() {
           <RunViewerModal
             run={activeViewedRun}
             liveLines={liveStreams[activeViewedRun.id] ?? activeViewedRun.streamLines ?? []}
+            totalStepCount={liveStreamTotals[activeViewedRun.id] ?? activeViewedRun.streamTotalCount}
             nowMs={nowMs}
             onClose={() => setViewerRunId(null)}
             onOpenInCli={async () => {

@@ -264,6 +264,7 @@ export interface AgentRunLog {
   outputText: string;
   errorText?: string;
   streamLines: string[];
+  streamTotalCount?: number;
   usage?: UsageMetrics;
 }
 
@@ -351,6 +352,7 @@ export interface StreamEvent {
   runId: string;
   agent: AgentId;
   line: string;
+  totalCount?: number;
   timestamp: string;
 }
 

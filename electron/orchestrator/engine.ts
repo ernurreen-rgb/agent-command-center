@@ -2597,15 +2597,17 @@ Be thorough, verify your changes when possible, and return a clear technical sum
 
   private pushStreamLine(missionId: string, runLog: AgentRunLog, line: string): void {
     const ts = new Date().toISOString();
+    runLog.streamTotalCount = (runLog.streamTotalCount ?? runLog.streamLines.length) + 1;
     runLog.streamLines.push(line);
-    if (runLog.streamLines.length > 250) {
-      runLog.streamLines.splice(0, runLog.streamLines.length - 250);
+    if (runLog.streamLines.length > 1500) {
+      runLog.streamLines.splice(0, runLog.streamLines.length - 1500);
     }
     this.callbacks.onStreamEvent({
       missionId,
       runId: runLog.id,
       agent: runLog.agent,
       line,
+      totalCount: runLog.streamTotalCount,
       timestamp: ts,
     });
   }

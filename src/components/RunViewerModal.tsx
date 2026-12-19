@@ -1,12 +1,28 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Loader2, Square, Terminal, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Loader2,
+  Square,
+  Terminal,
+  X,
+} from 'lucide-react';
 import { AGENT_META, type AgentRunLog } from '../types';
 import { formatStopwatch, formatUsageCompact } from '../utils/format';
+import {
+  formatToolCategoryLabel,
+  groupStreamLines,
+  type ParsedStreamEntry,
+} from '../utils/streamFormat';
 import { looksLikeClickablePath } from './ReportCard';
 
 interface RunViewerModalProps {
   run: AgentRunLog;
   liveLines: string[];
+  totalStepCount?: number;
   nowMs: number;
   onClose: () => void;
   onOpenInCli: () => void;
@@ -75,9 +91,45 @@ function renderRichText(
   });
 }
 
+function renderToolRow(
+  tool: ParsedStreamEntry,
+  key: string | number,
+  onOpenFile: (filePath: string) => void
+) {
+  const catLabel = formatToolCategoryLabel(tool.toolCategory);
+  const canClickFile =
+    (tool.toolCategory === 'Read' || tool.toolCategory === 'Edit') &&
+    tool.text &&
+    !tool.text.includes(' ') &&
+    looksLikeClickablePath(tool.text.replace(/^…\//, ''));
+
+  return (
+    <div
+      key={key}
+      className="flex items-baseline gap-2 text-[12px] leading-relaxed font-code text-[#5C5B57] dark:text-[#A8A79F] break-all"
+    >
+      <span className="shrink-0 text-[11px] font-sans font-medium text-[#8A8983] dark:text-[#7D7C75] min-w-[68px]">
+        {catLabel}
+      </span>
+      {canClickFile ? (
+        <button
+          type="button"
+          onClick={() => onOpenFile(tool.text.replace(/^…\//, ''))}
+          className="text-left text-[#2C5B8F] dark:text-[#89A8E0] hover:underline cursor-pointer"
+        >
+          {tool.text}
+        </button>
+      ) : (
+        <span className="text-[#3D3D3A] dark:text-[#C5C4BC]">{tool.text}</span>
+      )}
+    </div>
+  );
+}
+
 export const RunViewerModal: React.FC<RunViewerModalProps> = ({
   run,
   liveLines,
+  totalStepCount,
   nowMs,
   onClose,
   onOpenInCli,
@@ -86,16 +138,34 @@ export const RunViewerModal: React.FC<RunViewerModalProps> = ({
 }) => {
   const isRunning = run.status === 'running';
   const [tab, setTab] = useState<RunTab>(isRunning || !run.outputText ? 'steps' : 'output');
+  const [verboseTools, setVerboseTools] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState(false);
+  const [pinnedToBottom, setPinnedToBottom] = useState(true);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const stepsEndRef = useRef<HTMLDivElement | null>(null);
 
-  const lines = liveLines.length > 0 ? liveLines : run.streamLines ?? [];
+  const rawLines = liveLines.length > 0 ? liveLines : run.streamLines ?? [];
+  const lastRawLine = rawLines.length > 0 ? rawLines[rawLines.length - 1] : '';
 
-  useEffect(() => {
-    if (tab === 'steps' && isRunning) {
-      stepsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  const grouped = useMemo(() => groupStreamLines(rawLines), [rawLines]);
+
+  // Display clean meaningful step count (and never freeze at a rolling buffer cap!)
+  const displayedStepCount = useMemo(() => {
+    const cleanCount = grouped.entries.length;
+    if (typeof totalStepCount === 'number' && totalStepCount > rawLines.length) {
+      // Rolling buffer trimmed older lines: show clean entries + trimmed offset indicator
+      return cleanCount + (totalStepCount - rawLines.length);
     }
-  }, [lines.length, tab, isRunning]);
+    return cleanCount;
+  }, [grouped.entries.length, rawLines.length, totalStepCount]);
+
+  // Auto-scroll smoothly when pinned to bottom; triggered on lastRawLine + totalStepCount, not just lines.length!
+  useEffect(() => {
+    if (tab === 'steps' && isRunning && pinnedToBottom) {
+      stepsEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
+  }, [rawLines.length, lastRawLine, totalStepCount, tab, isRunning, pinnedToBottom]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -104,6 +174,22 @@ export const RunViewerModal: React.FC<RunViewerModalProps> = ({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
+
+  const handleScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el || tab !== 'steps') return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setPinnedToBottom(distFromBottom < 72);
+  };
+
+  const jumpToBottom = () => {
+    setPinnedToBottom(true);
+    stepsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  const toggleGroup = (id: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   const meta = AGENT_META[run.agent];
   const usageLabel = isRunning
@@ -191,44 +277,77 @@ export const RunViewerModal: React.FC<RunViewerModalProps> = ({
         </div>
 
         {/* Tabs */}
-        <div className="px-5 py-2 border-b border-[#EAEAE6] dark:border-[#2E2D2A] flex items-center gap-1 text-[12.5px] select-none bg-[#FAFAFA] dark:bg-[#1B1A19]">
-          <button
-            type="button"
-            onClick={() => setTab('output')}
-            className={`px-3 py-1 rounded-md transition cursor-pointer ${
-              tab === 'output'
-                ? 'bg-white dark:bg-[#2C2B29] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium shadow-2xs border border-[#EAEAE6] dark:border-[#363532]'
-                : 'text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]'
-            }`}
-          >
-            Результат
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('steps')}
-            className={`px-3 py-1 rounded-md transition cursor-pointer ${
-              tab === 'steps'
-                ? 'bg-white dark:bg-[#2C2B29] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium shadow-2xs border border-[#EAEAE6] dark:border-[#363532]'
-                : 'text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]'
-            }`}
-          >
-            Лог шагов ({lines.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('prompt')}
-            className={`px-3 py-1 rounded-md transition cursor-pointer ${
-              tab === 'prompt'
-                ? 'bg-white dark:bg-[#2C2B29] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium shadow-2xs border border-[#EAEAE6] dark:border-[#363532]'
-                : 'text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]'
-            }`}
-          >
-            Задача
-          </button>
+        <div className="px-5 py-2 border-b border-[#EAEAE6] dark:border-[#2E2D2A] flex items-center justify-between gap-2 text-[12.5px] select-none bg-[#FAFAFA] dark:bg-[#1B1A19]">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setTab('output')}
+              className={`px-3 py-1 rounded-md transition cursor-pointer ${
+                tab === 'output'
+                  ? 'bg-white dark:bg-[#2C2B29] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium shadow-2xs border border-[#EAEAE6] dark:border-[#363532]'
+                  : 'text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]'
+              }`}
+            >
+              Результат
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('steps')}
+              className={`px-3 py-1 rounded-md transition cursor-pointer ${
+                tab === 'steps'
+                  ? 'bg-white dark:bg-[#2C2B29] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium shadow-2xs border border-[#EAEAE6] dark:border-[#363532]'
+                  : 'text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]'
+              }`}
+            >
+              Ход работы ({displayedStepCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('prompt')}
+              className={`px-3 py-1 rounded-md transition cursor-pointer ${
+                tab === 'prompt'
+                  ? 'bg-white dark:bg-[#2C2B29] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium shadow-2xs border border-[#EAEAE6] dark:border-[#363532]'
+                  : 'text-[#7A7974] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]'
+              }`}
+            >
+              Задача
+            </button>
+          </div>
+
+          {tab === 'steps' && grouped.toolCount > 0 && (
+            <div className="flex items-center gap-1 text-[11.5px]">
+              <button
+                type="button"
+                onClick={() => setVerboseTools(false)}
+                className={`px-2 py-0.5 rounded transition cursor-pointer ${
+                  !verboseTools
+                    ? 'bg-[#EAEAE6] dark:bg-[#32312E] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium'
+                    : 'text-[#8A8983] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]'
+                }`}
+              >
+                Как в CLI
+              </button>
+              <button
+                type="button"
+                onClick={() => setVerboseTools(true)}
+                className={`px-2 py-0.5 rounded transition cursor-pointer ${
+                  verboseTools
+                    ? 'bg-[#EAEAE6] dark:bg-[#32312E] text-[#1F1F1E] dark:text-[#ECEBE4] font-medium'
+                    : 'text-[#8A8983] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4]'
+                }`}
+              >
+                Все команды
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-6 py-5 select-text">
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          className="relative flex-1 overflow-y-auto px-6 py-5 select-text"
+        >
           {tab === 'output' && (
             <div className="text-[14px] text-[#262624] dark:text-[#DAD9D1] leading-[1.65] space-y-3">
               {run.errorText && (
@@ -240,7 +359,7 @@ export const RunViewerModal: React.FC<RunViewerModalProps> = ({
                 <div>{renderRichText(run.outputText, onOpenFile)}</div>
               ) : isRunning ? (
                 <div className="text-sm text-[#8A8983]">
-                  Агент ещё работает — переключись на вкладку «Лог шагов», чтобы следить в реальном времени.
+                  Агент ещё работает — переключись на вкладку «Ход работы», чтобы следить в реальном времени.
                 </div>
               ) : (
                 <div className="text-sm text-[#8A8983]">Нет текстового вывода.</div>
@@ -249,25 +368,122 @@ export const RunViewerModal: React.FC<RunViewerModalProps> = ({
           )}
 
           {tab === 'steps' && (
-            <div className="rounded-xl border border-[#EAEAE6] dark:border-[#2E2D2A] bg-[#F7F7F5] dark:bg-[#171615] p-4 font-code text-[12px] leading-relaxed space-y-1">
-              {lines.length === 0 ? (
-                <div className="text-[#8A8983]">Ожидаю вывод…</div>
+            <div className="space-y-3.5 max-w-3xl">
+              {grouped.blocks.length === 0 ? (
+                <div className="text-[13px] text-[#8A8983]">
+                  {isRunning ? 'Агент запускается, ожидаю первые мысли и шаги…' : 'Нет записанных шагов.'}
+                </div>
               ) : (
-                lines.map((line, i) => (
-                  <div
-                    key={i}
-                    className={`break-words whitespace-pre-wrap ${
-                      line.startsWith('[error]') || line.startsWith('[stderr]')
-                        ? 'text-[#B84A39] dark:text-[#E28F72]'
-                        : line.startsWith('Tool →')
-                          ? 'text-[#3B5998] dark:text-[#89A8E0]'
-                          : 'text-[#3D3D3A] dark:text-[#C5C4BC]'
-                    }`}
-                  >
-                    {line}
-                  </div>
-                ))
+                grouped.blocks.map((block, blockIdx) => {
+                  const isLastBlock = blockIdx === grouped.blocks.length - 1;
+
+                  if (block.type === 'tool_group') {
+                    const isSingle = block.tools.length === 1;
+                    const isOpen = verboseTools || Boolean(expandedGroups[block.id]);
+                    const lastTool = block.tools[block.tools.length - 1];
+
+                    if (isSingle && !verboseTools) {
+                      return (
+                        <div
+                          key={block.id}
+                          className="pl-4 border-l-2 border-[#EAEAE6] dark:border-[#2E2D2A] py-0.5"
+                        >
+                          {renderToolRow(lastTool, 0, onOpenFile)}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div key={block.id} className="space-y-1">
+                        <button
+                          type="button"
+                          onClick={() => toggleGroup(block.id)}
+                          className="inline-flex items-center gap-1.5 text-[12.5px] text-[#7A7974] dark:text-[#96958D] hover:text-[#1F1F1E] dark:hover:text-[#ECEBE4] transition cursor-pointer select-none"
+                        >
+                          {isOpen ? (
+                            <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span>{block.summary}</span>
+                          {isRunning && isLastBlock && (
+                            <Loader2 className="w-3 h-3 text-[#C66547] animate-spin ml-1" />
+                          )}
+                        </button>
+
+                        {!isOpen && isRunning && isLastBlock && (
+                          <div className="pl-5 text-[11.5px] font-code text-[#8A8983] dark:text-[#7D7C75] truncate">
+                            {formatToolCategoryLabel(lastTool.toolCategory)}: {lastTool.text}
+                          </div>
+                        )}
+
+                        {isOpen && (
+                          <div className="ml-1.5 pl-3.5 py-1.5 border-l-2 border-[#EAEAE6] dark:border-[#2E2D2A] space-y-1">
+                            {block.tools.map((t, ti) => renderToolRow(t, ti, onOpenFile))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  const { entry } = block;
+
+                  if (entry.kind === 'say') {
+                    return (
+                      <div key={block.id} className="flex items-start gap-2.5">
+                        <span
+                          className={`mt-[8px] w-1.5 h-1.5 rounded-full shrink-0 ${meta.dotColor}`}
+                        />
+                        <div className="min-w-0 flex-1 text-[13.5px] leading-[1.6] text-[#1F1F1E] dark:text-[#ECEBE4]">
+                          {renderRichText(entry.text, onOpenFile)}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  if (entry.kind === 'thought') {
+                    return (
+                      <div key={block.id} className="flex items-start gap-2.5">
+                        <span className="mt-[8px] w-1.5 h-1.5 rounded-full shrink-0 bg-[#B6B5AE] dark:bg-[#5E5D57]" />
+                        <div className="min-w-0 flex-1 text-[13px] leading-[1.6] text-[#5C5B57] dark:text-[#A8A79F]">
+                          {renderRichText(entry.text, onOpenFile)}
+                          <span className="ml-2 text-[11px] text-[#9B9A93] dark:text-[#6E6D66] select-none">
+                            · мысль
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  if (entry.kind === 'error') {
+                    return (
+                      <div
+                        key={block.id}
+                        className="rounded-lg bg-[#FDF6F3] dark:bg-[#2F2420] border border-[#F2DCD2] dark:border-[#4A322A] px-3 py-2 text-[12.5px] font-code text-[#B84A39] dark:text-[#E28F72] whitespace-pre-wrap break-words"
+                      >
+                        {entry.text}
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={block.id}
+                      className="text-[11.5px] text-[#9B9A93] dark:text-[#6E6D66] pl-4"
+                    >
+                      {entry.text}
+                    </div>
+                  );
+                })
               )}
+
+              {isRunning && grouped.blocks.length > 0 && (
+                <div className="flex items-center gap-2 pt-1 text-[12px] text-[#8A8983]">
+                  <Loader2 className="w-3 h-3 text-[#C66547] animate-spin" />
+                  <span>Агент продолжает работу…</span>
+                </div>
+              )}
+
               <div ref={stepsEndRef} />
             </div>
           )}
@@ -276,6 +492,17 @@ export const RunViewerModal: React.FC<RunViewerModalProps> = ({
             <div className="text-[13.5px] text-[#262624] dark:text-[#DAD9D1] whitespace-pre-wrap leading-relaxed break-words">
               {run.prompt}
             </div>
+          )}
+
+          {tab === 'steps' && isRunning && !pinnedToBottom && (
+            <button
+              type="button"
+              onClick={jumpToBottom}
+              className="sticky bottom-2 left-full -translate-x-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#1F1F1E] hover:bg-[#3A3A37] dark:bg-[#ECEBE4] dark:hover:bg-white text-white dark:text-[#1F1F1E] text-[11.5px] font-medium shadow-lg cursor-pointer transition"
+            >
+              <ArrowDown className="w-3 h-3" />
+              <span>К новым шагам</span>
+            </button>
           )}
         </div>
       </div>
