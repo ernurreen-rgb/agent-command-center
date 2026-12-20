@@ -61,14 +61,27 @@ function booleanArg(v: unknown) {
   if (v !== undefined && typeof v !== 'boolean') reject('Expected a boolean.');
   return v === true;
 }
+const noop = () => {};
+const unavailable = 'Path is not available for sharing.';
+export class FileUnavailable extends PublicError {
+  readonly localReason: string;
+  constructor(cause: unknown) {
+    super(unavailable);
+    const code = (cause as NodeJS.ErrnoException | null)?.code;
+    this.localReason = cause instanceof PublicError ? cause.message :
+      typeof code === 'string' && /^E[A-Z0-9]{1,20}$/.test(code) ? code : 'Read failed.';
+  }
+}
 // `id` is the identity checkedTarget verified: the read uses that very file (no swap in between).
-async function readBounded(p: string, id: FileId, cap: number, whole = false) {
+async function readBounded(p: string, id: FileId, cap: number, whole = false, guard = noop) {
+  guard();
   const { file, stat } = await openRegular(p, id);
   try {
     if (whole && stat.size > cap) reject('Text file exceeds scan limit.');
     const chunks: Buffer[] = [];
     let n = 0;
     while (n < Math.min(stat.size, cap)) {
+      guard();
       const b = Buffer.allocUnsafe(Math.min(64 * KiB, cap - n, stat.size - n));
       const { bytesRead } = await file.read(b, 0, b.length, n);
       if (!bytesRead) break;
@@ -105,14 +118,21 @@ async function readBounded(p: string, id: FileId, cap: number, whole = false) {
     await file.close();
   }
 }
-export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clean = redactSecrets) {
-  const rel = validateRelative(args.path, false),
-    start = numberArg(args.start_line, 1, Number.MAX_SAFE_INTEGER),
-    max = numberArg(args.max_lines, 2000, 2000);
-  if (isBinaryName(rel)) reject('Binary files are not shared.');
-  if (!publicName(rel, clean)) reject('Path is not available for sharing.');
-  const target = await checkedTarget(root, rel);
-  const { text, size, partial } = await readBounded(target.path, target.id, FILE_LIMITS.read);
+export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clean = redactSecrets, guard = noop) {
+  const start = numberArg(args.start_line, 1, Number.MAX_SAFE_INTEGER), max = numberArg(args.max_lines, 2000, 2000);
+  // Validation, lookup, file type, encoding and races must be indistinguishable to the caller.
+  const { rel, text, size, partial } = await (async () => {
+    try {
+      guard();
+      const rel = validateRelative(args.path, false);
+      if (isBinaryName(rel)) reject('Binary files are not shared.');
+      if (!publicName(rel, clean)) reject(unavailable);
+      const target = await checkedTarget(root, rel);
+      guard();
+      return { rel, ...(await readBounded(target.path, target.id, FILE_LIMITS.read, false, guard)) };
+    } catch (e) { throw new FileUnavailable(e); }
+  })();
+  guard();
   const out: string[] = [];
   let n = 0,
     bytes = 0,
@@ -222,14 +242,15 @@ interface WalkState {
   truncated: boolean;
   end: number;
 }
-const unavailable = 'Path is not available for sharing.';
-async function* walk(root: RootRef, rel: string, state: WalkState, clean: Clean, depth = 0): AsyncGenerator<string> {
+async function* walk(root: RootRef, rel: string, state: WalkState, clean: Clean, guard: () => void, depth = 0): AsyncGenerator<string> {
+  guard();
   if (depth > 48 || Date.now() > state.end) {
     state.truncated = true;
     return;
   }
   // Pinned listing; each child is re-verified from the root (checkedTarget) before it is used.
   const { entries } = await readPinnedDir(root, rel, () => {
+    guard();
     if (++state.count > FILE_LIMITS.entries || Date.now() > state.end) {
       state.truncated = true;
       return false;
@@ -248,6 +269,7 @@ async function* walk(root: RootRef, rel: string, state: WalkState, clean: Clean,
   }
   children.sort();
   for (const r of children) {
+    guard();
     if (Date.now() > state.end) {
       state.truncated = true;
       return;
@@ -255,7 +277,7 @@ async function* walk(root: RootRef, rel: string, state: WalkState, clean: Clean,
     try {
       const st = (await checkedTarget(root, r)).stat;
       if (st.isDirectory()) {
-        if (state.count < FILE_LIMITS.entries) yield* walk(root, r, state, clean, depth + 1);
+        if (state.count < FILE_LIMITS.entries) yield* walk(root, r, state, clean, guard, depth + 1);
         else state.truncated = true;
       } else if (isUnlinkedRegular(st)) yield r;
     } catch {
@@ -274,11 +296,11 @@ function scanArgs(a: Args, clean: Clean) {
     relative: (r: string) => (base === '.' ? r : r.slice(base.length + 1)),
   };
 }
-export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean = redactSecrets) {
+export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean = redactSecrets, guard = noop) {
   const { base, match, state, relative } = scanArgs(a, clean),
     max = numberArg(a.max_results, 500, 1000),
     files: string[] = [];
-  for await (const r of walk(root, base, state, clean)) {
+  for await (const r of walk(root, base, state, clean, guard)) {
     if (!match(relative(r))) continue;
     if (files.length >= max) {
       state.truncated = true;
@@ -296,7 +318,7 @@ export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean 
     truncated: state.truncated,
   };
 }
-export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = redactSecrets) {
+export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = redactSecrets, guard = noop) {
   const { base, match, state, relative } = scanArgs(a, clean),
     max = numberArg(a.max_results, 100, 200);
   if (typeof a.query !== 'string' || !a.query.trim() || a.query.length > 500 || /[\r\n\0]/.test(a.query))
@@ -310,7 +332,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     searched = 0,
     bytes = 0,
     output = 2;
-  outer: for await (const r of walk(root, base, state, clean)) {
+  outer: for await (const r of walk(root, base, state, clean, guard)) {
     if (!match(relative(r)) || isBinaryName(r)) continue;
     if (++scanned > FILE_LIMITS.searchFiles) {
       state.truncated = true;
@@ -325,7 +347,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
         break;
       }
       bytes += stat.size;
-      text = (await readBounded(p, id, FILE_LIMITS.searchFile, true)).text;
+      text = (await readBounded(p, id, FILE_LIMITS.searchFile, true, guard)).text;
       searched++;
     } catch {
       continue;

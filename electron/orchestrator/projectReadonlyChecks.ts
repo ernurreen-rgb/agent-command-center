@@ -20,6 +20,7 @@ import {
   type RootRef,
 } from './projectReadonlyPaths';
 import { publicText, safeError, type Args, type Clean } from './projectReadonlyTools';
+import { publicGitRecord } from './projectReadonlyText';
 import { redactSecrets } from './driveSync';
 import { isUnlinkedRegular } from './localAudit';
 import { systemGit } from './systemGit';
@@ -49,24 +50,28 @@ const budgetLimit = 256 * 1024 * 1024,
   fileLimit = 64 * 1024 * 1024;
 interface Job {
   signal: AbortSignal;
+  guard: () => void;
   entries: number;
   bytes: number;
   hidden: Set<string>;
   dirs: Set<string>;
 }
 function ready(j: Job) {
+  j.guard();
   if (j.signal.aborted) reject('Check cancelled.');
 }
 function tick(j: Job) {
   ready(j);
   if (++j.entries > 30_000) reject('Repository exceeds the bounded Git view.');
 }
-async function fileBytes(p: string, cap: number, id?: FileId) {
+async function fileBytes(p: string, cap: number, id?: FileId, guard = () => {}) {
+  guard();
   const { file, stat } = await openRegular(p, id);
   try {
     if (stat.size > cap) reject('Repository exceeds the bounded Git view.');
     const data = Buffer.alloc(stat.size);
     for (let at = 0; at < data.length; ) {
+      guard();
       const { bytesRead } = await file.read(data, at, Math.min(65536, data.length - at), at);
       if (!bytesRead) reject('Repository changed during snapshot.');
       at += bytesRead;
@@ -167,7 +172,7 @@ async function gitDirs(root: ProjectRoot): Promise<{ admin: RootRef; common: Roo
     const ref = { dir: own.path, id: own.id };
     return { admin: ref, common: ref };
   }
-  return linkedGitDirs(root, root.approved);
+  return linkedGitDirs(root, root.approvedRefs ?? []);
 }
 // Only inert metadata enters this private disposable view. Git never reads the live
 // repo's config, alternates, includes, filters or hooks. The working files are staged
@@ -525,7 +530,8 @@ export class ProjectCheckRunner {
     for (const job of jobs) job.controller.abort();
     await Promise.all(jobs.map((job) => job.finished));
   }
-  async run(root: ProjectRoot, a: Args, clean: Clean = redactSecrets): Promise<CheckResult> {
+  async run(root: ProjectRoot, a: Args, clean: Clean = redactSecrets, guard = () => {}): Promise<CheckResult> {
+    guard();
     const start = Date.now(),
       check = typeof a.check === 'string' ? aliases.get(a.check) || a.check : '';
     const result: CheckResult = {
@@ -546,7 +552,7 @@ export class ProjectCheckRunner {
       // operations. There is no verified isolated runner provisioned on the desktop.
       try {
         const manifest = await checkedTarget(root, 'package.json');
-        const { data } = await fileBytes(manifest.path, 512 * 1024, manifest.id);
+        const { data } = await fileBytes(manifest.path, 512 * 1024, manifest.id, guard);
         const { scripts } = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
         if (!scripts || typeof scripts[check] !== 'string' || !scripts[check].trim())
           return refuse('The requested package script is not declared.');
@@ -564,7 +570,7 @@ export class ProjectCheckRunner {
       done = resolve;
     });
     this.jobs.set(k, { controller: ctl, finished });
-    const j: Job = { signal: ctl.signal, bytes: 0, entries: 0, hidden: new Set(), dirs: new Set() };
+    const j: Job = { guard, signal: ctl.signal, bytes: 0, entries: 0, hidden: new Set(), dirs: new Set() };
     let timedOut = false,
       tmp: string | undefined;
     const expire = () => {
@@ -582,6 +588,7 @@ export class ProjectCheckRunner {
       // Scratch data must never be reachable through any shared root, not only this one, and
       // lives in a per-user owner-only directory, never in a possibly shared %TEMP%.
       const scratch = await privateScratchBase([root.dir, ...root.approved]);
+      ready(j);
       tmp = await fs.mkdtemp(path.join(scratch, 'git-'));
       try {
         await restrictToOwner(tmp, 'run'); // verified before any project data is copied in
@@ -670,7 +677,7 @@ export class ProjectCheckRunner {
         result.exit_code = await run(
           ['log', '-n', '20', '--no-notes', '--decorate=short', '--format=%h %s%d', '-z'],
           '\0',
-          add
+          (s) => tail.add(publicGitRecord(s, clean))
         );
       } else {
         let sha = '';

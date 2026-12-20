@@ -1,4 +1,4 @@
-import { getCloudControlToolDefs, isCloudControlTool } from './remoteControl';
+import { getCloudControlToolDefs, isCloudControlTool, PAUSE_GATED_READONLY_TOOLS } from './remoteControl';
 import { redactSecrets } from './driveSync';
 import {
   buildCloudInstructions,
@@ -125,6 +125,7 @@ export interface DotsBridgeCallbacks {
   onCloudControl?: (payload: {
     sourceAgent: CloudBridgeAgent;
     duetCredential: boolean;
+    credentialValid?: () => boolean;
     name: string;
     args: Record<string, unknown>;
   }) => Promise<unknown>;
@@ -2418,7 +2419,20 @@ export class DotsBridgeServer {
             }
           }
 
-          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential);
+          const isProjectRead = msg.method === 'tools/call' && PAUSE_GATED_READONLY_TOOLS.has(String(msg.params?.name));
+          // Re-evaluate the exact presented credential (including rotation, revoke or expiry)
+          // after reading the body and again immediately before writing the response.
+          const credentialStillValid = () => cloudAgent === 'duet' && (
+            (duetKeyValid && !!this.state.duetApiKey &&
+              [bearer, apiKeyHeader].some(k => !!k && safeEqual(k, this.state.duetApiKey!))) ||
+            (!!oauth && this.state.tokens.some(t => t.agent === 'duet' && t.expiresAt > Date.now() &&
+              safeEqual(t.accessToken, bearer))));
+          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent,
+            isProjectRead ? credentialStillValid() : duetCredential, isProjectRead ? credentialStillValid : undefined);
+          if (isProjectRead && duetCredential && !credentialStillValid()) {
+            this.sendJson(res, 401, { error: 'unauthorized' });
+            return;
+          }
           if (rpcRes === null) {
             res.writeHead(202);
             res.end();
@@ -2454,7 +2468,8 @@ export class DotsBridgeServer {
       params?: Record<string, unknown>;
     },
     cloudAgent: CloudBridgeAgent,
-    duetCredential: boolean
+    duetCredential: boolean,
+    credentialValid?: () => boolean
   ): Promise<unknown | null> {
     const { id, method, params = {} } = msg;
 
@@ -2508,7 +2523,7 @@ export class DotsBridgeServer {
     if (method === 'tools/call') {
       const toolName = String(params.name || '');
       const args = (params.arguments ?? {}) as Record<string, unknown>;
-      const result = await this.executeTool(toolName, args, cloudAgent, duetCredential);
+      const result = await this.executeTool(toolName, args, cloudAgent, duetCredential, credentialValid);
       return {
         jsonrpc: '2.0',
         id,
@@ -2668,7 +2683,8 @@ export class DotsBridgeServer {
     name: string,
     args: Record<string, unknown>,
     cloudAgent: CloudBridgeAgent,
-    duetCredential: boolean
+    duetCredential: boolean,
+    credentialValid?: () => boolean
   ): Promise<unknown> {
     const tag = cloudAgent === 'duet' ? '[duet]' : '[dots]';
     const agentDisplay = cloudAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
@@ -2797,7 +2813,7 @@ export class DotsBridgeServer {
       if (!this.callbacks.onCloudControl) {
         return { ok: false, error: `Tool ${name} is not available in this ACC build.` };
       }
-      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, name, args });
+      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, name, args, ...(credentialValid ? { credentialValid } : {}) });
     }
 
     return { ok: false, error: `Unknown tool: ${name}` };

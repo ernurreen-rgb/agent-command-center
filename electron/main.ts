@@ -258,6 +258,8 @@ function registerIpcHandlers(): void {
     return engine?.refreshQuotas();
   });
 
+  ipcMain.handle('cc:approve-readonly-project', (_ev, selected: string) =>
+    engine?.approveReadonlyProject(selected) ?? { ok: false });
   ipcMain.handle('cc:update-settings', (_ev, patch: Partial<AppSettings>) => {
     const normalizedPatch: Partial<AppSettings> =
       typeof patch.uiZoom === 'number'

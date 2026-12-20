@@ -62,6 +62,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshClis,
   onToggleAgyMcp,
 }) => {
+  const [grantNote, setGrantNote] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const driveCfg = settings.driveSync ?? { enabled: false, rootPath: '', inboxPollSeconds: 30, fullJournal: true };
   const remoteCfg = settings.remoteControl ?? {
@@ -1179,24 +1180,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   type="button"
                   className="underline"
-                  disabled={
-                    !settings.projectPath ||
-                    (remoteCfg.readonlyProjectRoots ?? []).includes(settings.projectPath)
-                  }
-                  onClick={() =>
-                    onUpdateSettings({
-                      remoteControl: {
-                        ...remoteCfg,
-                        readonlyProjectRoots: [
-                          ...(remoteCfg.readonlyProjectRoots ?? []),
-                          settings.projectPath,
-                        ],
-                      },
-                    })
-                  }
+                  disabled={!settings.projectPath}
+                  onClick={async () => {
+                    const result = await window.commandCenter.approveReadonlyProject(settings.projectPath).catch(() => null);
+                    setGrantNote(result?.ok ? 'Доступ подтверждён для этой папки.' : 'Не удалось подтвердить папку. Выберите её заново.');
+                  }}
                 >
-                  Разрешить проверку выбранной папки: {settings.projectPath}
+                  {(remoteCfg.readonlyProjectRoots ?? []).includes(settings.projectPath)
+                    ? 'Подтвердить папку заново' : 'Разрешить проверку выбранной папки'}: {settings.projectPath}
                 </button>
+                <div>После замены папки или обновления старого разрешения подтвердите папку заново.</div>
+                {grantNote && <div role="status">{grantNote}</div>}
               </div>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input

@@ -18,9 +18,8 @@ import {
 } from '../electron/orchestrator/projectReadonlyPaths';
 import {
   currentUserSid,
-  isOwnerOnlySddl,
+  isOwnerOnlyAcl,
   scratchBaseSpelling,
-  sddlSidIs,
 } from '../electron/orchestrator/privateScratch';
 import {
   ProjectCheckRunner,
@@ -79,9 +78,13 @@ function setupGit(cwd = dir) {
   git(cwd, 'add', 'note.txt');
   git(cwd, 'commit', '-m', 'fixture ' + synthetic);
 }
+const storedGrant = (p: string) => {
+  const s = fs.lstatSync(p, { bigint: true });
+  return { path: p, dev: String(s.dev), ino: String(s.ino), birth: String(s.birthtimeNs) };
+};
 const ctx = () => ({
   projectPath: dir,
-  approvedRoots: [dir],
+  approvedRoots: [storedGrant(dir)],
   missions: [{ id: 'm1', projectPath: dir, workspaceMode: 'direct' }],
 });
 // The root policy deliberately refuses AppData, which holds the default Windows %TEMP% (also on
@@ -118,7 +121,7 @@ beforeAll(async () => {
       // The accepted probe stays as this run's own suite directory, so a concurrent run sharing
       // the base never sees it empty.
       probe = fs.mkdtempSync(path.join(fs.realpathSync.native(base), 'acc-suite-'));
-      await resolveAllowedProjectRoot({ projectPath: probe, approvedRoots: [probe], missions: [] }, {});
+      await resolveAllowedProjectRoot({ projectPath: probe, approvedRoots: [storedGrant(probe)], missions: [] }, {});
       fixtureBase = probe;
       if (created) createdBase = base;
       return;
@@ -172,7 +175,7 @@ describe('explicit root grants and paths', () => {
     fs.mkdirSync(wt);
     const c = {
       ...ctx(),
-      approvedRoots: [wt, dir],
+      approvedRoots: [storedGrant(wt), storedGrant(dir)],
       missions: [{ id: 'm2', projectPath: dir, worktreePath: wt, workspaceMode: 'worktree' }],
     };
     expect((await resolveAllowedProjectRoot(c, {})).dir).toBe(wt);
@@ -571,7 +574,7 @@ describe('read-only Git checks', () => {
     const selected = { dir: wt, label: rootLabel(wt), approved: [wt] };
     expect(await new ProjectCheckRunner().run(selected, { check: 'git_log' })).toMatchObject({ ok: false });
     expect(
-      await new ProjectCheckRunner().run({ ...selected, approved: [wt, dir] }, { check: 'git_status' })
+      await new ProjectCheckRunner().run({ ...selected, approved: [wt, dir], approvedRefs: [root] }, { check: 'git_status' })
     ).toMatchObject({ ok: true, output: expect.stringContaining('topic') });
   });
   it('uses one job per project, permits another approved project and releases the lock', async () => {
@@ -651,7 +654,7 @@ describe('read-only Git checks', () => {
       expect(await withTemp(junction)).toMatchObject({ ok: true, check: 'git_status', exit_code: 0 });
       expect(fs.readdirSync(long)).toEqual([]);
       // The expanded spelling still counts for root approval: no directory containing %TEMP%.
-      const approvesLong = { projectPath: long, approvedRoots: [long], missions: [] };
+      const approvesLong = { projectPath: long, approvedRoots: [storedGrant(long)], missions: [] };
       fs.mkdirSync(path.join(long, 'tmp'));
       vi.stubEnv('TEMP', path.join(short, 'tmp'));
       vi.stubEnv('TMP', path.join(short, 'tmp'));
@@ -684,13 +687,22 @@ describe('security hardening from the PR #4 review', () => {
   const win = process.platform === 'win32';
   const system32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
   const linkType = win ? 'junction' : 'dir';
-  // DACL (SDDL) of a folder as Windows stores it.
-  const sddlOf = (p: string) => {
-    const out = path.join(temp, 'acl-' + createHash('sha1').update(p + Math.random()).digest('hex'));
-    execFileSync(path.join(system32, 'icacls.exe'), [p, '/save', out, '/q'], { windowsHide: true });
-    const text = fs.readFileSync(out).toString('utf16le').replace(/^\uFEFF/, '');
-    fs.rmSync(out);
-    return text.split(/\r?\n/).find((l) => l.startsWith('D:')) ?? '';
+  // Independent Windows oracle: ask for rules with full identities through the managed API,
+  // not the production raw ACE reader or a localized SDDL shorthand.
+  const aclOf = (p: string) => JSON.parse(execFileSync(path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile','-NonInteractive','-Command',
+      '$acl=[IO.Directory]::GetAccessControl($env:ACC_ACL_PATH);' +
+      '$rules=@(foreach($r in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){' +
+      '@{sid=$r.IdentityReference.Value;allow=($r.AccessControlType -eq "Allow");' +
+      'mask=[int]$r.FileSystemRights;flags=[int]$r.InheritanceFlags}});' +
+      '@{protected=$acl.AreAccessRulesProtected;rules=$rules}|ConvertTo-Json -Depth 4 -Compress'],
+    {env:{...process.env,PSModulePath:undefined,ACC_ACL_PATH:p},encoding:'utf8',windowsHide:true}).trim()) as {
+      protected:boolean; rules:{sid:string;allow:boolean;mask:number;flags:number}[] };
+  const expectWindowsRules = (acl: ReturnType<typeof aclOf>, user: string) => {
+    expect(acl.protected).toBe(true);
+    expect(acl.rules.length).toBeGreaterThan(0);
+    expect(acl.rules.every(r => r.sid === user)).toBe(true);
+    expect(acl.rules.some(r => r.allow && r.mask === 0x1f01ff && r.flags === 3)).toBe(true);
   };
   // Owner SID of a folder (the owner may always rewrite its DACL, whatever the DACL says). Plain
   // .NET, no module autoload: CI runners may hand Windows PowerShell a PowerShell 7 PSModulePath.
@@ -712,10 +724,9 @@ describe('security hardening from the PR #4 review', () => {
     const r = path.relative(parent, child);
     return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
   };
-  const aceSids = (sddl: string) => [...sddl.matchAll(/\(([^()]*)\)/g)].map((m) => m[1].split(';')[5]);
   const missions = (approved: string, twin: string) => ({
     projectPath: approved,
-    approvedRoots: [approved],
+    approvedRoots: [storedGrant(approved)],
     missions: [
       { id: 'm1', projectPath: approved, workspaceMode: 'direct' },
       { id: 'm2', projectPath: twin, workspaceMode: 'direct' },
@@ -819,7 +830,7 @@ describe('security hardening from the PR #4 review', () => {
     setMountPointsForTests([path.join(dir, 'mnt'), path.join(dir, 'bound.txt'), path.dirname(dir)]);
     try {
       for (const p of ['mnt/inner.txt', 'bound.txt'])
-        await expect(readProjectFile(root, { path: p })).rejects.toThrow('Mounted folders are not shared.');
+        await expect(readProjectFile(root, { path: p })).rejects.toThrow('Path is not available for sharing.');
       expect((await readProjectFile(root, { path: 'plain.txt' })).content).toBe('plain needle');
       expect((await listProjectFiles(root, {})).files).toEqual(['note.txt', 'plain.txt']);
       expect((await searchProject(root, { query: 'needle' })).matches.map((m) => m.path)).toEqual([
@@ -846,7 +857,7 @@ describe('security hardening from the PR #4 review', () => {
     }) as never);
     try {
       await expect(readProjectFile(root, { path: 'other-device/inner.txt' })).rejects.toThrow(
-        'Mounted folders are not shared.'
+        'Path is not available for sharing.'
       );
       expect((await listProjectFiles(root, {})).files).toEqual(['plain.txt']);
     } finally {
@@ -891,10 +902,10 @@ describe('security hardening from the PR #4 review', () => {
 
   it('3: builds the Git view in a per-user, owner-only directory, never in the shared %TEMP%', async () => {
     setupGit();
-    const seen: Array<{ dir: string; sddl?: string; owner?: string; mode?: number }> = [];
+    const seen: Array<{ dir: string; acl?: ReturnType<typeof aclOf>; owner?: string; mode?: number }> = [];
     const result = await new ProjectCheckRunner({
       onScratch(d) {
-        seen.push(win ? { dir: d, sddl: sddlOf(d), owner: ownerOf(d) } : { dir: d, mode: fs.statSync(d).mode & 0o777 });
+        seen.push(win ? { dir: d, acl: aclOf(d), owner: ownerOf(d) } : { dir: d, mode: fs.statSync(d).mode & 0o777 });
       },
     }).run(root, { check: 'git_status' });
     expect(result, String(result.error)).toMatchObject({ ok: true });
@@ -906,11 +917,10 @@ describe('security hardening from the PR #4 review', () => {
     if (win) {
       const user = await currentUserSid();
       // Protected (nothing inherited from a shared parent), only this account, inherited below.
-      expect(isOwnerOnlySddl(sddlOf(base), user), sddlOf(base)).toBe(true);
+      expectWindowsRules(aclOf(base), user);
       expect(ownerOf(base)).toBe(user);
       expect(seen[0].owner).toBe(user);
-      expect(isOwnerOnlySddl(seen[0].sddl ?? '', user), seen[0].sddl).toBe(true);
-      expect(aceSids(seen[0].sddl ?? '').every((sid) => sddlSidIs(sid, user))).toBe(true);
+      expectWindowsRules(seen[0].acl!, user);
     } else {
       expect(fs.statSync(base).mode & 0o777).toBe(0o700);
       expect(seen[0].mode).toBe(0o700);
@@ -933,11 +943,8 @@ describe('security hardening from the PR #4 review', () => {
       const tightened = await new ProjectCheckRunner().run(root, { check: 'git_log' });
       expect(tightened, String(tightened.error)).toMatchObject({ ok: true });
       if (win) {
-        const sddl = sddlOf(base);
-        expect(isOwnerOnlySddl(sddl, await currentUserSid()), sddl).toBe(true);
+        expectWindowsRules(aclOf(base), await currentUserSid());
         expect(ownerOf(base)).toBe(await currentUserSid());
-        expect(sddl).not.toContain('S-1-1-0');
-        expect(sddl).not.toContain(';WD)');
       } else expect(fs.statSync(base).mode & 0o777).toBe(0o700);
       const shares = { ...root, approved: [...root.approved, local] };
       expect(await new ProjectCheckRunner().run(shares, { check: 'git_log' })).toMatchObject({
@@ -1029,7 +1036,7 @@ describe('security hardening from the PR #4 review', () => {
     expect(log, String(log.error)).toMatchObject({ ok: true });
     expect(status, String(status.error)).toMatchObject({ ok: true });
     for (const out of [log.output, status.output]) expect(out).not.toContain('Pa55');
-    expect(log.output).toContain('rotate credentials=[REDACTED] pwd: [REDACTED] via postgres://[REDACTED]@db');
+    expect(log.output).toContain('[OMITTED]');
     expect(log.output).toContain('fixture [REDACTED]');
     expect(status.output).not.toContain('pwd=');
     expect(status.output).toContain('?? untracked.txt');
@@ -1260,7 +1267,7 @@ describe('security hardening from the PR #4 review', () => {
       const spy = before('open', path.join(sub, 'note.txt'), 'in-and-back');
       try {
         await expect(readProjectFile(root, { path: 'sub/note.txt' })).rejects.toThrow(
-          'File changed during verification.'
+          'Path is not available for sharing.'
         );
       } finally {
         spy.mockRestore();
@@ -1273,7 +1280,7 @@ describe('security hardening from the PR #4 review', () => {
       fs.mkdirSync(dir);
       fs.writeFileSync(path.join(dir, 'note.txt'), 'replacement\n');
       await expect(readProjectFile(root, { path: 'note.txt' })).rejects.toThrow(
-        'Path changed during verification.'
+        'Path is not available for sharing.'
       );
       await expect(listProjectFiles(root, {})).rejects.toThrow('Path changed during verification.');
       expect(await new ProjectCheckRunner().run(root, { check: 'git_status' })).toMatchObject({ ok: false });
@@ -1319,6 +1326,7 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
           wakeDuetOnEvents: false,
         },
       });
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ ok: true });
       const m = engine.createMission({ projectPath: dir, workspaceMode: 'direct' });
       const port = await bridge.startServer(0),
         key = bridge.generateDuetApiKey();
@@ -1407,6 +1415,7 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
       engine.updateSettings({
         remoteControl: { ...engine.getSnapshot().settings.remoteControl, readonlyProjectRoots: [dir] },
       });
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ ok: true });
       const badLogs = path.join(temp, 'not-a-directory');
       fs.writeFileSync(badLogs, 'unchanged');
       engine.updateSettings({
@@ -1439,6 +1448,130 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
     fs.symlinkSync(other, d, process.platform === 'win32' ? 'junction' : 'dir');
     await expect(appendLocalAudit(d, 'events.jsonl', 'ordinary')).rejects.toThrow();
     expect(fs.readdirSync(other)).toEqual([]);
+  });
+});
+
+describe('PR 4 consent and disclosure regressions', () => {
+  it('1: masks semantic env entries, mapped and block secrets before paginating or searching YAML', async () => {
+    put('manifest.yml', [
+      'kind: Secret', 'stringData: { note: sample-private-one }', 'data: { alpha: sample-private-two }',
+      '---', 'env:', '  - name: APP_PASSWORD', '    value: |', '      sample-private-three',
+      '      sample-private-four', '  - "API_TOKEN=words sample-private-five"',
+      '  - {name: API_SECRET, value: {inner: sample-private-six}}', '  - PUBLIC_LABEL=visible',
+    ].join('\n'));
+    expect((await readProjectFile(root, {path:'manifest.yml'})).content).not.toContain('sample-private');
+    expect((await readProjectFile(root, {path:'manifest.yml',start_line:8,max_lines:2})).content).not.toContain('sample-private');
+    expect((await searchProject(root,{query:'sample-private'})).matches).toEqual([]);
+    expect((await searchProject(root,{query:'PUBLIC_LABEL=visible'})).matches[0].line).toBe(12);
+    put('configuration.txt', ['export API_TOKEN="sample-private', 'still sample-private" trailing words',
+      'PUBLIC_NAME=visible'].join('\n'));
+    const env = await readProjectFile(root, {path:'configuration.txt'});
+    expect(env.content).toContain('PUBLIC_NAME=visible');
+    expect(env.content).not.toMatch(/sample-private|trailing words/);
+    expect((await searchProject(root, {query:'sample-private'})).count).toBe(0);
+  });
+  it('2: masks the complete authorization value before assignment redaction and suppresses ambiguous Git prose', async () => {
+    for (const line of ['note Authorization: Basic synthetic words', 'Proxy-Authorization=Bearer synthetic words']) {
+      expect(publicText(line)).toContain('[REDACTED]');
+      expect(publicText(line)).not.toContain('synthetic');
+    }
+    setupGit();
+    for (const subject of ['Authorization: Bearer sample-private words', 'rotate token=sample-private extra-words', 'ordinary release note'])
+      git(dir, 'commit','--allow-empty','-m',subject);
+    const log = await new ProjectCheckRunner().run(root,{check:'git_log'});
+    expect(log.ok).toBe(true);
+    expect(log.output).toContain('ordinary release note');
+    expect(log.output).toContain('[OMITTED]');
+    expect(log.output).not.toMatch(/sample-private|extra-words/);
+  });
+  it('4: denies path-only grants and replacement directories across reload until explicit desktop approval',async () => {
+    const app = path.join(temp,'local-state');
+    const open = () => new OrchestratorEngine(app,process.cwd(),{onNotify(){},onSnapshotChanged(){},onStreamEvent(){}});
+    let e = open();
+    const access = () => resolveAllowedProjectRoot({projectPath:dir,missions:[],
+      approvedRoots:e.getSnapshot().settings.remoteControl.readonlyProjectGrants ?? []},{});
+    try {
+      e.updateSettings({projectPath:dir,remoteControl:{...e.getSnapshot().settings.remoteControl,
+        readonlyProjectRoots:[dir],readonlyProjectGrants:[storedGrant(dir)]}});
+      await expect(access()).rejects.toThrow('not approved');
+      expect(await e.approveReadonlyProject(dir)).toEqual({ok:true});
+      expect((await access()).dir).toBe(dir);
+      await e.shutdown();
+      fs.renameSync(dir,dir+'-previous'); fs.mkdirSync(dir);
+      e = open();
+      await expect(access()).rejects.toThrow('not approved');
+      expect(await e.approveReadonlyProject(dir)).toEqual({ok:true});
+      expect((await access()).id?.ino).toBe(fs.statSync(dir,{bigint:true}).ino);
+    } finally {await e.shutdown();}
+  });
+  it('5: gives identical public read refusals while keeping diagnostic categories only in the local journal',async () => {
+    const app=path.join(temp,'desktop'),drive=path.join(temp,'synthetic-log');
+    const engine=new OrchestratorEngine(app,process.cwd(),{onNotify(){},onSnapshotChanged(){},onStreamEvent(){}});
+    const bridge=(engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+    try {
+      const settings=engine.getSnapshot().settings;
+      engine.updateSettings({projectPath:dir,driveSync:{...settings.driveSync,enabled:true,rootPath:drive}});
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
+      put('opaque.txt',Buffer.from([0,1,0])); put('bad-text.txt',Buffer.from([255,254,255]));
+      put('secrets/private.txt','ordinary');
+      const port=await bridge.startServer(0), fixtureKey=bridge.generateDuetApiKey();
+      for(const p of ['absent.txt','opaque.txt','bad-text.txt','secrets/private.txt','secrets/absent.txt']){
+        const res=await fetch('http://127.0.0.1:'+port+'/mcp/duet',{method:'POST',
+          headers:{'Content-Type':'application/json',Authorization:'Bearer '+fixtureKey,Connection:'close'},
+          body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_project_file',arguments:{path:p}}})});
+        expect(res.status).toBe(200);
+        expect(JSON.parse((await res.json()).result.content[0].text)).toEqual({ok:false,error:'Path is not available for sharing.'});
+      }
+      const local=fs.readFileSync(path.join(app,'readonly-audit','duet-audit.jsonl'),'utf8');
+      const shared=fs.readFileSync(path.join(drive,'remote-log',new Date().toISOString().slice(0,7)+'.md'),'utf8');
+      for(const code of ['ENOENT','Binary files are not shared.','Only UTF-8 text is shared.']) {
+        expect(local).toContain(code);expect(shared).not.toContain(code);
+      }
+    } finally {await engine.shutdown();}
+  });
+  it.each(['pause','revoke','pause/resume','credential'] as const)('3: withholds in-flight failure metadata at /mcp/duet after %s',async change=>{
+    const app=path.join(temp,'desktop');
+    const engine=new OrchestratorEngine(app,process.cwd(),{onNotify(){},onSnapshotChanged(){},onStreamEvent(){}});
+    const {dotsBridge:bridge,projectChecks}=engine as unknown as {dotsBridge:DotsBridgeServer;projectChecks:ProjectCheckRunner};
+    let release!:()=>void, started!:()=>void;
+    const entered=new Promise<void>(r=>started=r), hold=new Promise<void>(r=>release=r);
+    const run=vi.spyOn(projectChecks,'run').mockImplementationOnce(async()=>{
+      started();await hold;
+      return {ok:false,check:'git_log',project_path:root.label,exit_code:1,duration_ms:1,truncated:false,output:'sample-private metadata',error:'fixture diagnostic'};
+    });
+    try {
+      engine.updateSettings({projectPath:dir});
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
+      const port=await bridge.startServer(0),fixtureKey=bridge.generateDuetApiKey();
+      const request=fetch('http://127.0.0.1:'+port+'/mcp/duet',{method:'POST',
+        headers:{'Content-Type':'application/json',Authorization:'Bearer '+fixtureKey,Connection:'close'},
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'run_project_check',arguments:{check:'git_log'}}})});
+      await entered;
+      const rc=engine.getSnapshot().settings.remoteControl;
+      if(change==='credential') engine.revokeDuetApiKey();
+      else if(change==='revoke') engine.updateSettings({remoteControl:{...rc,readonlyProjectRoots:[]}});
+      else {
+        engine.updateSettings({remoteControl:{...rc,paused:true}});
+        if(change==='pause/resume') engine.updateSettings({remoteControl:{...rc,paused:false}});
+      }
+      release();const res=await request;
+      if(change==='credential'){expect(res.status).toBe(401);expect(await res.json()).toEqual({error:'unauthorized'});}
+      else {
+        const data=JSON.parse((await res.json()).result.content[0].text);
+        expect(data).toEqual(change==='pause' ? {ok:false,paused:true,error:expect.stringContaining('paused')} :
+          {ok:false,error:'Project sharing changed before delivery.'});
+      }
+    } finally {release();run.mockRestore();await engine.shutdown();}
+  });
+  it('6: requires the full SID of the account; matching local or foreign RIDs and aliases are not identities',()=>{
+    for(const rid of [500,501]){
+      const user='S-1-5-21-10-20-30-'+rid;
+      const ace={sid:user,type:0,mask:0x1f01ff,flags:3};
+      const acl={owner:user,protected:true,aces:[ace]};
+      expect(isOwnerOnlyAcl(acl,user)).toBe(true);
+      for(const sid of ['S-1-5-21-40-50-60-'+rid,rid===500?'LA':'LG'])
+        expect(isOwnerOnlyAcl({...acl,aces:[ace,{...ace,sid}]},user)).toBe(false);
+    }
   });
 });
 

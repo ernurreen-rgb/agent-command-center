@@ -33,9 +33,9 @@ import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, r
 import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
 import { buildPanelData } from './statusPanel';
 import {
-  ProjectCheckRunner, publicText, validReadonlyArgs, readProjectFile, listProjectFiles, searchProject, safeError
+  FileUnavailable, ProjectCheckRunner, publicText, validReadonlyArgs, readProjectFile, listProjectFiles, searchProject, safeError
 } from './projectReadonlyTools';
-import { resolveAllowedProjectRoot, sameRoot, type ProjectRoot } from './projectReadonlyPaths';
+import { captureRootGrant, resolveAllowedProjectRoot, sameRoot, type ProjectRoot } from './projectReadonlyPaths';
 import { auditArgs, writeReadonlyAudit } from './projectReadonlyAudit';
 import { withPrivatePaths } from './projectReadonlyText';
 import { RunLogger } from './runLogger';
@@ -263,8 +263,8 @@ export class OrchestratorEngine {
           reuseSession: true,
         });
       },
-      onCloudControl: ({ sourceAgent, duetCredential, name, args }) =>
-        this.handleCloudControl(sourceAgent, name, args, duetCredential),
+      onCloudControl: ({ sourceAgent, duetCredential, name, args, credentialValid }) =>
+        this.handleCloudControl(sourceAgent, name, args, duetCredential, credentialValid),
       onSendReport: async ({ sourceAgent, ...payload }) => {
         const cloudAuthor: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
         let mission = this.store.getMissions().find((m) => !m.archived);
@@ -674,7 +674,8 @@ export class OrchestratorEngine {
     source: CloudBridgeAgent,
     name: string,
     raw: Record<string, unknown>,
-    credential: boolean
+    credential: boolean,
+    credentialValid?: () => boolean
   ) {
     const at = Date.now();
     const missions = this.store.getMissions(), policy = this.readonlyPolicyVersion;
@@ -692,12 +693,16 @@ export class OrchestratorEngine {
       paused: true,
       error: 'Remote tasks are paused in Agent Command Center (kill switch is on).',
     };
+    const staleResult = () => paused() ? pauseResult : this.isShutdown || policy !== this.readonlyPolicyVersion || (credential && credentialValid && !credentialValid())
+      ? { ok: false, error: 'Project sharing changed before delivery.' } : undefined;
+    const guard = () => { if (staleResult()) throw new Error('Sharing changed.'); };
+    let localReason: string | undefined;
     const context = () => {
       const settings = this.store.getSettings();
       return {
         projectPath: settings.projectPath,
         missions: this.store.getMissions(),
-        approvedRoots: settings.remoteControl?.readonlyProjectRoots ?? [],
+        approvedRoots: settings.remoteControl?.readonlyProjectGrants ?? [],
         privateTrees: [
           path.dirname(this.readonlyAuditDir),
           settings.driveSync?.rootPath || '',
@@ -722,9 +727,10 @@ export class OrchestratorEngine {
       else if (this.pendingProjectReads.size >= 6) result={ok:false,busy:true,error:'Read-only verification capacity reached.'};
       else {
         root = await resolveAllowedProjectRoot(context(), args);
+        guard();
         clean = withPrivatePaths(cleanBase, [os.homedir(), ...privateRoots, root.dir]);
         mission = missions.find((m) => m.id === root?.missionId);
-        if (name === 'run_project_check') result = { ...(await this.projectChecks.run(root, args, clean)) };
+        if (name === 'run_project_check') result = { ...(await this.projectChecks.run(root, args, clean, guard)) };
         else if (this.activeFileReads >= 2)
           result = { ok: false, busy: true, error: 'File check capacity reached.' };
         else {
@@ -732,10 +738,10 @@ export class OrchestratorEngine {
           try {
             result =
               name === 'read_project_file'
-                ? await readProjectFile(root, args, clean)
+                ? await readProjectFile(root, args, clean, guard)
                 : name === 'list_project_files'
-                  ? await listProjectFiles(root, args, clean)
-                  : await searchProject(root, args, clean);
+                  ? await listProjectFiles(root, args, clean, guard)
+                  : await searchProject(root, args, clean, guard);
           } finally {
             this.activeFileReads--;
           }
@@ -745,8 +751,10 @@ export class OrchestratorEngine {
           result = { ok: false, error: 'Project selection changed.' };
       }
     } catch (e) {
+      if (e instanceof FileUnavailable) localReason = e.localReason;
       result = { ok: false, error: safeError(e) };
     }
+    result = staleResult() ?? result;
     const base = {
       request_id: crypto.randomUUID(),
       at: new Date(at).toISOString(),
@@ -774,9 +782,10 @@ export class OrchestratorEngine {
       ...(typeof r.error === 'string' ? { error: publicText(r.error, clean) } : {}),
     });
     try {
-      await writeReadonlyAudit(rec(result), this.driveSync, auditLogs(), this.readonlyAuditDir);
-      if (result.ok && (this.isShutdown || policy !== this.readonlyPolicyVersion || paused())) {
-        result = paused() ? pauseResult : {ok:false,error:'Project sharing changed before delivery.'};
+      await writeReadonlyAudit(rec(result), this.driveSync, auditLogs(), this.readonlyAuditDir, localReason);
+      const stale = staleResult();
+      if (stale && result.error !== stale.error) {
+        result = stale;
         await writeReadonlyAudit(rec(result), this.driveSync, auditLogs(), this.readonlyAuditDir);
       }
       if (!this.isShutdown && this.driveSync) this.scheduleDriveSync();
@@ -801,20 +810,21 @@ export class OrchestratorEngine {
         /* no data released */
       }
     }
-    return result;
+    return staleResult() ?? result;
   }
 
   private async handleCloudControl(
     sourceAgent: CloudBridgeAgent,
     name: string,
     args: Record<string, unknown>,
-    duetCredential: boolean
+    duetCredential: boolean,
+    credentialValid?: () => boolean
   ): Promise<unknown> {
     const source: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
     const str = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : String(v));
 
     if (PAUSE_GATED_READONLY_TOOLS.has(name)) {
-      const read = this.handleProjectReadonly(sourceAgent, name, args, duetCredential);
+      const read = this.handleProjectReadonly(sourceAgent, name, args, duetCredential, credentialValid);
       this.pendingProjectReads.add(read);
       try { return await read; } finally { this.pendingProjectReads.delete(read); }
     }
@@ -1047,10 +1057,39 @@ export class OrchestratorEngine {
     return res;
   }
 
+  private invalidateReadonlyPolicy() {
+    this.readonlyPolicyVersion++;
+    void this.projectChecks.cancelAll();
+  }
+
+  async approveReadonlyProject(selected: string): Promise<{ ok: boolean }> {
+    const before = this.readonlyPolicyVersion;
+    if (!selected || selected !== this.store.getSettings().projectPath) return { ok: false };
+    try {
+      const grant = await captureRootGrant(selected);
+      const settings = this.store.getSettings(), rc = settings.remoteControl;
+      if (this.isShutdown || before !== this.readonlyPolicyVersion || selected !== settings.projectPath)
+        return { ok: false };
+      this.store.updateSettings({ remoteControl: { ...rc,
+        readonlyProjectRoots: [...new Set([...(rc.readonlyProjectRoots ?? []), selected])],
+        readonlyProjectGrants: [...(rc.readonlyProjectGrants ?? []).filter(g => g.path !== grant.path), grant]
+      } });
+      this.invalidateReadonlyPolicy();
+      this.emitSnapshot();
+      return { ok: true };
+    } catch { return { ok: false }; }
+  }
+
   updateSettings(patch: Partial<AppSettings>): AppSettings {
+    if (patch.remoteControl) {
+      // Snapshots sent back by a renderer never mint or restore identities.
+      const old = this.store.getSettings().remoteControl;
+      const keep = patch.remoteControl.readonlyProjectRoots ?? old.readonlyProjectRoots ?? [];
+      patch = { ...patch, remoteControl: { ...patch.remoteControl,
+        readonlyProjectGrants: (old.readonlyProjectGrants ?? []).filter(g => keep.some(p => path.resolve(p) === g.path)) } };
+    }
     const updated = this.store.updateSettings(patch);
-    if (patch.remoteControl || patch.driveSync || patch.projectPath !== undefined) this.readonlyPolicyVersion++;
-    if (patch.remoteControl?.paused || patch.remoteControl?.readonlyProjectRoots) void this.projectChecks.cancelAll();
+    if (patch.remoteControl || patch.driveSync || patch.dotsBridge || patch.projectPath !== undefined) this.invalidateReadonlyPolicy();
     if (patch.dotsBridge) {
       void this.dotsBridge.applySettings(updated.dotsBridge);
     }
@@ -1098,6 +1137,7 @@ export class OrchestratorEngine {
   }
 
   revokeDotsConnections(scope: 'all' | 'dots' | 'duet' = 'all'): { ok: boolean } {
+    if (scope !== 'dots') this.invalidateReadonlyPolicy();
     this.dotsBridge.revokeAllConnections(scope);
     this.syncDotsStatusIntoAgentMaps();
     this.emitSnapshot();
@@ -1105,6 +1145,7 @@ export class OrchestratorEngine {
   }
 
   generateDuetApiKey(): { ok: boolean; apiKey: string } {
+    this.invalidateReadonlyPolicy();
     const apiKey = this.dotsBridge.generateDuetApiKey();
     this.syncDotsStatusIntoAgentMaps();
     this.emitSnapshot();
@@ -1112,6 +1153,7 @@ export class OrchestratorEngine {
   }
 
   revokeDuetApiKey(): { ok: boolean } {
+    this.invalidateReadonlyPolicy();
     this.dotsBridge.revokeDuetApiKey();
     this.syncDotsStatusIntoAgentMaps();
     this.emitSnapshot();

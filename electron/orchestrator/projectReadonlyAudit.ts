@@ -78,7 +78,8 @@ export async function writeReadonlyAudit(
   record: AuditRecord,
   drive: DriveSync | null,
   logs: string | null,
-  fallback: string
+  fallback: string,
+  localReason?: string
 ) {
   const line = JSON.stringify(record);
   // A local app-data fallback also records denials when Drive is intentionally disabled.
@@ -93,6 +94,8 @@ export async function writeReadonlyAudit(
       failed = true;
     }
   }
-  if (!drive && !failed) await appendLocalAudit(fallback, 'duet-audit.jsonl', line);
+  // Reasons for indistinguishable read refusals never go to Drive or a shared mission log.
+  if (localReason || (!drive && !failed)) await appendLocalAudit(fallback, 'duet-audit.jsonl',
+    localReason ? JSON.stringify({ ...record, local_reason: localReason }) : line);
   if (failed) throw new Error('Audit unavailable.');
 }

@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from 'node:util';
-import { isAlias, isNode, isScalar, parseAllDocuments, visit, type Node } from 'yaml';
+import { isAlias, isMap, isNode, isScalar, parseAllDocuments, visit, type Node } from 'yaml';
 import { redactSecrets } from './driveSync';
 import { isPrivateStreamLine } from './streamPrivacy';
 import { sensitiveFieldName } from './projectReadonlyPaths';
@@ -25,10 +25,29 @@ export function publicText(raw: string, clean: Clean = redactSecrets): string {
   // The engine additionally removes known exact private roots, not arbitrary route-shaped text.
   // Every record (file lines, matches, paths, Git log subjects/decorations and status lines)
   // also loses credential-field values and URL userinfo that the shared patterns do not know.
-  return clean(redactAssignments(redactUriCredentials(stripVTControlCharacters(raw)))).replace(
+  return clean(redactAssignments(redactUriCredentials(redactAuthorization(stripVTControlCharacters(raw))))).replace(
     /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
     ''
   );
+}
+
+// An authorization scheme is not the whole header value. Consume the entire record when its
+// boundary is not structurally known, before a generic assignment scanner can split it.
+const authHeader = /\b(?:proxy[-_])?authorization["']?[ \t]*[:=][ \t]*/i;
+function redactAuthorization(s: string): string {
+  const header = authHeader.exec(s);
+  return header ? s.slice(0, header.index + header[0].length) + '[REDACTED]' : s;
+}
+/** Git subjects/decorations are prose, not config syntax. Never infer the end of an ambiguous
+ * credential expression. Preserve the trusted object ID so the commit remains identifiable. */
+export function publicGitRecord(record: string, clean: Clean): string {
+  const m = /^([a-f0-9]{7,64}) (.*)$/u.exec(stripVTControlCharacters(record));
+  if (!m) return '[OMITTED]';
+  const body = m[2];
+  if (hasLongRun(body) || authHeader.test(body) || /\b(?:Bearer|Basic|Digest|Negotiate)\s+\S/i.test(body) ||
+      (body.match(/[a-z0-9_.-]+/gi) ?? []).some(sensitiveKey))
+    return m[1] + ' [OMITTED]';
+  return publicText(record, clean);
 }
 
 const fieldWords = (name: string) =>
@@ -164,6 +183,17 @@ function maskYaml(text: string): string | undefined {
       const pending: Node[] = [];
       const aliases = new Map<Node, Node>();
       const anchors = new Map<string, Node>();
+      const envAssignment = /(?:^|[\s;])(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*=/g;
+      const hasPrivateAssignment = (v: string) => {
+        for (const m of v.matchAll(envAssignment)) if (sensitiveKey(m[1])) return true;
+        return false;
+      };
+      // Do not repeatedly traverse the document to resolve classification keys. If a role
+      // itself is aliased, its meaning is ambiguous; withhold the document instead.
+      const fieldValue = (n: unknown): string | undefined => {
+        if (isAlias(n)) throw new Error('ambiguous YAML field');
+        return isScalar(n) && typeof n.value === 'string' ? n.value : undefined;
+      };
       visit(doc, {
         Node(_, node) {
           if (isAlias(node)) {
@@ -171,8 +201,26 @@ function maskYaml(text: string): string | undefined {
             if (target) aliases.set(node, target);
           } else if (node.anchor) anchors.set(node.anchor, node);
           // Escapes or line folding can assemble a credential-bearing URI inside a public key.
-          if (isScalar(node) && typeof node.value === 'string' && redactUriCredentials(node.value) !== node.value)
-            pending.push(node);
+          if (isScalar(node) && typeof node.value === 'string') {
+            const v = node.value;
+            if (redactUriCredentials(v) !== v || authHeader.test(v) ||
+                hasPrivateAssignment(v)) pending.push(node);
+          }
+          if (isMap(node)) {
+            // name/value env records and Kubernetes Secret payloads encode the sensitive field
+            // outside its value. Suppress by semantic role, including collection/alias values.
+            const pairs = node.items;
+            const namedSecret = pairs.some(p => ['name','key'].includes(fieldValue(p.key)?.toLowerCase() ?? '') &&
+              (sensitiveKey(fieldValue(p.value) ?? '')));
+            const secretDoc = pairs.some(p => fieldValue(p.key) === 'kind' && fieldValue(p.value)?.toLowerCase() === 'secret');
+            for (const p of pairs) {
+              const k = fieldValue(p.key)?.toLowerCase();
+              if (k === '<<' || (!k && !isScalar(p.key))) throw new Error('ambiguous YAML mapping');
+              if (isNode(p.value) && ((k && sensitiveKey(k)) ||
+                  (namedSecret && k !== 'name' && k !== 'key') ||
+                  (secretDoc && (k === 'data' || k === 'stringdata' || k === 'binarydata')))) pending.push(p.value);
+            }
+          }
         },
         Pair(_, pair) {
           if (isScalar(pair.key) && typeof pair.key.value === 'string' &&
@@ -257,7 +305,7 @@ const marker = (text: string): VisibleLine => ({ text, searchable: false });
 const pemStart = /^-----BEGIN ([A-Z0-9 ]{0,80}PRIVATE KEY)-----/i;
 const roleStart =
   /^<(system-reminder|thinking|analysis|developer(?:_message)?|system(?:_message)?)(?:[ \t][^<>]{0,1024})?>/i;
-const field = /^(?:(?:export\s+)?(?:const|let|var)\s+)?["']?([A-Za-z0-9_.-]{1,96})["']?\s*[:=]\s*(.*)$/;
+const field = /^(?:export\s+)?(?:(?:const|let|var)\s+)?["']?([A-Za-z0-9_.-]{1,96})["']?\s*[:=]\s*(.*)$/;
 function unescaped(s: string, needle: string) {
   let escaped = false;
   for (const ch of s) {
@@ -302,6 +350,16 @@ export function* redactedLines(text: string, clean: Clean, file?: string): Gener
         yield withheld;
         continue;
       }
+    }
+    // Dotenv-style entries may occur in otherwise public examples. A whole assignment is
+    // one value, including spaces, comments and quoted multi-line tails.
+    const env = /^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?![=>])[ \t]*(.*)$/.exec(value);
+    if (env && sensitiveKey(env[1]) && !pemStart.test(env[2].replace(/^["']/, ''))) {
+      const val = env[2];
+      if (/^["']/.test(val) && !unescaped(val.slice(1), val[0])) block = {kind:'quote',end:val[0]};
+      else if (/^[{[]/.test(val) && bracketDepth(val)>0) block = {kind:'bracket',depth:bracketDepth(val)};
+      yield marker('[REDACTED]');
+      continue;
     }
     const m = raw.length <= longLine ? field.exec(value) : null;
     let credential = m && sensitiveKey(m[1]) ? m[2].trim() : undefined;

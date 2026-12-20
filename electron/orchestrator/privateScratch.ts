@@ -1,5 +1,4 @@
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -55,59 +54,30 @@ export function currentUserSid(): Promise<string> {
   return sid;
 }
 
-export async function windowsOwnerSid(dir: string): Promise<string> {
-  // The system PowerShell can read the owner through .NET without loading Get-Acl's module.
+interface ScratchAcl {
+  owner: string;
+  protected: boolean;
+  aces: { sid: string; type: number; flags: number; mask: number }[];
+}
+/** Compare kernel-provided full SIDs, never abbreviations, account names or RID suffixes. */
+export function isOwnerOnlyAcl(acl: ScratchAcl, user: string): boolean {
+  return /^S-1-\d+(?:-\d+)+$/.test(user) && acl.protected === true && Array.isArray(acl.aces) &&
+    acl.aces.length > 0 && acl.aces.every(a =>
+      a.sid === user && (a.type === 0 || a.type === 1)) &&
+    acl.aces.some(a => a.type === 0 && (a.flags & 15) === 3 && a.mask === 0x1f01ff);
+}
+async function windowsAcl(dir: string): Promise<ScratchAcl> {
   const options = toolOptions();
-  const { stdout } = await run(
-    path.win32.join(system32(), 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+  const { stdout } = await run(path.win32.join(system32(), 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command',
-      '$ErrorActionPreference = "Stop"; ' +
-      '[IO.Directory]::GetAccessControl($env:ACC_ACL_PATH, ' +
-      '[Security.AccessControl.AccessControlSections]::Owner).GetOwner([Security.Principal.SecurityIdentifier]).Value'],
-    { ...options, env: { ...options.env, ACC_ACL_PATH: dir } }
-  );
-  return stdout.trim();
-}
-/**
- * Whether an SDDL trustee is `user`. SDDL abbreviates the local built-in Administrator (RID 500,
- * e.g. the CI runner account) as "LA" and the local Guest (RID 501) as "LG".
- */
-export function sddlSidIs(trustee: string, user: string) {
-  return trustee === user || (trustee === 'LA' && /-500$/.test(user)) || (trustee === 'LG' && /-501$/.test(user));
-}
-/**
- * A protected DACL ("D:P...") whose every entry names only `owner`, with full access for it that
- * containers and files beneath inherit (OI+CI), so nothing else is granted anywhere below.
- */
-export function isOwnerOnlySddl(sddl: string, owner: string): boolean {
-  const m = /^D:([A-Z]*)((?:\([^()]*\))+)$/.exec(sddl.trim());
-  if (!m || !m[1].includes('P')) return false;
-  const aces = m[2]
-    .slice(1, -1)
-    .split(')(')
-    .map((ace) => ace.split(';'));
-  return (
-    aces.every((f) => f.length === 6 && (f[0] === 'A' || f[0] === 'D') && sddlSidIs(f[5], owner)) &&
-    aces.some(
-      (f) =>
-        f[0] === 'A' &&
-        !f[1].includes('IO') &&
-        f[1].includes('OI') &&
-        f[1].includes('CI') &&
-        (f[2] === 'FA' || f[2].toLowerCase() === '0x1f01ff')
-    )
-  );
-}
-async function windowsOwnerOnly(icacls: string, dir: string, user: string) {
-  const saved = path.join(dir, '.acl-' + randomBytes(8).toString('hex'));
-  try {
-    await run(icacls, [dir, '/save', saved, '/q'], toolOptions());
-    const text = (await fs.readFile(saved)).toString('utf16le').replace(/^\uFEFF/, '');
-    const sddl = text.split(/\r?\n/).find((line) => line.startsWith('D:'));
-    return !!sddl && isOwnerOnlySddl(sddl, user);
-  } finally {
-    await fs.rm(saved, { force: true });
-  }
+      '$ErrorActionPreference="Stop"; ' +
+      '$acl=[IO.Directory]::GetAccessControl($env:ACC_ACL_PATH); ' +
+      '$raw=[Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0); ' +
+      '$aces=@(foreach($a in $raw.DiscretionaryAcl){@{sid=$a.SecurityIdentifier.Value;' +
+      'type=[int]$a.AceType;flags=[int]$a.AceFlags;mask=$a.AccessMask}}); ' +
+      '@{owner=$raw.Owner.Value;protected=$acl.AreAccessRulesProtected;aces=$aces} | ConvertTo-Json -Depth 4 -Compress'],
+    { ...options, env: { ...options.env, ACC_ACL_PATH: dir } });
+  return JSON.parse(stdout.trim());
 }
 let securing: Promise<unknown> = Promise.resolve();
 /**
@@ -129,17 +99,20 @@ async function secureDir(dir: string, kind: 'base' | 'run'): Promise<void> {
     // Drop explicit entries (/reset), then every inherited one (e.g. Authenticated Users on a
     // shared drive), and grant only this account, inherited by everything created beneath.
     // Rewriting the DACL needs WRITE_DAC, which only the owner (or a full-control grant) has.
-    if (kind === 'run' || !(await windowsOwnerOnly(icacls, dir, user))) {
+    let acl = kind === 'run' ? undefined : await windowsAcl(dir);
+    if (!acl || !isOwnerOnlyAcl(acl, user)) {
       if (kind === 'base') await run(icacls, [dir, '/reset', '/q'], toolOptions());
       await run(icacls, [dir, '/inheritance:r', '/grant:r', `*${user}:(OI)(CI)F`, '/q'], toolOptions());
+      acl = await windowsAcl(dir);
     }
     // A folder another account created keeps its owner's implicit right to rewrite the DACL, so
     // ownership is taken too. Setting the owner, even to oneself, needs WRITE_OWNER, which the
     // full-control grant above provides; without it (a foreign folder) this fails and is refused.
-    if (!(await windowsOwnerOnly(icacls, dir, user))) throw new Error('Scratch ACL is not owner-only.');
-    if (await windowsOwnerSid(dir) !== user) {
+    if (!isOwnerOnlyAcl(acl, user)) throw new Error('Scratch ACL is not owner-only.');
+    if (acl.owner !== user) {
       await run(icacls, [dir, '/setowner', `*${user}`, '/q'], toolOptions());
-      if (await windowsOwnerSid(dir) !== user) throw new Error('Scratch directory is not owned by this user.');
+      acl = await windowsAcl(dir);
+      if (acl.owner !== user || !isOwnerOnlyAcl(acl, user)) throw new Error('Scratch directory is not owned by this user.');
     }
     return;
   }

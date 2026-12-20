@@ -27,12 +27,14 @@ export function key(p: string) {
 export interface FileId {
   dev: bigint;
   ino: bigint;
+  birth?: bigint;
 }
 export const sameId = (a?: FileId, b?: FileId) =>
-  !!a && !!b && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+  !!a && !!b && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino &&
+  (a.birth === undefined || b.birth === undefined || a.birth === b.birth);
 async function fileId(p: string): Promise<FileId> {
   const s = await fs.lstat(p, { bigint: true });
-  return { dev: s.dev, ino: s.ino };
+  return { dev: s.dev, ino: s.ino, birth: s.birthtimeNs };
 }
 /** A verified directory: the resolved path plus the identity it had when it was approved. */
 export interface RootRef {
@@ -463,10 +465,18 @@ export interface RootMission {
   worktreeBranch?: string;
   workspaceMode?: string;
 }
+export interface StoredRootGrant { path: string; dev: string; ino: string; birth: string }
+/** Desktop-only explicit approval. Never enroll path-only preferences during load or lookup. */
+export async function captureRootGrant(p: string): Promise<StoredRootGrant> {
+  if (!literalAbs(p)) reject('Select a local project folder.');
+  const real = await localPath(p), { dev, ino, birth } = real.id;
+  if (!real.stat.isDirectory() || !ino || !birth) reject('Cannot identify the selected folder.');
+  return { path: path.resolve(p), dev: String(dev), ino: String(ino), birth: String(birth) };
+}
 export interface RootContext {
   projectPath: string;
   missions: RootMission[];
-  approvedRoots: readonly string[];
+  approvedRoots: readonly StoredRootGrant[];
   privateTrees?: readonly string[];
   homeDir?: string;
 }
@@ -475,6 +485,7 @@ export interface ProjectRoot extends RootRef {
   label: string;
   missionId?: string;
   approved: readonly string[];
+  approvedRefs?: readonly RootRef[];
 }
 /** Same approved directory by identity (when both carry one) and by label. */
 export const sameRoot = (a: ProjectRoot, b: ProjectRoot) =>
@@ -537,19 +548,22 @@ export async function resolveAllowedProjectRoot(
     } else if (['/etc', '/proc', '/dev', '/sys', '/usr', '/boot'].some((s) => inside(s, p))) return false;
     return true;
   };
-  const grants = (Array.isArray(ctx.approvedRoots) ? ctx.approvedRoots : [])
-    .filter(literalAbs)
-    .map((p) => path.resolve(p))
-    .filter((p) => safeRoot(p) || (inside(privateWorktreeHome, p) && safeRoot(p, true)));
-  const explicit = (p: string) => grants.some((s) => key(s) === key(p));
-  // Identity of every grant as the owner spelled it. A spelling match (explicit) is only a
-  // prefilter; access requires the very same directory (granted by identity).
-  const grantIds = new Map<string, FileId[]>();
-  for (const g of grants) {
-    const real = await localPath(g).catch(() => undefined);
-    if (real?.stat.isDirectory()) grantIds.set(key(g), [...(grantIds.get(key(g)) ?? []), real.id]);
+  // Compare with the identity saved by a desktop consent action, not the current occupant of
+  // the stored path. Legacy path-only records and incomplete identities grant nothing.
+  const grantRefs: RootRef[] = [];
+  for (const g of Array.isArray(ctx.approvedRoots) ? ctx.approvedRoots : []) {
+    if (!g || !literalAbs(g.path)) continue;
+    const p = path.resolve(g.path);
+    if (!(safeRoot(p) || (inside(privateWorktreeHome, p) && safeRoot(p, true)))) continue;
+    const real = await localPath(p).catch(() => undefined);
+    if (real?.stat.isDirectory() && real.id.ino && real.id.birth && g.dev === String(real.id.dev) &&
+        g.ino === String(real.id.ino) && g.birth === String(real.id.birth))
+      grantRefs.push({ dir: p, id: real.id });
   }
-  const granted = (p: string, id: FileId) => (grantIds.get(key(p)) ?? []).some((g) => sameId(g, id));
+  const grants = grantRefs.map((g) => g.dir);
+  const explicit = (p: string) => grants.some((s) => key(s) === key(p));
+  const granted = (p: string, id: FileId) => grantRefs.some((g) =>
+    key(g.dir) === key(p) && sameId(g.id, id) && g.id!.birth === id.birth);
   const rows = mid !== undefined ? [mission!] : ctx.missions;
   const wx = (p: string) =>
     rows.filter(
@@ -642,6 +656,7 @@ export async function resolveAllowedProjectRoot(
       label: rootLabel(chosen.path),
       missionId: owner?.id,
       approved: grants,
+      approvedRefs: grantRefs,
       id: chosen.id,
     };
   }
