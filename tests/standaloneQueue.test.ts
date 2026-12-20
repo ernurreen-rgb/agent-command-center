@@ -571,6 +571,67 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await wt(w,'get_pending_tasks')).count).toBe(1);
   });
 
+  it.each(['online','offline'] as const)('finishes the admitted launch when auto-start is turned off (%s)', async outcome => {
+    const {fetchAgent, launches, reply, entry} = fakeProvider();
+    setStatic(true);
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+    let finish!: (response:ReturnType<typeof reply>) => void;
+    fetchAgent.mockImplementationOnce(async () => new Promise(resolve => { finish = resolve; }));
+    const run = server().startTunnel('ngrok');
+    setStatic(false);
+    expect(launches[0].proc.exitCode).toBeNull();
+    const live = outcome === 'online';
+    if (!live) launches[0].proc.exit();
+    finish(reply(live ? [entry(launches[0].target)] : []));
+    await vi.advanceTimersByTimeAsync(350);
+    if (live) expect(await run).toEqual({ok:true,publicUrl:stable});
+    else expect(await run).toMatchObject({ok:false,error:'Не удалось поднять туннель ngrok.'});
+    expect(server().getStatus()).toMatchObject({tunnelActive:live,reconnecting:false});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(launches).toHaveLength(1);
+  });
+
+  it.each([false,true])('carries a pending restart to the last of two port edits (auto-start %s)', async auto => {
+    const {launches} = fakeProvider();
+    setStatic(auto);
+    expect((await server().startTunnel('ngrok')).ok).toBe(true);
+    const original = launches[0].target;
+    const [first,last] = await Promise.all([reserveNewPort(), reserveNewPort()]);
+    expect(first).not.toBe(last);
+    const cfg = engine.getSnapshot().settings.dotsBridge;
+    // No await between edits: the first listener has not finished binding yet.
+    const a = server().applySettings({...cfg,port:first});
+    const b = server().applySettings({...cfg,port:last});
+    await Promise.all([a,b]);
+    await vi.waitFor(() => expect(server().getStatus().tunnelActive).toBe(true));
+    expect(server().getStatus().localUrl).toBe('http://127.0.0.1:' + last);
+    expect(launches.map(p=>p.target)).toEqual([original,'127.0.0.1:' + last]);
+  });
+
+  it.each(['stale provider','replaced timer'] as const)('charges a failed wake restart once against the three manual retries: %s', async mode => {
+    const {state,launches} = fakeProvider();
+    setStatic(false);
+    expect((await server().startTunnel('ngrok')).ok).toBe(true);
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+    state.online = false;
+    if (mode === 'replaced timer') launches[0].proc.exit();
+    engine.onSystemResume();
+    await vi.advanceTimersByTimeAsync(4_350);
+    expect(launches).toHaveLength(2);
+    expect(server().getStatus().reconnecting).toBe(true);
+    for (const [i,delay] of [10_000,20_000].entries()) {
+      await vi.advanceTimersByTimeAsync(delay-1);
+      expect(launches).toHaveLength(2+i);
+      await vi.advanceTimersByTimeAsync(351);
+    }
+    expect(server().getStatus()).toMatchObject({tunnelActive:false,reconnecting:false});
+    engine.onSystemResume();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(launches).toHaveLength(4); // one explicit start + exactly three recoveries
+    state.online = true;
+    expect((await server().startTunnel('ngrok')).ok).toBe(true);
+  });
+
   it('interrupts a failed new-port launch with recovery on the new listener', async () => {
     const {state,launches} = fakeProvider();
     setStatic(true);
