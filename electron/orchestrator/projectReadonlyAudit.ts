@@ -61,7 +61,8 @@ export function auditArgs(args: Args, clean: Clean, missionId?: string, projectL
   }
   return out;
 }
-interface AuditRecord {
+interface ToolAuditRecord {
+  phase: 'tool';
   request_id: string;
   at: string;
   source: string;
@@ -75,7 +76,10 @@ interface AuditRecord {
   error?: string;
 }
 export async function writeReadonlyAudit(
-  record: AuditRecord,
+  record: ToolAuditRecord | {
+    phase: 'delivery'; at: string; request_id: string; mission_id?: string;
+    ok: false; outcome: 'unauthorized'; http_status: 401; result_bytes: number;
+  },
   drive: DriveSync | null,
   logs: string | null,
   fallback: string,

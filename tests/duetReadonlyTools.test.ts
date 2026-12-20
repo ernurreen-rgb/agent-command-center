@@ -45,7 +45,7 @@ import {
 import { missionWorktreeLocation } from '../electron/orchestrator/worktreeLocation';
 import { appendLocalAudit, isUnlinkedRegular } from '../electron/orchestrator/localAudit';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
-import { DotsBridgeServer } from '../electron/orchestrator/dotsBridge';
+import { DotsBridgeServer, type DotsBridgeCallbacks } from '../electron/orchestrator/dotsBridge';
 import { DEFAULT_DUET_SYSTEM_PROMPT } from '../electron/orchestrator/cloudPrompts';
 import { isLegacyDefaultPrompt, LEGACY_DEFAULT_PROMPT_SHA256 } from '../electron/orchestrator/cloudMcp';
 import { READONLY_PROJECT_TOOLS, getCloudControlToolDefs } from '../electron/orchestrator/remoteControl';
@@ -1480,6 +1480,80 @@ describe('PR 4 consent and disclosure regressions', () => {
     expect(env.content).toContain('PUBLIC_NAME=visible');
     expect(env.content).not.toMatch(/sample-private|trailing words/);
     expect((await searchProject(root, {query:'sample-private'})).count).toBe(0);
+  });
+  it('classifies compact and multiline JSON by value and role before paging or searching', async () => {
+    const rows = [
+      '{',
+      '  "env": [{"name":"APP_PASSWORD","value":"fixture-hidden-a"},',
+      '          {"key":"SERVICE_TOKEN","value":{"nested":"fixture-hidden-b"}},',
+      '          {"name":"PUBLIC_LABEL","value":"visible-sibling"}],',
+      '  "items":[{"kind":"Secret","stringData":{"note":"fixture-hidden-c"},',
+      '            "binaryData":{"other":"fixture-hidden-d"},"label":"visible-manifest"}],',
+      '  "headers":{"Authorization":"fixture-hidden-e","label":"visible-header"},',
+      '  "APP_\\u0054OKEN":"fixture-hidden-f",',
+      '  "list":["APP_PASSWORD=fixture-hidden-g","PUBLIC_LABEL=visible-end"]',
+      '}',
+    ];
+    put('settings.JSON', rows.join('\r\n'));
+    const path = 'settings.JSON';
+    const whole = await readProjectFile(root, { path });
+    expect(whole.content).not.toContain('fixture-hidden');
+    expect(whole.content).toContain('[REDACTED]');
+    expect(whole.lines_returned).toBe(rows.length);
+    expect((await readProjectFile(root, { path, start_line: 3, max_lines: 1 })).content).not.toContain('fixture-hidden');
+    expect((await searchProject(root, { query: 'fixture-hidden' })).matches).toEqual([]);
+    for (const [line, term] of [[4, 'visible-sibling'], [6, 'visible-manifest'], [7, 'visible-header'], [9, 'visible-end']] as const) {
+      expect(whole.content.split('\n')[line - 1]).toContain(term);
+      expect((await searchProject(root, { query: term })).matches).toMatchObject([{ path, line }]);
+    }
+  });
+  it('withholds malformed JSON even if the YAML parser would accept it', async () => {
+    const path = 'example.json';
+    put(path, '{\n"label": "ordinary-fixture",\n}');
+    expect((await readProjectFile(root, {path})).content).toBe('[OMITTED]');
+    expect((await readProjectFile(root, {path, start_line: 2})).content).toBe('[OMITTED]');
+    expect((await searchProject(root, {query:'ordinary-fixture'})).count).toBe(0);
+  });
+  it('records the final HTTP 401 separately from a successful tool result at /mcp/duet', async () => {
+    const app = path.join(temp, 'local'), drive = path.join(temp, 'synthetic-drive');
+    const engine = new OrchestratorEngine(app, process.cwd(), {onNotify(){}, onSnapshotChanged(){}, onStreamEvent(){}});
+    const bridge = (engine as unknown as {dotsBridge: DotsBridgeServer}).dotsBridge;
+    try {
+      engine.updateSettings({projectPath:dir, driveSync:{...engine.getSnapshot().settings.driveSync, enabled:true, rootPath:drive}});
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
+      const mission = engine.createMission({projectPath:dir,workspaceMode:'direct'});
+      const port = await bridge.startServer(0), fixtureKey = bridge.generateDuetApiKey();
+      const callbacks = (bridge as unknown as {callbacks:DotsBridgeCallbacks}).callbacks;
+      const original = callbacks.onCloudControl!;
+      // Rotate only after the genuine engine completed and journaled its read. The real
+      // HTTP handler (not a mock response) must now reject the otherwise successful result.
+      vi.spyOn(callbacks,'onCloudControl').mockImplementationOnce(async request => {
+        const result = await original(request);
+        expect(result).toMatchObject({ok:true, content:'synthetic-withheld-content'});
+        engine.revokeDuetApiKey();
+        return result;
+      });
+      put('note.txt','synthetic-withheld-content');
+      const res = await fetch('http://127.0.0.1:'+port+'/mcp/duet', {method:'POST',
+        headers:{'Content-Type':'application/json', Authorization:'Bearer '+fixtureKey, Connection:'close'},
+        body:JSON.stringify({jsonrpc:'2.0',id:'synthetic-caller-id',method:'tools/call',
+          params:{name:'read_project_file',arguments:{path:'note.txt',mission_id:mission.id}}})});
+      const body = await res.text();
+      expect(res.status).toBe(401);
+      expect(JSON.parse(body)).toEqual({error:'unauthorized'});
+      const shared = fs.readFileSync(path.join(drive,'remote-log',new Date().toISOString().slice(0,7)+'.md'),'utf8');
+      const log = fs.readFileSync(path.join(drive,'logs',mission.id,'duet-audit.jsonl'),'utf8');
+      const rows = log.trim().split('\n').map(line=>JSON.parse(line));
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatchObject({phase:'tool',ok:true,outcome:'ok',request_id:expect.any(String)});
+      expect(rows[1]).toEqual({phase:'delivery',ok:false,outcome:'unauthorized',http_status:401,
+        at:expect.any(String),mission_id:mission.id,request_id:rows[0].request_id,result_bytes:Buffer.byteLength(body)});
+      expect(shared).toContain(JSON.stringify(rows[1]));
+      for (const hidden of [fixtureKey,dir,'synthetic-caller-id','synthetic-withheld-content']) {
+        expect(log).not.toContain(hidden);
+        expect(shared).not.toContain(hidden);
+      }
+    } finally { await engine.shutdown(); }
   });
   it('2: masks the complete authorization value before assignment redaction and suppresses ambiguous Git prose', async () => {
     for (const line of ['note Authorization: Basic synthetic words', 'Proxy-Authorization=Bearer synthetic words']) {

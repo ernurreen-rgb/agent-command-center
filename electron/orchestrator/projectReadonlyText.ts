@@ -20,12 +20,18 @@ export function hasLongRun(s: string, max = MAX_RUN) {
   return false;
 }
 export function publicText(raw: string, clean: Clean = redactSecrets): string {
+  return cleanRecord(raw, clean, false);
+}
+function cleanRecord(raw: string, clean: Clean, classifiedJson: boolean): string {
   if (hasLongRun(raw)) return '[OMITTED]';
   // Ordinary source (including '/mcp/duet', URL-like literals and slashes) is not a host path.
   // The engine additionally removes known exact private roots, not arbitrary route-shaped text.
   // Every record (file lines, matches, paths, Git log subjects/decorations and status lines)
   // also loses credential-field values and URL userinfo that the shared patterns do not know.
-  return clean(redactAssignments(redactUriCredentials(redactAuthorization(stripVTControlCharacters(raw))))).replace(
+  const record = stripVTControlCharacters(raw);
+  // Parsed JSON header values and strings are already masked to their exact ranges.
+  // The prose header's end-of-line rule would discard public siblings on the same line.
+  return clean(redactAssignments(redactUriCredentials(redactAuthorization(record, classifiedJson)))).replace(
     /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
     ''
   );
@@ -34,9 +40,14 @@ export function publicText(raw: string, clean: Clean = redactSecrets): string {
 // An authorization scheme is not the whole header value. Consume the entire record when its
 // boundary is not structurally known, before a generic assignment scanner can split it.
 const authHeader = /\b(?:proxy[-_])?authorization["']?[ \t]*[:=][ \t]*/i;
-function redactAuthorization(s: string): string {
-  const header = authHeader.exec(s);
-  return header ? s.slice(0, header.index + header[0].length) + '[REDACTED]' : s;
+const authHeaders = new RegExp(authHeader, 'gi');
+function redactAuthorization(s: string, classifiedJson = false): string {
+  for (const header of s.matchAll(authHeaders)) {
+    const end = header.index! + header[0].length;
+    if (classifiedJson && s.startsWith('[REDACTED]', end)) continue;
+    return s.slice(0, end) + '[REDACTED]';
+  }
+  return s;
 }
 /** Git subjects/decorations are prose, not config syntax. Never infer the end of an ambiguous
  * credential expression. Preserve the trusted object ID so the commit remains identifiable. */
@@ -174,9 +185,11 @@ export const redactUriCredentials = (s: string) =>
       return scheme + host + pathname + (params ? '?' + params.join('&') : '');
   });
 
-/** Mask YAML values by source range, retaining physical line numbers for reads and searches. */
-function maskYaml(text: string): string | undefined {
+/** Mask YAML and JSON values by source range, retaining physical line numbers for reads and searches. */
+function maskStructured(text: string, json: boolean): string | undefined {
   try {
+    // YAML accepts syntax outside JSON. Reject malformed JSON before looking up source ranges.
+    if (json) JSON.parse(text);
     const ranges: [number, number][] = [];
     for (const doc of parseAllDocuments(text, { prettyErrors: false })) {
       if (doc.errors.length) return undefined;
@@ -250,7 +263,7 @@ function maskYaml(text: string): string | undefined {
     chunks.push(text.slice(end));
     return chunks.join('');
   } catch {
-    return undefined; // No raw fallback for malformed or excessively nested YAML.
+    return undefined; // No raw fallback for malformed or excessively nested structured input.
   }
 }
 export function clipBytes(s: string, cap: number): string {
@@ -318,10 +331,11 @@ function unescaped(s: string, needle: string) {
   }
   return false;
 }
-export function* redactedLines(text: string, clean: Clean, file?: string): Generator<VisibleLine> {
-  if (file && /\.ya?ml$/i.test(file)) {
+export function* redactedLines(text: string, clean: Clean, file?: string, partial = false): Generator<VisibleLine> {
+  const json = !!file && /\.json$/i.test(file);
+  if (json || (file && /\.ya?ml$/i.test(file))) {
     // Parsing runs synchronously in the Electron main process. Bound the input and fail closed.
-    const masked = text.length <= 2 * 1024 * 1024 ? maskYaml(text) : undefined;
+    const masked = !partial && text.length <= 2 * 1024 * 1024 ? maskStructured(text, json) : undefined;
     if (masked === undefined) {
       for (const _ of rawLines(text)) yield { ...marker('[OMITTED]'), tooLong: true };
       return;
@@ -424,7 +438,7 @@ export function* redactedLines(text: string, clean: Clean, file?: string): Gener
         yield marker('[OMITTED]');
       } else {
         continueOpen();
-        yield { text: publicText(raw, clean), searchable: true };
+        yield { text: cleanRecord(raw, clean, json), searchable: true };
       }
     }
   }

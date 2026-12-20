@@ -137,7 +137,7 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
   let n = 0,
     bytes = 0,
     reason: 'max_lines' | 'max_bytes' | 'scan_limit' | undefined;
-  for (const line of redactedLines(text, clean, rel)) {
+  for (const line of redactedLines(text, clean, rel, partial)) {
     if (++n < start) continue;
     if (out.length === max) {
       reason = 'max_lines';

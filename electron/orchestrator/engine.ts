@@ -51,7 +51,7 @@ import {
 } from './cliDetect';
 import { LocalBridgeServer } from './bridgeServer';
 import { inspectMissionContext } from './contextInspector';
-import { DotsBridgeServer, projectNameFromPath, type CloudBridgeAgent } from './dotsBridge';
+import { DotsBridgeServer, projectNameFromPath, type CloudBridgeAgent, type ReadonlyHttpRequest } from './dotsBridge';
 import { runCliAgent, type RunAgentResult } from './runners';
 import {
   createMissionWorktree,
@@ -263,8 +263,8 @@ export class OrchestratorEngine {
           reuseSession: true,
         });
       },
-      onCloudControl: ({ sourceAgent, duetCredential, name, args, credentialValid }) =>
-        this.handleCloudControl(sourceAgent, name, args, duetCredential, credentialValid),
+      onCloudControl: ({ sourceAgent, duetCredential, name, args, readonlyHttp }) =>
+        this.handleCloudControl(sourceAgent, name, args, duetCredential, readonlyHttp),
       onSendReport: async ({ sourceAgent, ...payload }) => {
         const cloudAuthor: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
         let mission = this.store.getMissions().find((m) => !m.archived);
@@ -675,7 +675,7 @@ export class OrchestratorEngine {
     name: string,
     raw: Record<string, unknown>,
     credential: boolean,
-    credentialValid?: () => boolean
+    readonlyHttp?: ReadonlyHttpRequest
   ) {
     const at = Date.now();
     const missions = this.store.getMissions(), policy = this.readonlyPolicyVersion;
@@ -693,7 +693,7 @@ export class OrchestratorEngine {
       paused: true,
       error: 'Remote tasks are paused in Agent Command Center (kill switch is on).',
     };
-    const staleResult = () => paused() ? pauseResult : this.isShutdown || policy !== this.readonlyPolicyVersion || (credential && credentialValid && !credentialValid())
+    const staleResult = () => paused() ? pauseResult : this.isShutdown || policy !== this.readonlyPolicyVersion || (credential && readonlyHttp && !readonlyHttp.credentialValid())
       ? { ok: false, error: 'Project sharing changed before delivery.' } : undefined;
     const guard = () => { if (staleResult()) throw new Error('Sharing changed.'); };
     let localReason: string | undefined;
@@ -764,8 +764,20 @@ export class OrchestratorEngine {
       args: auditArgs(args, clean, mission?.id, root?.label),
       duration_ms: Date.now() - at,
     };
+    if (readonlyHttp) {
+      // The server-issued ID correlates a terminal transport denial without copying arguments,
+      // the client RPC ID, the candidate body, or tool diagnostic metadata.
+      const { request_id, mission_id } = base;
+      readonlyHttp.auditUnauthorized = async result_bytes => {
+        const record = { phase: 'delivery', at: new Date().toISOString(), request_id, mission_id,
+          ok: false, outcome: 'unauthorized', http_status: 401, result_bytes } as const;
+        try { await writeReadonlyAudit(record, this.driveSync, auditLogs(), this.readonlyAuditDir); }
+        catch { await writeReadonlyAudit(record, null, null, this.readonlyAuditDir); }
+      };
+    }
     const rec = (r: Record<string, unknown>) => ({
       ...base,
+      phase: 'tool' as const,
       ok: r.ok === true,
       outcome: r.audit_failed
         ? 'audit_failed'
@@ -818,13 +830,13 @@ export class OrchestratorEngine {
     name: string,
     args: Record<string, unknown>,
     duetCredential: boolean,
-    credentialValid?: () => boolean
+    readonlyHttp?: ReadonlyHttpRequest
   ): Promise<unknown> {
     const source: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
     const str = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : String(v));
 
     if (PAUSE_GATED_READONLY_TOOLS.has(name)) {
-      const read = this.handleProjectReadonly(sourceAgent, name, args, duetCredential, credentialValid);
+      const read = this.handleProjectReadonly(sourceAgent, name, args, duetCredential, readonlyHttp);
       this.pendingProjectReads.add(read);
       try { return await read; } finally { this.pendingProjectReads.delete(read); }
     }
