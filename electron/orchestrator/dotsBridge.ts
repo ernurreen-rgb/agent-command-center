@@ -690,6 +690,7 @@ export class DotsBridgeServer {
   private lastActivityAt?: string;
   private duetLastActivityAt?: string;
   private manualTunnelStop = false;
+  private tunnelRequested = false;
   private isShuttingDown = false;
   private tunnelStarting = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -833,23 +834,33 @@ export class DotsBridgeServer {
   async applySettings(next: DotsBridgeSettings): Promise<void> {
     const portChanged = next.port !== this.settings.port;
     const wasEnabled = this.settings.enabled;
+    const wasAutoStart = Boolean(this.settings.autoStartTunnel);
     const wasWaiting = this.waitingForStaticTunnel();
     const routeChanged = next.publicUrl?.trim() !== this.settings.publicUrl?.trim() ||
       normalizeNgrokDomain(next.ngrokDomain) !== normalizeNgrokDomain(this.settings.ngrokDomain);
     this.settings = { ...next };
     if (wasWaiting !== this.waitingForStaticTunnel()) this.clearTransientGrants();
-    if (routeChanged || !next.enabled) {
+    const retryPolicyChanged = Boolean(next.autoStartTunnel) !== wasAutoStart;
+    if (routeChanged || portChanged || retryPolicyChanged || !next.enabled) {
       this.tunnelConfigEpoch++;
-      if (this.tunnelProc || this.tunnelUrl) this.stopTunnel(false);
+      this.tunnelRequested = false;
+      this.reconnectAttempts = 0;
+      this.lastPreferredProvider = undefined;
+      this.clearReconnectTimer();
     }
-    this.recordBridgeAddress();
 
-    if (!this.settings.enabled) {
-      this.stopTunnel();
+    if (!next.enabled) {
+      // Stop accepting requests before dropping the tunnel. An offline listener
+      // does not establish a new loopback address.
       this.stopServer();
+      this.stopTunnel(false);
+      this.recordBridgeAddress(routeChanged);
       this.callbacks.onStatusChanged();
       return;
     }
+
+    if (routeChanged || portChanged || (retryPolicyChanged && this.tunnelStarting)) this.stopTunnel(false);
+    this.recordBridgeAddress();
 
     if (!wasEnabled || portChanged || !this.server) {
       this.stopServer();
@@ -907,8 +918,7 @@ export class DotsBridgeServer {
       }
       this.server = null;
       this.runningPort = 0;
-      this.addressEpoch++;
-      if (this.consentPending) this.consentPending.cancelled = true;
+      this.clearTransientGrants();
     }
   }
 
@@ -932,70 +942,54 @@ export class DotsBridgeServer {
     }
   }
 
+  private canRecoverTunnel(epoch = this.tunnelConfigEpoch): boolean {
+    return epoch === this.tunnelConfigEpoch && !this.isShuttingDown && !this.manualTunnelStop &&
+      this.settings.enabled && (this.settings.autoStartTunnel || this.tunnelRequested) &&
+      !this.settings.publicUrl?.trim();
+  }
+
   private scheduleTunnelReconnect(): void {
-    if (
-      this.isShuttingDown ||
-      this.manualTunnelStop ||
-      this.tunnelStarting ||
-      !this.settings.enabled ||
-      !this.settings.autoStartTunnel ||
-      Boolean(this.settings.publicUrl?.trim())
-    ) {
-      return;
-    }
-    if (this.reconnectTimer) return;
+    const epoch = this.tunnelConfigEpoch;
+    if (!this.canRecoverTunnel(epoch) || this.tunnelStarting || this.tunnelUrl || this.reconnectTimer) return;
     const delays = [5_000, 10_000, 20_000, 30_000];
-    const delayMs = delays[Math.min(this.reconnectAttempts, delays.length - 1)];
-    this.reconnectAttempts += 1;
+    const delayMs = delays[this.reconnectAttempts];
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, delays.length - 1);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (
-        this.isShuttingDown ||
-        this.manualTunnelStop ||
-        !this.settings.enabled ||
-        !this.settings.autoStartTunnel ||
-        this.tunnelUrl
-      ) {
-        return;
-      }
-      void this.startTunnel(this.lastPreferredProvider);
+      if (this.canRecoverTunnel(epoch) && !this.tunnelUrl) void this.startTunnel(this.lastPreferredProvider);
     }, delayMs);
+    this.reconnectTimer.unref();
     this.callbacks.onStatusChanged();
   }
 
-  /** Called on OS wake-from-sleep: verifies active tunnel and restarts if dropped. */
+  /** Called on OS wake-from-sleep: verifies the same tunnel or starts a guarded retry. */
   handleSystemResume(): void {
-    if (
-      this.isShuttingDown ||
-      this.manualTunnelStop ||
-      !this.settings.enabled ||
-      !this.settings.autoStartTunnel ||
-      Boolean(this.settings.publicUrl?.trim())
-    ) {
-      return;
-    }
+    const epoch = this.tunnelConfigEpoch;
+    if (!this.canRecoverTunnel(epoch) || this.tunnelStarting) return;
     this.clearReconnectTimer();
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
-      if (this.isShuttingDown || this.manualTunnelStop || !this.settings.enabled) return;
-      // SSH sockets go stale across OS sleep; check ngrok 4040 API or restart cleanly
-      if (!this.tunnelProc || this.tunnelProc.exitCode !== null || this.tunnelProvider === 'ssh') {
+      if (!this.canRecoverTunnel(epoch)) return;
+      const proc = this.tunnelProc;
+      // SSH sockets go stale across sleep; ngrok health needs our active URL.
+      if (!proc || proc.exitCode !== null || this.tunnelProvider === 'ssh') {
         await this.startTunnel(this.lastPreferredProvider);
         return;
       }
       if (this.tunnelProvider === 'ngrok') {
         try {
-          const resp = await fetch('http://127.0.0.1:4040/api/tunnels');
+          const resp = await fetch('http://127.0.0.1:4040/api/tunnels', {signal: AbortSignal.timeout(1500)});
           if (resp.ok) {
             const data = (await resp.json()) as { tunnels?: Array<{ public_url?: string }> };
-            if (data.tunnels && data.tunnels.length > 0) return;
+            if (this.tunnelUrl && data.tunnels?.some(t => t.public_url?.replace(/\/+$/, '') === this.tunnelUrl)) return;
           }
         } catch {
           // ngrok API down after sleep -> restart
         }
-        await this.startTunnel('ngrok');
+        if (this.canRecoverTunnel(epoch) && this.tunnelProc === proc) await this.startTunnel('ngrok');
       }
     }, 4_000);
+    this.reconnectTimer.unref();
   }
 
   private configuredBase(): string {
@@ -1016,8 +1010,7 @@ export class DotsBridgeServer {
   // An explicitly configured static tunnel has an identity even while its transport
   // is down. Never infer this identity from a request, forwarding header, or old grant.
   private pendingStaticBase(): string {
-    if (this.tunnelUrl || this.settings.publicUrl?.trim() || this.manualTunnelStop ||
-        !this.settings.enabled || !this.settings.autoStartTunnel) return '';
+    if (this.tunnelUrl || this.settings.publicUrl?.trim() || this.manualTunnelStop) return '';
     const domain = normalizeNgrokDomain(this.settings.ngrokDomain);
     return domain && /^[a-z0-9.-]+$/.test(domain) ? 'https://' + domain : '';
   }
@@ -1044,9 +1037,9 @@ export class DotsBridgeServer {
       this.resourceMatches(t.resource, '/mcp/duet'));
   }
 
-  private recordBridgeAddress(): void {
-    if (!this.runningPort || this.isShuttingDown) return;
-    const address = this.pendingStaticBase() || this.getEffectivePublicUrl();
+  private recordBridgeAddress(checkOfflineConfig = false): void {
+    if (this.isShuttingDown || (!this.runningPort && !checkOfflineConfig)) return;
+    const address = (this.pendingStaticBase() || this.getEffectivePublicUrl()) || undefined;
     if (this.state.bridgeAddress === address) return;
     if (this.state.bridgeAddress) {
       // Persist revocation so reverting the URL won't restore previous grants.
@@ -1194,13 +1187,23 @@ export class DotsBridgeServer {
   async startTunnel(
     preferred?: 'ngrok' | 'cloudflared' | 'ssh'
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
+    if (this.tunnelStarting || this.isShuttingDown || !this.settings.enabled) {
+      return {ok:false, error:'Tunnel is already starting or the bridge is disabled.'};
+    }
+    const epoch = this.tunnelConfigEpoch;
     this.clearReconnectTimer();
     this.manualTunnelStop = false;
+    this.tunnelRequested = true;
+    this.lastPreferredProvider = preferred;
     this.tunnelStarting = true;
+    let result: { ok: boolean; publicUrl?: string; error?: string } | undefined;
     try {
-      return await this.startTunnelInternal(preferred);
+      result = await this.startTunnelInternal(preferred);
+      return result;
     } finally {
       this.tunnelStarting = false;
+      if (result?.ok && epoch === this.tunnelConfigEpoch) this.reconnectAttempts = 0;
+      else if (result?.ok === false && this.canRecoverTunnel(epoch)) this.scheduleTunnelReconnect();
     }
   }
 
@@ -1217,14 +1220,14 @@ export class DotsBridgeServer {
     this.stopTunnel(false);
     this.tunnelError = undefined;
 
+    const cleanDomain = normalizeNgrokDomain(this.settings.ngrokDomain);
+    const staticOnly = Boolean(cleanDomain) && (preferred === undefined || preferred === 'ngrok');
     const ngrokExe = findTunnelExecutable('ngrok');
-    const cfExe = findTunnelExecutable('cloudflared');
-    const sshExe = findTunnelExecutable('ssh');
-    const ngrokReady = Boolean(
-      ngrokExe && (hasNgrokAuthtoken() || Boolean(normalizeNgrokDomain(this.settings.ngrokDomain)))
-    );
+    const cfExe = staticOnly ? null : findTunnelExecutable('cloudflared');
+    const sshExe = staticOnly ? null : findTunnelExecutable('ssh');
+    const ngrokReady = Boolean(ngrokExe && (cleanDomain || hasNgrokAuthtoken()));
     const choice: 'ngrok' | 'cloudflared' | 'ssh' | null =
-      preferred === 'ssh'
+      staticOnly ? (ngrokExe ? 'ngrok' : null) : preferred === 'ssh'
         ? sshExe
           ? 'ssh'
           : cfExe
@@ -1259,14 +1262,14 @@ export class DotsBridgeServer {
                     : null;
 
     if (!choice) {
-      this.tunnelError = 'Не найден ngrok, ssh или cloudflared. Установи ngrok или вставь свой HTTPS URL.';
+      this.tunnelError = staticOnly ? 'Для заданного домена нужен ngrok. Другой туннель не запускается.' :
+        'Не найден ngrok, ssh или cloudflared. Установи ngrok или вставь свой HTTPS URL.';
       this.callbacks.onStatusChanged();
       return { ok: false, error: this.tunnelError };
     }
 
     if (choice === 'ngrok' && ngrokExe) {
       const args = ['http', `127.0.0.1:${this.runningPort}`, '--log=stdout'];
-      const cleanDomain = normalizeNgrokDomain(this.settings.ngrokDomain);
       if (cleanDomain) {
         args.push(`--domain=${cleanDomain}`);
       }
@@ -1283,21 +1286,23 @@ export class DotsBridgeServer {
       proc.stderr?.on('data', (d) => {
         stderrBuf += d.toString('utf8');
       });
-      proc.on('exit', () => {
+      const onStopped = () => {
         if (this.tunnelProc === proc) {
           this.tunnelProc = null;
           this.setTunnelUrl('');
           this.callbacks.onStatusChanged();
           this.scheduleTunnelReconnect();
         }
-      });
+      };
+      proc.once('exit', onStopped);
+      proc.once('error', onStopped);
 
       const deadline = Date.now() + 14_000;
       while (Date.now() < deadline) {
         if (cancelled()) return stopped;
-        if (proc.exitCode !== null) break;
+        if (this.tunnelProc !== proc || proc.exitCode !== null) break;
         try {
-          const resp = await fetch('http://127.0.0.1:4040/api/tunnels');
+          const resp = await fetch('http://127.0.0.1:4040/api/tunnels', {signal: AbortSignal.timeout(1500)});
           if (resp.ok) {
             const data = (await resp.json()) as {
               tunnels?: Array<{ public_url?: string; proto?: string }>;
@@ -1308,7 +1313,6 @@ export class DotsBridgeServer {
             if (httpsTunnel?.public_url && this.tunnelProc === proc) {
               this.setTunnelUrl(httpsTunnel.public_url);
               this.tunnelError = undefined;
-              this.reconnectAttempts = 0;
               this.lastPreferredProvider = 'ngrok';
               this.callbacks.onStatusChanged();
               return { ok: true, publicUrl: this.tunnelUrl };
@@ -1325,7 +1329,7 @@ export class DotsBridgeServer {
         ? 'Нужен бесплатный authtoken ngrok (dashboard.ngrok.com) — вставь его ниже.'
         : stderrBuf.trim().slice(0, 220) || 'Не удалось поднять туннель ngrok.';
       this.stopTunnel(false);
-      if (!preferred && cfExe) {
+      if (!staticOnly && !preferred && cfExe) {
         return this.startTunnelInternal('cloudflared');
       }
       this.tunnelError = hint;
@@ -1350,24 +1354,25 @@ export class DotsBridgeServer {
       };
       proc.stdout?.on('data', onOut);
       proc.stderr?.on('data', onOut);
-      proc.on('exit', () => {
+      const onStopped = () => {
         if (this.tunnelProc === proc) {
           this.tunnelProc = null;
           this.setTunnelUrl('');
           this.callbacks.onStatusChanged();
           this.scheduleTunnelReconnect();
         }
-      });
+      };
+      proc.once('exit', onStopped);
+      proc.once('error', onStopped);
 
       const deadline = Date.now() + 22_000;
-      while (!cancelled() && Date.now() < deadline && !foundUrl && proc.exitCode === null) {
+      while (!cancelled() && Date.now() < deadline && !foundUrl && this.tunnelProc === proc && proc.exitCode === null) {
         await new Promise((r) => setTimeout(r, 300));
       }
       if (cancelled()) return stopped;
       if (foundUrl && this.tunnelProc === proc) {
         this.setTunnelUrl(foundUrl);
         this.tunnelError = undefined;
-        this.reconnectAttempts = 0;
         this.lastPreferredProvider = 'cloudflared';
         this.callbacks.onStatusChanged();
         return { ok: true, publicUrl: this.tunnelUrl };
@@ -1426,24 +1431,25 @@ export class DotsBridgeServer {
       };
       proc.stdout?.on('data', onOut);
       proc.stderr?.on('data', onOut);
-      proc.on('exit', () => {
+      const onStopped = () => {
         if (this.tunnelProc === proc) {
           this.tunnelProc = null;
           this.setTunnelUrl('');
           this.callbacks.onStatusChanged();
           this.scheduleTunnelReconnect();
         }
-      });
+      };
+      proc.once('exit', onStopped);
+      proc.once('error', onStopped);
 
       const deadline = Date.now() + 18_000;
-      while (!cancelled() && Date.now() < deadline && !foundUrl && proc.exitCode === null) {
+      while (!cancelled() && Date.now() < deadline && !foundUrl && this.tunnelProc === proc && proc.exitCode === null) {
         await new Promise((r) => setTimeout(r, 250));
       }
       if (cancelled()) return stopped;
       if (foundUrl && this.tunnelProc === proc) {
         this.setTunnelUrl(foundUrl);
         this.tunnelError = undefined;
-        this.reconnectAttempts = 0;
         this.lastPreferredProvider = 'ssh';
         this.callbacks.onStatusChanged();
         return { ok: true, publicUrl: this.tunnelUrl };
@@ -1464,6 +1470,8 @@ export class DotsBridgeServer {
     this.clearReconnectTimer();
     if (byUser) {
       this.tunnelConfigEpoch++;
+      this.tunnelRequested = false;
+      this.reconnectAttempts = 0;
       this.manualTunnelStop = true;
     }
     if (this.tunnelProc && this.tunnelProc.exitCode === null) {
@@ -1519,7 +1527,7 @@ export class DotsBridgeServer {
       if (pending?.agent === other && !pending.cancelled) keep.add(pending.clientId);
       this.state.clients = this.state.clients.filter(c => keep.has(c.clientId));
       this.state.subscriptions = this.state.subscriptions.filter(s =>
-        (s.agent ?? 'dots') === other && (s.worker ? this.acceptsWorker(s.worker) : this.liveCallback(s.binding, other)));
+        (s.agent ?? 'dots') === other && (s.worker ? this.retainsWorkerLease(s.worker) : this.liveCallback(s.binding, other)));
       if (scope === 'duet') delete this.state.duetApiKey;
     }
     this.saveState();
@@ -1567,7 +1575,13 @@ export class DotsBridgeServer {
   }
 
   acceptsWorker(worker: string): boolean {
-    return !!this.server && !this.isShuttingDown && this.settings.enabled && this.settings.requireOAuth &&
+    return !!this.server && this.settings.enabled && !this.waitingForStaticTunnel() && this.retainsWorkerLease(worker);
+  }
+
+  /** A suspended static route may retain a lease, but it is never an authenticated transport. */
+  retainsWorkerLease(worker: string): boolean {
+    return !this.isShuttingDown && this.settings.requireOAuth &&
+      (this.waitingForStaticTunnel() || (!!this.server && this.settings.enabled)) &&
       this.state.tokens.some(t => this.workerGrant(t) && this.fingerprint(t) === worker);
   }
 

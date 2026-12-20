@@ -25,7 +25,7 @@ export class StandaloneQueue {
     const s = m.standalone!, cfg = this.store.getSettings();
     return !this.store.spentWorker(s.worker) && !this.closing() && cfg.remoteControl?.paused === false && cfg.agents.dots.enabled &&
       cfg.projectPath === m.projectPath && Date.now() < s.deadline &&
-      this.bridge.validOwner(s.owner) && this.bridge.acceptsWorker(s.worker);
+      this.bridge.validOwner(s.owner) && this.bridge.retainsWorkerLease(s.worker);
   }
 
   private save(m: Mission) {
