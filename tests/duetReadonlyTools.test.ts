@@ -2191,6 +2191,38 @@ describe('Windows compatibility without accessing a real Windows host', () => {
 
 describe('PR 4 logical boundaries and complete search reporting', () => {
   it.each([
+    ['mapping separator on a joined line', 'catalog.py', [
+      "options = {           \"api_token\" \\", " : \"sample-placeholder\",", " \"label\": \"public-end\"}"]],
+    ['explicitly joined key fragments', 'catalog.py', [
+      "options = {           \"api_\" \\", " \"token\": \"sample-placeholder\",", " \"label\": \"public-end\"}"]],
+    ['key with a multiline fragment', 'catalog.py', [
+      "options = {           \"api_\" \"\"\"", "token\"\"\": \"sample-placeholder\",", " \"label\": \"public-end\"}"]],
+    ['keyword after integer division', 'catalog.py', [
+      "configure(18 // 2,", "    key=\"sample-placeholder\"", "        \"sample-placeholder\",", "    label=\"public-end\")"]],
+    ['public neighbour after a literal slice', 'catalog.py', [
+      "configure(items[\"key\":],", "    label=\"public-end\")"]],
+    ['keyword after a literal slice', 'catalog.py', [
+      "configure(items[\"key\":],", "    key=\"sample-placeholder\"", "        \"sample-placeholder\",", "    label=\"public-end\")"]],
+    ['grouped subscript key', 'catalog.py', [
+      "options[(\"\\u0061pi_\" \"token\")] = \"sample-placeholder\"", "options[(\"lab\" \"el\")] = \"public-end\""]],
+    ['grouped mapping key', 'catalog.py', [
+      "options = {((\"api_\" \"token\")): \"sample-placeholder\",", "  (\"lab\" \"el\"): \"public-end\"}"]],
+    ['grouped key across records', 'catalog.py', [
+      "options = {(", "  \"api_\" \"token\"", "): \"sample-placeholder\",", " (\"label\"): \"public-end\"}"]],
+    ['INI continuation indentation form feed', 'catalog.ini', [
+      "[credentials]", "note = title", "\f[display]", "\fsample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
+    ['INI continuation indentation vertical tab', 'catalog.ini', [
+      "[credentials]", "note = title", "\u000b[display]", "\u000bsample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
+    ['INI continuation indentation NBSP', 'catalog.ini', [
+      "[credentials]", "note = title", "\u00a0[display]", "\u00a0sample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
+    ['INI continuation indentation NEL', 'catalog.ini', [
+      "[credentials]", "note = title", "\u0085[display]", "\u0085sample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
+    ['continued ENV instruction', 'Dockerfile', [
+      "ENV \\", "  APP_TOKEN sample-placeholder", "ENV LABEL=public-end"]],
+    ['continued legacy ENV key', 'Dockerfile', [
+      "ENV APP_TOKEN\\", " sample-placeholder", "ENV LABEL=public-end"]],
+    ['continued modern ENV value', 'Dockerfile', [
+      "ENV APP_TOKEN=example # note \\", "# documentation", " sample-placeholder", "ENV LABEL=public-end"]],
     ['an INI private section', 'catalog.ini', ['[credentials]', 'entry = heading',
       '  [public]', '  sample-placeholder', 'another = sample-placeholder', '[labels]', 'label = public-end']],
     ['an INI private option after a public section', 'catalog.cfg', ['[labels]', 'key_password: heading',
@@ -2227,6 +2259,11 @@ describe('PR 4 logical boundaries and complete search reporting', () => {
     expect((await searchProject(root,{glob:file,query:'sample-placeholder'})).matches).toEqual([]);
     expect((await searchProject(root,{glob:file,query:'public-end'})).matches)
       .toMatchObject([{path:file,line:rows.findIndex(row => row.includes('public-end'))+1}]);
+    // Equality under substitution catches even a short prefix of a withheld value.
+    if (rows.some(row=>row.includes('sample-placeholder'))) {
+      put(file,rows.join('\r\n').replaceAll('sample-placeholder','OTHER_TEST_VALUE'));
+      expect((await readProjectFile(root,{path:file})).content.split('\n')).toEqual(lines);
+    }
   });
 
   it.each(['directory','long line','withheld record','partially public record'] as const)(
@@ -2273,6 +2310,23 @@ describe('PR 4 logical boundaries and complete search reporting', () => {
       }
     } finally {spy.mockRestore();clearInterval(timer);}
   },30_000);
+
+  it('applies worker privacy rules to decoded YAML scalars before reads, paging and search',async()=>{
+    const file='catalog.yml', worker={file:path.resolve('dist-electron/bridge/readonlyJson.cjs'),
+      privacy:()=>({values:['SAMPLE VALUE'],paths:['/sample/catalog']})};
+    put(file,['label: >-', '  SAMPLE', '  VALUE', 'directory: "/sample/\\u0063atalog"', 'title: public-end'].join('\n'));
+    const page=await readProjectFile(root,{path:file},redactSecrets,()=>{},worker);
+    expect(page.content).toContain('public-end');
+    expect(page.content).not.toMatch(/SAMPLE|VALUE|sample|0063/);
+    const lines=page.content.split('\n');
+    expect(lines).toHaveLength(5);
+    for (let i=0;i<lines.length;i++)
+      expect((await readProjectFile(root,{path:file,start_line:i+1,max_lines:1},redactSecrets,()=>{},worker)).content).toBe(lines[i]);
+    for (const query of ['SAMPLE','VALUE','0063'])
+      expect((await searchProject(root,{glob:file,query},redactSecrets,()=>{},worker)).count).toBe(0);
+    expect((await searchProject(root,{glob:file,query:'public-end'},redactSecrets,()=>{},worker)).matches)
+      .toMatchObject([{path:file,line:5}]);
+  });
 
   it('never falls back to synchronous YAML on worker failure or policy change',async()=>{
     const file='table.yml';

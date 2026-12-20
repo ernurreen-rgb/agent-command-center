@@ -108,7 +108,8 @@ function quoteEnd(line: string, start: number, delimiter: string, literal = fals
 type PyKind = 'statement' | 'argument' | 'dict';
 type PythonValue = { recoverIndent?: number; indent: number; kind: PyKind; closers: string[]; quote: string; uncertain: boolean };
 type PythonStart = { key: number; rhs: number; kind: PyKind };
-type PyPrefix = { quote: string; closers: string[]; literal?: { name?: string; at: number };
+type PyFrame = { close: string; literalGroup: boolean };
+type PyPrefix = { quote: string; closers: PyFrame[]; keyPosition?: boolean; literal?: { name?: string; at: number };
   subscript?: boolean; uncertain: boolean };
 const privatePythonName = (s: string) => s.toLowerCase() === 'key' || sensitiveKey(s);
 
@@ -153,19 +154,27 @@ function pythonValueStart(line: string, p: PyPrefix, offset: number): PythonStar
     if (/\s/.test(ch)) { i++; continue; }
     if (ch === '\\' && i + 1 === line.length) return;
     if (ch === '"' || ch === "'") {
+      p.keyPosition = false;
       opened = i; p.quote = line.startsWith(ch.repeat(3), i) ? ch.repeat(3) : ch; i += p.quote.length; continue;
     }
-    const literal = p.literal, subscript = p.subscript;
+    const literal = p.literal, subscript = p.subscript, keyPosition = p.keyPosition;
+    const frame = p.closers.at(-1);
+    p.keyPosition = false;
     p.literal = undefined; p.subscript = undefined;
     const privateLiteral = literal && (literal.name === undefined || privatePythonName(literal.name));
-    if (privateLiteral && ch === ':' && line[i+1] !== '=') return {key:literal.at, rhs:i+1, kind:'dict'};
+    // A slice colon leaves the ambient subscript (and enclosing call) open.
+    if (privateLiteral && ch === ':' && line[i+1] !== '=' && (frame?.close === '}' || p.uncertain)) return {key:literal.at, rhs:i+1, kind:'dict'};
     if (OPENERS.includes(ch)) {
+      const literalGroup = ch === '(' && keyPosition === true;
+      if (frame && !literalGroup) frame.literalGroup = false;
+      p.keyPosition = ch === '{' || ch === '[' || literalGroup;
       if (p.closers.length >= 512) p.uncertain = true;
-      else p.closers.push(CLOSERS[OPENERS.indexOf(ch)]);
+      else p.closers.push({close:CLOSERS[OPENERS.indexOf(ch)], literalGroup});
       i++; continue;
     }
     if (CLOSERS.includes(ch)) {
-      if (p.closers.pop() !== ch) p.uncertain = true;
+      if (p.closers.pop()?.close !== ch) p.uncertain = true;
+      else if (ch === ')' && frame?.literalGroup) p.literal = literal;
       if (ch === ']') p.subscript = !!privateLiteral;
       i++; continue;
     }
@@ -179,22 +188,25 @@ function pythonValueStart(line: string, p: PyPrefix, offset: number): PythonStar
         // A prefixed adjacent literal may have different decoding rules. Preserve its
         // classification conservatively instead of silently dropping the earlier fragment.
         p.literal = { at:literal?.at ?? key, name:undefined };
-      }
+      } else if (frame) frame.literalGroup = false;
       sensitive = privatePythonName(word);
       i = j;
-    } else i++;
+    } else {
+      if (frame) frame.literalGroup = false;
+      p.keyPosition = ch === ',' && frame?.close === '}';
+      i++;
+    }
     if (!sensitive) continue;
     j = skip(j);
     const op = line[j];
-    if ((op === '=' && !['=', '>'].includes(line[j+1])) || (op === ':' && line[j+1] !== ':') ||
+    if ((op === '=' && !['=', '>'].includes(line[j+1])) || (op === ':' && line[j+1] !== ':' && (frame?.close !== ']' || p.uncertain)) ||
         (op === '\\' && j+1 === line.length)) {
-      const kind = p.closers.at(-1) === ')' || p.uncertain ? 'argument' : 'statement';
+      const kind = frame?.close === ')' || p.uncertain ? 'argument' : 'statement';
       return {key, rhs:op === '\\' ? j : j+1, kind};
     }
   }
   // A complete standalone literal (or set/list member) is not an indefinitely pending key.
-  if (!p.closers.length && !p.uncertain) { p.literal = undefined; p.subscript = undefined; }
-  else if (p.literal) p.literal.at = 0;
+  if (!p.closers.length && !p.uncertain) { p.literal = undefined; p.subscript = undefined; p.keyPosition = false; }
 }
 // Return the first safe suffix, or undefined if the logical value continues. A dictionary
 // already supplies an outer grouping: a newline alone never ends its value.
@@ -494,6 +506,9 @@ function* pythonRedactedLines(text: string, clean: Clean, file?: string, partial
         value = undefined; prefix.closers = [];
       } else if (line.trim()) value.recoverIndent = undefined;
     }
+    // A saved key may span physical records; its offset never does. Rebase here,
+    // including after unfinished quotes and explicit continuations in the lexer.
+    if (prefix.literal) prefix.literal.at = 0;
     let offset = 0, touched = !!value, prefixText = '', suffixText = '';
     let showMarker = false;
     for (;;) {

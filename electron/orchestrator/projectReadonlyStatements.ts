@@ -11,6 +11,9 @@ const value = (indent: number): Value => ({ stack: [], quote: '', literal:false,
   comment:false, uncertain:false, need:true, grouped:false, colon:false, physical:false, indent });
 const closers: Record<string,string> = { '(':')', '[':']', '{':'}' };
 const spaces = (s: string, i: number) => { while (s[i] === ' ' || s[i] === '\t') i++; return i; };
+// configparser measures Unicode code points before the first non-whitespace character;
+// Python also counts NEL and the ASCII information separators, but not a BOM.
+const iniIndent = (s: string) => /^[\x09-\x0d\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*/.exec(s)![0].length;
 const trivia = (s: string) => /^(?:\s*(?:#|\/\/)|\s*$)/.test(s);
 const independent = (s: string) => /^\s*(?:(?:export|const|val|var|let)\s+)*[A-Za-z_][\w.-]*\s*=(?![=>])/.test(s);
 const sectionName = /^\s*(?:\[\[([^\]\r\n]{1,256})\]\]|\[([^\]\r\n]{1,256})\])[\t ]*(?:[;#].*)?$/;
@@ -42,10 +45,10 @@ function tokenStart(s: string, offset: number, sensitive: (s:string)=>boolean, g
              (directive && j > names.lastIndex)) {
       return { at:m.index, rhs:j, colon:false, special:true, physical:true };
     } else continue;
-    return { at:quoted ? m.index-1 : m.index, rhs:spaces(s,j), colon:false, special:s[j-2] === ':', physical:false };
+    return { at:quoted ? m.index-1 : m.index, rhs:spaces(s,j), separator:ch, colon:false, special:s[j-2] === ':', physical:false };
   }
 }
-function take(s: string, i: number, v: Value, toml:boolean): { end:number; done:boolean; explicit:boolean } {
+function take(s: string, i: number, v: Value, toml:boolean, python=false): { end:number; done:boolean; explicit:boolean } {
   const eol = (done:boolean) => ({end:s.length, done, explicit:false});
   if (v.uncertain) return eol(false);
   if (v.heredoc) {
@@ -73,10 +76,10 @@ function take(s: string, i: number, v: Value, toml:boolean): { end:number; done:
       v.quote = ''; v.need = false; continue;
     }
     const c = s[i];
-    if (c === '#' || s.startsWith('//',i)) break;
-    if (s.startsWith('/*',i)) { v.comment=true; i+=2; continue; }
+    if (c === '#' || (!python && s.startsWith('//',i))) break;
+    if (!python && s.startsWith('/*',i)) { v.comment=true; i+=2; continue; }
     if (/\s/.test(c)) { i++; continue; }
-    if (s.startsWith('<<',i)) {
+    if (!python && s.startsWith('<<',i)) {
       const h = /^<<(-?)[ \t]*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)"|([A-Za-z_]\w*))(?=\s|[;)]|$)/.exec(s.slice(i,i+260));
       if (!h) { v.uncertain=true; return eol(false); }
       v.heredoc=h[2] ?? h[3] ?? h[4]; v.stripTabs=!!h[1]; return eol(false);
@@ -120,7 +123,7 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
     if (!python) return;
     const a=ambient;
     for (let i=0;i<s.length;) {
-      const part=take(s,i,a,false);
+      const part=take(s,i,a,false,true);
       if (!part.explicit) break;
       i=part.end+1;
     }
@@ -128,7 +131,7 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
   return (raw:string):LineMask => {
     const escaped=(raw.includes('\\\"') || raw.includes("\\'")) && containsPrivateName(raw,sensitive);
     const s=escaped ? raw.replace(/\\+/g,(slashes,at)=>/["']/.test(raw[at+slashes.length] ?? '')?'':slashes) : raw;
-    const spans:Mask[]=[], indent=spaces(s,0);
+    const spans:Mask[]=[], indent=ini ? iniIndent(s) : spaces(s,0);
     const result={spans,opaque:escaped};
     let i=0, ambientAt=0, probes=0;
     // Docker legacy ENV has exactly one value: inline '#' and quotes are ordinary
@@ -138,16 +141,22 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
       spans.push({start:0,end:raw.length,marker:false}); return result;
     }
     if (docker) {
+      // A joined ENV may split the key itself; neither its grammatical form nor
+      // the value boundary is known on the first physical line. Withhold the
+      // entire logical instruction, then resume at the next real instruction.
+      if (/^\s*ENV(?=[ \t\\]|$)/i.test(raw) && /\\[ \t]*$/.test(raw)) {
+        dockerContinued = true;
+        spans.push({start:0,end:raw.length,marker:true}); return result;
+      }
       const env = /^\s*ENV[ \t]+([A-Za-z_]\w*)[ \t]+/i.exec(raw);
       if (env && sensitive(env[1])) {
-        dockerContinued = /\\[ \t]*$/.test(raw);
         spans.push({start:env[0].length,end:raw.length,marker:true}); return result;
       }
     }
     // INI continuation indentation belongs to the preceding option, even when the
     // continuation looks exactly like a section header or contains another '='.
     if (ini) {
-      const blank = /^\s*(?:[;#]|$)/.test(s);
+      const blank = s.length === indent || s[indent] === ';' || s[indent] === '#';
       if (iniOption && (blank || indent > iniOption.indent)) {
         if (iniOption.mask) {
           if (active && take(s,0,active,false).done) active=undefined;
@@ -170,7 +179,7 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
     if (active?.colon && !trivia(s) && (independent(s) || /^\s*[,;}\])]/.test(s) ||
         /^\s*(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\s*\(/.test(s))) active=undefined;
     if (sectioned && !active) {
-      const head=sectionName.exec(s);
+      const head=ini ? (s[indent] === '[' && sectionName.exec(s.slice(indent))) : sectionName.exec(s);
       if (head) {
         // Only a simple, positively public name may end a sensitive section.
         if (ini && section && !iniOption && indent > sectionIndent) {
@@ -197,7 +206,7 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
         const eq=s.indexOf('=');
         if (eq>=0) { active=value(indent); i=eq+1; }
       }
-      if (active && take(s,i,active,toml).done) active=undefined;
+      if (active && take(s,i,active,toml,python).done) active=undefined;
       spans.push({start:0,end:s.length,marker:false}); return result;
     }
     while (i<=s.length) {
@@ -218,10 +227,14 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
         // Ordinary bounded scalars are already covered by the base policy; still remember
         // the logical statement so a leading '+' on a following physical line is not public.
         advanceAmbient(s.slice(ambientAt,start.at)); ambientAt=start.at;
+        if (python && start.separator === ':' && !ambient.uncertain && ambient.stack.at(-1) === ']') {
+          // Preserve the slice and visit its closer when advancing the ambient lexer.
+          i=start.rhs; continue;
+        }
         const inCall=python && (ambient.stack.at(-1)===')' || ambient.uncertain);
         active=value(indent); active.physical=start.physical || properties; active.colon=start.colon; active.grouped=!!inCall || start.colon;
         const special=active.physical || start.special || escaped || active.grouped || !rhs || /^[@$]|^(?:br|rb|fr|rf|[rfbut])['"]/i.test(rhs);
-        const probe=take(s,start.rhs,active,toml);
+        const probe=take(s,start.rhs,active,toml,python);
         const open=!probe.done;
         const risky=special || open || /(?:['"\x60]|\w)\s*\+/.test(rhs) || /^['"\x60]{3}/.test(rhs) || /^[({[]/.test(rhs);
         if (!risky) {
@@ -237,7 +250,7 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
         if (!probe.explicit) break;
         i=probe.end+1; continue;
       }
-      const end=take(s,i,active,toml);
+      const end=take(s,i,active,toml,python);
       spans.push({start:from,end:end.end,marker:false});
       if (!end.done) break;
       active=undefined; possiblePlus=!end.explicit;

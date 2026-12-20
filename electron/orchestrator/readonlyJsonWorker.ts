@@ -11,7 +11,7 @@ port.once('message', ({ text, rules, notebook, yaml }: { text: string; rules: Js
     if (typeof text !== 'string' || Buffer.byteLength(text) > 2 * 1024 * 1024) throw new Error();
     const clean = withPrivatePaths(s => cleanOpaqueText(s, rules.values), rules.paths);
     if (yaml === true) {
-      const masked = maskYaml(text);
+      const masked = maskYaml(text, clean);
       port.postMessage(masked === undefined ? { reason: 'structured_withheld' } : { text: masked });
     } else port.postMessage(classifyJson(text, clean, notebook === true));
   } catch { port.postMessage({ reason: 'structured_withheld' }); }
