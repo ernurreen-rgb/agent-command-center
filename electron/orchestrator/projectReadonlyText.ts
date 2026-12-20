@@ -108,7 +108,7 @@ function quoteEnd(line: string, start: number, delimiter: string, literal = fals
 type PyKind = 'statement' | 'argument' | 'dict';
 type PythonValue = { recoverIndent?: number; indent: number; kind: PyKind; closers: string[]; quote: string; uncertain: boolean };
 type PythonStart = { key: number; rhs: number; kind: PyKind };
-type PyFrame = { close: string; literalGroup: boolean };
+type PyFrame = { close: string; literalGroup: boolean; tuple?: boolean };
 type PyPrefix = { quote: string; closers: PyFrame[]; keyPosition?: boolean; literal?: { name?: string; at: number };
   subscript?: boolean; uncertain: boolean };
 const privatePythonName = (s: string) => s.toLowerCase() === 'key' || sensitiveKey(s);
@@ -164,6 +164,9 @@ function pythonValueStart(line: string, p: PyPrefix, offset: number): PythonStar
     const privateLiteral = literal && (literal.name === undefined || privatePythonName(literal.name));
     // A slice colon leaves the ambient subscript (and enclosing call) open.
     if (privateLiteral && ch === ':' && line[i+1] !== '=' && (frame?.close === '}' || p.uncertain)) return {key:literal.at, rhs:i+1, kind:'dict'};
+    // A comma creates a compound key, even for a one-element tuple. Do not base
+    // disclosure on the final element alone; an arbitrary component may name a secret.
+    if (ch === ',' && frame && (frame.close === ')' || frame.close === ']')) frame.tuple = true;
     if (OPENERS.includes(ch)) {
       const literalGroup = ch === '(' && keyPosition === true;
       if (frame && !literalGroup) frame.literalGroup = false;
@@ -174,8 +177,9 @@ function pythonValueStart(line: string, p: PyPrefix, offset: number): PythonStar
     }
     if (CLOSERS.includes(ch)) {
       if (p.closers.pop()?.close !== ch) p.uncertain = true;
+      else if (ch === ')' && frame?.tuple) p.literal = {name:undefined, at:literal?.at ?? i};
       else if (ch === ')' && frame?.literalGroup) p.literal = literal;
-      if (ch === ']') p.subscript = !!privateLiteral;
+      if (ch === ']') p.subscript = !!privateLiteral || !!frame?.tuple;
       i++; continue;
     }
     const key = i;
@@ -439,6 +443,15 @@ function unescaped(s: string, needle: string) {
   }
   return false;
 }
+/** JSON and YAML expose decoded scalar values, not just their source spelling. */
+export function privateScalar(v: string, clean: Clean): boolean {
+  if (hasLongRun(v) || authHeader.test(v) || hasPrivateAssignment(v) || publicText(v, clean) !== v) return true;
+  for (const line of rawLines(v))
+    if (isPrivateStreamLine(line) || roleStart.test(line.trimStart()) || pemBoundary.test(line)) return true;
+  return false;
+}
+// Embedded boundaries are meaningful in structured text, not just at column zero.
+const pemBoundary = /-----(?:BEGIN|END) [A-Z0-9 ]{0,80}PRIVATE KEY-----/i;
 export function classifyJson(text: string, clean: Clean, notebook = false): JsonMask {
   // Names and public strings can repeat thousands of times (e.g. lockfiles). Bound this
   // per-document cache; every distinct candidate is still classified before disclosure.
@@ -446,8 +459,7 @@ export function classifyJson(text: string, clean: Clean, notebook = false): Json
   const privateString = (v: string) => {
     const cached = known.get(v);
     if (cached !== undefined) return cached;
-    const hide = hasLongRun(v) || isPrivateStreamLine(v) || authHeader.test(v) ||
-      hasPrivateAssignment(v) || publicText(v, clean) !== v;
+    const hide = privateScalar(v, clean);
     if (v.length <= 128 && known.size < 1024) known.set(v, hide);
     return hide;
   };

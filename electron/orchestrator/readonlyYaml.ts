@@ -1,5 +1,5 @@
 import { isAlias, isMap, isNode, isScalar, parseAllDocuments, visit, type Node } from 'yaml';
-import { type Clean, hasLongRun, authHeader, hasPrivateAssignment, redactUriCredentials, sensitiveKey } from './projectReadonlyText';
+import { type Clean, privateScalar, sensitiveKey } from './projectReadonlyText';
 
 /** Mask YAML values by source range, retaining physical line numbers for reads and searches. */
 export function maskYaml(text: string, clean: Clean): string | undefined {
@@ -25,8 +25,7 @@ export function maskYaml(text: string, clean: Clean): string | undefined {
           // Escapes or line folding can assemble a credential-bearing URI inside a public key.
           if (isScalar(node) && typeof node.value === 'string') {
             const v = node.value;
-            if (hasLongRun(v) || clean(v) !== v || redactUriCredentials(v) !== v || authHeader.test(v) ||
-                hasPrivateAssignment(v)) pending.push(node);
+            if (privateScalar(v, clean)) pending.push(node);
           }
           if (isMap(node)) {
             // name/value env records and Kubernetes Secret payloads encode the sensitive field

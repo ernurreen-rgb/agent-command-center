@@ -1,7 +1,8 @@
 // JSON.parse is the grammar authority. The scanner only locates source spans in *validated*
 // JSON; it never reserializes JS objects (which would lose duplicate keys and source offsets).
 type Span = { start: number; end: number; hide: boolean; payload: boolean };
-type Frame = { span?: Span; source?: Span; joined?:boolean; fields: Span[]; named: boolean; secret: boolean };
+type Fragment = { value: string; span: Span };
+type Frame = { array?: boolean; fragments?: Fragment[]; fragmentSize?: number; span?: Span; source?: Span; joined?:boolean; fields: Span[]; named: boolean; secret: boolean };
 export type JsonMask = { text: string } | { reason: 'invalid_json' | 'structured_withheld' };
 export function maskJson(
   source: string, sensitive: (name: string) => boolean, privateText: (value: string) => boolean,
@@ -9,6 +10,36 @@ export function maskJson(
 ): JsonMask {
   try { JSON.parse(source); } catch { return { reason: 'invalid_json' }; }
   const spans: Span[] = [], stack: Frame[] = [];
+  // Contiguous string elements may be chunks of one logical text in ordinary JSON
+  // as well as notebook outputs. Classify once per run without flattening object
+  // siblings, losing duplicate keys, or repeatedly scanning a growing prefix.
+  const finishRun = (f: Frame) => {
+    const parts=f.fragments;
+    if (!parts) return;
+    f.fragments=undefined; f.fragmentSize=0;
+    if (parts.length < 2) return;
+    const mask = (start:number, end:number) => {
+      for (let j=start;j<end;j++) parts[j].span.hide=true;
+    };
+    const full=parts.map(p=>p.value).join('');
+    if (/-----(?:BEGIN|END) [A-Z0-9 ]{0,80}PRIVATE KEY-----/i.test(full)) {
+      mask(0,parts.length); return;
+    }
+    // Independently labelled records keep their own boundaries; otherwise only
+    // the complete joined text can establish that a fragment is safe to share.
+    let first=0;
+    const classify = (end:number) => {
+      if (end-first>1 && privateText(parts.slice(first,end).map(p=>p.value).join(''))) mask(first,end);
+      first=end;
+    };
+    for (let j=1;j<parts.length;j++) {
+      const next=parts[j];
+      if (/^[A-Za-z_][\w.-]*[ \t]*=[ \t]*[^ \t\r\n]/.test(next.value) &&
+          (next.span.hide || parts[j-1].span.hide && /^[A-Za-z_][\w.-]*[ \t]*=[ \t]*[^ \t\r\n]/.test(parts[j-1].value)))
+        classify(j);
+    }
+    classify(parts.length);
+  };
   let key: string | undefined;
   try {
     for (let i = 0; i < source.length;) {
@@ -16,6 +47,7 @@ export function maskJson(
       if (c <= ' ' || c === ',' || c === ':') continue;
       if (c === '}' || c === ']') {
         const frame = stack.pop()!;
+        finishRun(frame);
         if (frame.span) frame.span.end = i;
         // Role markers may follow their data. Each member belongs to just one frame.
         if (frame.named || frame.secret)
@@ -45,6 +77,7 @@ export function maskJson(
         while (i < source.length && source[i] > ' ' && !',]}'.includes(source[i])) i++;
       }
       const frame = stack[stack.length - 1], lower = key?.toLowerCase();
+      if (frame?.array && value === undefined) finishRun(frame);
       // Notebook source arrays are one logical program, not independent JSON strings.
       // If any decoded fragment names a private field, withhold this source span as a unit.
       // Public sibling cells/metadata stay intact; no reserialization or recursive reparsing.
@@ -62,15 +95,25 @@ export function maskJson(
       const hide = rawPrivate || (lower === 'source' && value !== undefined && !!privateSource?.(value)) || (key !== undefined && sensitive(key)) || (value !== undefined && privateText(value));
       const candidate = key !== undefined && !roleKey;
       let span: Span | undefined;
-      if (hide || candidate) {
+      if (hide || candidate || c === '[' || (frame?.array && value !== undefined)) {
         span = { start, end:i, hide, payload: lower === 'data' || lower === 'stringdata' || lower === 'binarydata' };
         spans.push(span);
         if (candidate) frame.fields.push(span);
       }
+      if (frame?.array && value !== undefined && !frame.span!.hide) {
+        const size=(frame.fragmentSize ?? 0)+value.length;
+        // Parsing already has a file cap. Also cap fragment count and assembly
+        // independently; on overflow the enclosing array cannot be safely released.
+        if (size>64*1024 || (frame.fragments?.length ?? 0)>=4096) {
+          frame.span!.hide=true; frame.fragments=undefined;
+        } else {
+          (frame.fragments ??= []).push({value,span:span!}); frame.fragmentSize=size;
+        }
+      }
       key = undefined;
       if (container) {
         if (stack.length >= 512) return { reason:'structured_withheld' };
-        stack.push({span, source:frame?.source ?? (privateSource && lower === 'source' ? span : undefined), fields:[], named:false, secret:false});
+        stack.push({span, array:c === '[', source:frame?.source ?? (privateSource && lower === 'source' ? span : undefined), fields:[], named:false, secret:false});
       }
     }
     // Spans were reserved at opening tokens, hence already in source order, parents first.

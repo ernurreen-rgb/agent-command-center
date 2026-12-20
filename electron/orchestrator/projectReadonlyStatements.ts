@@ -114,7 +114,8 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
   let active:Value|undefined, possiblePlus=false, section=false;
   const ini = /\.(?:ini|cfg)$/i.test(file);
   let iniOption: { indent: number; mask: boolean } | undefined;
-  let dockerContinued = false, sectionIndent = 0;
+  let shell = /(?:^|\/)(?:[^/]*\.(?:sh|bash|ksh|zsh|env)|\.(?:bashrc|zshrc|bash_profile|profile))$/i.test(file);
+  let firstLine = true, continued = false, sectionIndent = 0;
 
   // Ambient grouping matters for Python implicit concatenation even if the key's own RHS
   // contains no opener. Track only bracket/quote tokens, including in lines before the key.
@@ -134,24 +135,30 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
     const spans:Mask[]=[], indent=ini ? iniIndent(s) : spaces(s,0);
     const result={spans,opaque:escaped};
     let i=0, ambientAt=0, probes=0;
-    // Docker legacy ENV has exactly one value: inline '#' and quotes are ordinary
-    // argument text. A physical escape continues it even inside what resembles a comment.
-    if (docker && dockerContinued) {
-      if (!/^\s*(?:#|$)/.test(raw)) dockerContinued = /\\[ \t]*$/.test(raw);
-      spans.push({start:0,end:raw.length,marker:false}); return result;
+    // Classify physical continuations before interpreting punctuation inside values.
+    // Even the option name or instruction can be split. Withhold the logical record
+    // as a unit and do not leave a partial assignment in the generic lexer.
+    if (firstLine) {
+      if (/^#![^\r\n]{0,200}\b(?:ba|da|k|z)?sh(?:\s|$)/.test(raw)) shell=true;
+      firstLine=false;
     }
-    if (docker) {
-      // A joined ENV may split the key itself; neither its grammatical form nor
-      // the value boundary is known on the first physical line. Withhold the
-      // entire logical instruction, then resume at the next real instruction.
-      if (/^\s*ENV(?=[ \t\\]|$)/i.test(raw) && /\\[ \t]*$/.test(raw)) {
-        dockerContinued = true;
-        spans.push({start:0,end:raw.length,marker:true}); return result;
-      }
-      const env = /^\s*ENV[ \t]+([A-Za-z_]\w*)[ \t]+/i.exec(raw);
-      if (env && sensitive(env[1])) {
-        spans.push({start:env[0].length,end:raw.length,marker:true}); return result;
-      }
+    if (docker || properties || shell) {
+      const dockerComment = docker && /^\s*(?:#|$)/.test(raw);
+      if (!continued && dockerComment) return result;
+      if (continued && dockerComment) return {spans:[], opaque:true};
+      const end = docker ? raw.trimEnd() : raw;
+      let escapes = 0;
+      // Docker permits either parser escape. Honouring both conservatively
+      // prevents a late or ambiguous escape directive from weakening masking.
+      const escape = docker && end.endsWith('\x60') ? '\x60' : '\\';
+      while (escapes < end.length && end[end.length - 1 - escapes] === escape) escapes++;
+      // Shell quoting can change the meaning of a doubled escape; mask on ambiguity.
+      const joins = docker || shell ? escapes > 0 : escapes % 2 === 1;
+      const hide = continued || joins;
+      continued = joins;
+      if (hide) return {spans:[], opaque:true};
+      if (docker && /^\s*(?:ARG|ENV)\s/i.test(raw) &&
+          (containsPrivateName(raw,sensitive) || /[\\\x60]/.test(raw))) return {spans:[], opaque:true};
     }
     // INI continuation indentation belongs to the preceding option, even when the
     // continuation looks exactly like a section header or contains another '='.
@@ -172,6 +179,15 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
         const key = s.slice(indent,stop < 0 ? s.length : stop).trimEnd();
         iniOption = key && s[indent] !== '[' ?
           {indent, mask:section || containsPrivateName(key,sensitive)} : undefined;
+      }
+    }
+    // INI quotes and brackets in option text are data, not structural delimiters.
+    // A private header can only tighten policy, even in an ambiguously open value.
+    if (ini && !section) {
+      const header = sectionName.exec(s.slice(indent));
+      if (header && containsPrivateName(header[1] ?? header[2],sensitive)) {
+        section=true; sectionIndent=indent; iniOption=undefined; active=undefined; possiblePlus=false;
+        return result;
       }
     }
     // Python's prefix lexer recognizes a mapping separator only after the full key,

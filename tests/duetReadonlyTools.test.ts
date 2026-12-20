@@ -2270,6 +2270,49 @@ describe('PR 4 logical boundaries and complete search reporting', () => {
     }
   });
 
+  describe('structured privacy guarantees (synthetic fixtures)', () => {
+    const marker='fixtureCanaryViolet';
+    const pem=['-----BEGIN PRIVATE KEY-----\n',marker+'\n','-----END PRIVATE KEY-----\n'];
+    const book=(outputs:unknown[])=>JSON.stringify({cells:[{outputs}],label:'public-tail'},null,2);
+    const end='label = public-tail';
+    const cases: [string,string,string][] = [
+      ...['"', '['].map((op):[string,string,string]=>['INI private section after option text '+op,
+        'sample.ini',['[labels]','app_password = prose'+op,'[credentials]','detail = '+marker,
+        '[labels2]',end].join('\n')]),
+      ['YAML decoded colon field','sample.yaml','note: "api\\x5fkey: '+marker+'"\nlabel: public-tail'],
+      ['YAML folded private log','sample.yaml','note: >-\n  [debug]\n  '+marker+'\nlabel: public-tail'],
+      ['Docker ARG default','Dockerfile','ARG SESSION_TOKEN=word,'+marker+'\nENV LABEL=public-tail'],
+      ['Docker joined ARG','build.dockerfile','ARG \\\n  SESSION_TOKEN='+marker+'\nENV LABEL=public-tail'],
+      ['Docker parser escape','Dockerfile.fixture','# escape=\x60\nARG SESSION_\x60\n# comment\nTOKEN='+marker+'\nENV LABEL=public-tail'],
+      ...['("tenant", "api_key")','("api_key", "tenant")','("api_key",)'].map((key):[string,string,string]=>
+        ['Python mapping '+key,'catalog.py','entries = {\\\n '+key+': "'+marker+'", "label": "public-tail"}']),
+      ...['("tenant", "api_key")','("api_key",)','"api_key", "tenant"','"api_key",'].map((key):[string,string,string]=>
+        ['Python index '+key,'catalog.py','entries['+key+'] = "'+marker+'"\nlabel = "public-tail"']),
+      ...['runtime.properties','sample.sh'].map((name):[string,string,string]=>['continued logical field '+name,
+        name,['APP_PASSWORD=example://part#part\\',marker+'\\','third',end].join('\n')]),
+      ['shell selected by shebang','sample-tool',['#!/usr/bin/env bash','APP_PASSphrase=https://local.invalid/x\\',
+        marker,'echo public-tail'].join('\n')],
+      ['Docker escape comment does not weaken the ordinary escape','Dockerfile.local',
+        '# public comment\n# escape=\x60\nARG \\\nSESSION_TOKEN='+marker+'\nENV LABEL=public-tail'],
+      ['notebook stream','example.ipynb',book([{output_type:'stream',text:pem}])],
+      ['notebook MIME output','example.ipynb',book([{output_type:'display_data',data:{'text/plain':pem}}])],
+      ['generic JSON PEM chunks','sample.json',JSON.stringify({pieces:pem,label:'public-tail'},null,2)],
+      ['generic JSON private scalar fragments','sample.json',JSON.stringify({pieces:['api_','key: ',marker],label:'public-tail'},null,2)],
+    ];
+    it.each(cases)('%s: read, page and search agree',async(_,file,source)=>{
+      put(file,source);
+      const all=await readProjectFile(root,{path:file});
+      expect(all.content).not.toContain(marker);
+      expect(all.content).toContain('public-tail');
+      const at=source.split('\n').findIndex(v=>v.includes(marker));
+      expect(at).toBeGreaterThanOrEqual(0);
+      expect((await readProjectFile(root,{path:file,start_line:at+1,max_lines:1})).content)
+        .toEqual(all.content.split('\n')[at]);
+      expect((await searchProject(root,{glob:file,query:marker})).matches).toEqual([]);
+      expect((await searchProject(root,{glob:file,query:'public-tail'})).matches).toHaveLength(1);
+    });
+  });
+
   it.each(['directory','long line','withheld record','partially public record'] as const)(
     'reports a %s only through aggregate incompleteness', async kind => {
       put('ordinary.txt','public-end');
