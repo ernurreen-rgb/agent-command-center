@@ -293,6 +293,7 @@ export interface AgentRunLog {
 export interface Mission {
   /** Standalone Duet → Dots turn; never continue it through a local chief. */
   dotsWorkerOnly?: boolean;
+  standalone?: import('./standalone').StandaloneLease;
   /** Absent only on records written before mission modes were introduced. */
   missionMode?: MissionMode;
   pipeline?: MissionPipeline;

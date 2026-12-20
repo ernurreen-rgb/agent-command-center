@@ -117,18 +117,18 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     });
   }
 
-  async function rpc(agent: AgentId, key: string, method: string, params: object) {
-    const res = await postLocal(agent === 'duet' ? '/mcp/duet' : '/mcp',
+  async function rpc(agent: AgentId | 'worker', key: string, method: string, params: object) {
+    const res = await postLocal(agent === 'duet' ? '/mcp/duet' : agent === 'worker' ? '/mcp/worker' : '/mcp',
       JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), key);
     expect(res.status).toBe(200);
     const json = JSON.parse(res.body); expect(json.error).toBeUndefined();
     return json.result;
   }
-  async function tool(agent: 'dots' | 'duet', key: string, name: string, args: object = {}) {
+  async function tool(agent: 'dots' | 'duet' | 'worker', key: string, name: string, args: object = {}) {
     return JSON.parse((await rpc(agent, key, 'tools/call', { name, arguments: args })).content[0].text);
   }
   // Exercise normal client registration + desktop consent + PKCE. All HTTP stays on loopback.
-  async function connectDots() {
+  async function connectDots(worker = false) {
     const redirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
     const reg = await postLocal('/oauth/register',
       JSON.stringify({ client_name: 'ChatGPT Test', redirect_uris: [redirect], token_endpoint_auth_method: 'none' }));
@@ -136,7 +136,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     const { client_id } = JSON.parse(reg.body);
     const verifier = crypto.randomBytes(32).toString('base64url');
     const auth = await postLocal('/oauth/authorize', new URLSearchParams({
-      client_id, redirect_uri: redirect, state: 'fixture', decision: 'approve',
+      client_id, redirect_uri: redirect, state: 'fixture', decision: 'approve', ...(worker ? {resource:base+'/mcp/worker'} : {}),
       code_challenge_method: 'S256', code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'),
     }));
     expect(auth.status).toBe(302);
@@ -175,7 +175,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
 
   it.each(['delegate_to_local_agent', 'start_mission'] as const)(
     '%s queues just one authenticated Dots worker, streams public progress and notifies Duet', async (name) => {
-      const dots = await connectDots();
+      const dots = await connectDots(true);
       const { events, url } = await receiver();
       const settings = engine.getSnapshot().settings;
       engine.updateSettings({ workspaceMode: 'worktree',
@@ -184,9 +184,10 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       engine.updateProjectContext(project, { memory: 'fixture-private-project-memory' });
       const other = engine.createMission({ title: 'unrelated local work', chiefAgent: 'codex' });
       const args = name === 'start_mission' ? { chief_agent: 'dots', title: 'Fixture' } : { target_agent: 'dots', task_title: 'Fixture' };
-      const sub = await rpc('dots', dots, 'events/subscribe', { name: 'app.message.created', arguments: { channel: 'default' },
+      const sub = await rpc('worker', dots, 'events/subscribe', { name: 'app.message.created', arguments: { channel: 'default' },
         delivery: { url, secret: 'whsec_' + crypto.randomBytes(32).toString('base64') } });
       expect(sub.id).toBeTruthy();
+      await rpc('duet', duetKey, 'events/subscribe', {name:'app.message.created',delivery:{url,secret:'fixture-owner-secret'}});
       const started = await tool('duet', duetKey, name, { ...args, prompt: 'Summarize the sample' });
       expect(started).toMatchObject({ ok: true, agent: 'dots', queued: true, project_path: project });
       const id = started.mission_id, m = mission(id);
@@ -196,60 +197,64 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       expect(m.worktreePath).toBeUndefined();
       expect(m.runs.map(r => [r.agent,r.isChief])).toEqual([['dots',false]]);
       expect(desktopDecision).toHaveBeenCalledWith(expect.objectContaining({ sourceAgent:'duet', action:name }));
-      const [task] = (await tool('dots', dots, 'get_pending_tasks')).tasks;
+      const [task] = (await tool('worker', dots, 'get_pending_tasks')).tasks;
       expect(task).toMatchObject({ mission_id:id, from:'duet', title:'Fixture', prompt:'Summarize the sample' });
       await vi.waitFor(() => expect(events).toHaveLength(1), eventWait);
-      expect(events[0].data).toMatchObject({ task_id:task.task_id, from:'duet', prompt:task.prompt });
-      expect((await tool('dots', dots, 'report_task_progress', { task_id:task.task_id, message:'Sample checked' })).ok).toBe(true);
+      expect(events[0].data).toMatchObject({channel:'default'});
+      expect(JSON.stringify(events[0])).not.toContain(task.prompt); expect(events[0].data.task_id).toBeUndefined();
+      expect((await tool('worker', dots, 'report_task_progress', { task_id:task.task_id, message:'Sample checked' })).ok).toBe(true);
       const feed = () => tool('duet', duetKey, 'get_mission_feed', { mission_id:id });
       expect((await feed()).entries).toContainEqual(expect.objectContaining({ text:'[progress dots] Sample checked' }));
       const failed = name === 'delegate_to_local_agent';
-      await tool('dots', dots, 'reply_to_task', { task_id:task.task_id, response:'Synthetic result', status:failed?'failed':'completed' });
-      await vi.waitFor(() => expect(m.status).toBe(failed?'failed':'completed'), eventWait);
+      await tool('worker', dots, 'reply_to_task', { task_id:task.task_id, response:'Synthetic result', status:failed?'failed':'completed' });
+      await vi.waitFor(() => expect(mission(id).status).toBe(failed?'failed':'completed'), eventWait);
       expect((await feed()).entries.some((e: { text: string }) => e.text.includes('[dots → duet') && e.text.includes('Synthetic result'))).toBe(true);
       await vi.waitFor(() => expect(events).toHaveLength(2),eventWait);
-      expect(events[1]).toMatchObject({ event:'mission_'+m.status, mission_id:id, remote_source:'duet' });
-      expect((await tool('dots',dots,'reply_to_task',{ task_id:task.task_id,response:'Second receipt' })).ok).toBe(false);
+      expect(events[1].data).toMatchObject({event:'mission_'+mission(id).status,mission_id:id,remote_source:'duet'});
+      expect((await tool('worker',dots,'reply_to_task',{ task_id:task.task_id,response:'Second receipt' })).ok).toBe(false);
       expect(cliRun).not.toHaveBeenCalled();
     });
 
   it('reserves the Dots worker role and refuses unsupported selectors or an unscoped caller', async () => {
-    const dots = await connectDots();
+    const dots = await connectDots(true);
     const cfg = engine.getSnapshot().settings;
     engine.updateSettings({ dotsBridge:{ ...cfg.dotsBridge,requireOAuth:false } });
     const args = { chief_agent:'dots',prompt:'Read the fixture' };
     expect((await tool('duet','','start_mission',args)).ok).toBe(false);
-    expect((await tool('dots',dots,'start_mission',args)).ok).toBe(false);
+    expect((await tool('dots',await connectDots(),'start_mission',args)).ok).toBe(false);
     expect((await tool('duet',duetKey,'start_mission',{ ...args, dots_model:'example' })).ok).toBe(false);
     expect((await tool('duet',duetKey,'start_mission',{ ...args, mission_mode:'pipeline' })).ok).toBe(false);
     expect((await tool('duet',duetKey,'start_mission',{ ...args, project_path:dir })).ok).toBe(false);
     expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect((await tool('duet',duetKey,'start_mission',args)).ok).toBe(false); // no anonymous bridge for standalone
+    engine.updateSettings({dotsBridge:{...cfg.dotsBridge,requireOAuth:true}});
     const { mission_id } = await tool('duet',duetKey,'start_mission',args);
-    const [t] = (await tool('dots',dots,'get_pending_tasks')).tasks;
+    const [t] = (await tool('worker',dots,'get_pending_tasks')).tasks;
     for (const [name, params] of [
       ['delegate_to_local_agent',{ target_agent:'codex', task_title:'Fixture', prompt:'fixture' }],
       ['answer_approval',{ approval_id:'fixture', option:'yes' }], ['read_memory',{}],
       ['start_mission',{ chief_agent:'claude', prompt:'fixture' }],
-    ] as const) expect((await tool('dots',dots,name,params)).ok).toBe(false);
-    expect((await tool('dots','','get_pending_tasks')).ok).toBe(false);
-    expect((await tool('duet',duetKey,'start_mission',args)).ok).toBe(false);
+    ] as const) expect((await tool('worker',dots,name,params)).ok).toBe(false);
+    expect((await postLocal('/mcp', JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'get_pending_tasks'}}))).status).toBe(401);
+    expect((await tool('duet',duetKey,'start_mission',args)).mission_id).toBe(mission_id); // identical retry
+    expect((await tool('duet',duetKey,'start_mission',{...args,request_id:'distinct'})).ok).toBe(false);
     expect((await tool('duet',duetKey,'stop_mission',{ mission_id })).ok).toBe(true);
-    expect((await tool('dots',dots,'reply_to_task',{ task_id:t.task_id,response:'late result' })).ok).toBe(false);
+    expect((await tool('worker',dots,'reply_to_task',{ task_id:t.task_id,response:'late result' })).ok).toBe(false);
     expect(mission(mission_id).status).toBe('aborted');
     expect((await tool('duet',duetKey,'send_directive',{ mission_id,text:'follow-up' })).ok).toBe(false);
     expect(cliRun).not.toHaveBeenCalled();
   });
 
   it('keeps local target routing and the audit trail without passing a bridge credential into tasks or feed', async () => {
-    const dots = await connectDots(), cfg = engine.getSnapshot().settings;
+    const dots = await connectDots(true), cfg = engine.getSnapshot().settings;
     const mirror = path.join(dir, 'synthetic-mirror');
     engine.updateSettings({ driveSync:{ ...cfg.driveSync,enabled:true,rootPath:mirror } });
     const m = engine.createMission({ title:'Existing local mission', chiefAgent:'claude', missionMode:'chief' });
     const receipt = await tool('duet',duetKey,'delegate_to_local_agent',{
       target_agent:'dots', task_title:'Fixture', prompt:'Synthetic token: '+duetKey });
-    const [t] = (await tool('dots',dots,'get_pending_tasks')).tasks;
+    const [t] = (await tool('worker',dots,'get_pending_tasks')).tasks;
     expect(t.prompt).toContain('[REDACTED]'); expect(t.prompt).not.toContain(duetKey);
-    await tool('dots',dots,'reply_to_task',{ task_id:t.task_id,response:'Result '+duetKey });
+    await tool('worker',dots,'reply_to_task',{ task_id:t.task_id,response:'Result '+duetKey });
     await vi.waitFor(() => expect(mission(receipt.mission_id).status).toBe('completed'),eventWait);
     const feed = await tool('duet',duetKey,'get_mission_feed',{ mission_id:receipt.mission_id,include_run_output:true });
     expect(JSON.stringify(feed)).not.toContain(duetKey);
@@ -259,7 +264,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       expect(log).toContain('Claude Duet · delegate_to_local_agent · Duet → Dots');
       expect(log).not.toContain(duetKey);
     },eventWait);
-    const local = await tool('dots',dots,'delegate_to_local_agent',{ target_agent:'codex',task_title:'Fixture',prompt:'Review sample' });
+    const local = await tool('dots',await connectDots(),'delegate_to_local_agent',{ target_agent:'codex',task_title:'Fixture',prompt:'Review sample' });
     expect(local).toMatchObject({ ok:true,agent:'codex' });
     expect(cliRun.mock.calls.map(([o]) => [o.agent,o.missionId])).toEqual([['codex',m.id]]);
     expect(mission(receipt.mission_id).runs).toHaveLength(1);
@@ -269,7 +274,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     const rc = engine.getSnapshot().settings.remoteControl;
     const start = () => tool('duet',duetKey,'delegate_to_local_agent',{ target_agent:'dots', task_title:'Fixture', prompt:'Read fixture' });
     expect((await start()).ok).toBe(false); // no connected Dots identity
-    await connectDots();
+    await connectDots(true);
     engine.updateSettings({ remoteControl:{ ...rc,paused:true,requireDesktopConfirm:true } });
     expect((await start()).ok).toBe(false);
     expect(desktopDecision).not.toHaveBeenCalled();
