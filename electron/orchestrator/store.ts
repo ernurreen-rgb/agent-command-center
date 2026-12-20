@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import type { AgentId, AppSettings, Mission, ProjectContext, QuotaBucket } from './types';
@@ -25,6 +26,8 @@ export interface PersistedData {
   version: 1;
   settings: AppSettings;
   missions: Mission[];
+  spentStandalone?: { worker:string; request:string }[];
+  standaloneRecoveryBlocked?: boolean;
   cachedQuotas?: Partial<Record<AgentId, QuotaBucket[]>>;
   projectContexts?: Record<string, ProjectContext>;
 }
@@ -115,7 +118,7 @@ export class StateStore {
   private saveTimer: NodeJS.Timeout | null = null;
 
   constructor(dataDir: string) {
-    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.filePath = path.join(dataDir, 'command-center-state.json');
     this.data = this.load();
   }
@@ -128,7 +131,7 @@ export class StateStore {
     };
 
     if (!fs.existsSync(this.filePath)) {
-      return defaults;
+      return {...defaults, standaloneRecoveryBlocked:fs.existsSync(this.filePath+'.bak')};
     }
 
     const hydrate = (raw: string): PersistedData => {
@@ -180,6 +183,18 @@ export class StateStore {
       // Any mission left in "running" or "waiting_approval" after an abrupt shutdown
       // should recover cleanly so the UI never looks stuck forever.
       const missions = (parsed.missions ?? []).map((m) => {
+        // A claimed job may have caused effects outside ACC. Never replay it on restart.
+        if (m.dotsWorkerOnly && m.standalone) {
+          if (m.standalone.phase === 'claimed') {
+            m.standalone.phase = 'aborted';
+            m.standalone.reason = 'Interrupted after claim; fresh approval and a new request are required.';
+            m.status = 'aborted';
+            for (const r of m.runs ?? []) if (r.status === 'running') {
+              r.status='aborted'; r.finishedAt=new Date().toISOString(); r.errorText=m.standalone.reason;
+            }
+          }
+          return m;
+        }
         const hadPending = m.status === 'running' || m.status === 'waiting_approval';
         const mode = m.missionMode === 'pipeline' ? 'pipeline' : 'chief';
         // Only an explicit final decision can close this gate. It has no in-process waiter.
@@ -196,7 +211,7 @@ export class StateStore {
             ...m.pipeline,
             ...(interrupted ? { stage: 'aborted' as const, detail: 'Выполнение прервано перезапуском ACC.' } : {}),
           } : undefined,
-          status: gate ? 'waiting_approval' as const : interrupted ? 'aborted' as const : hadPending ? 'idle' as const : m.status,
+          status: m.dotsWorkerOnly && hadPending ? 'aborted' as const : gate ? 'waiting_approval' as const : interrupted ? 'aborted' as const : hadPending ? 'idle' as const : m.status,
           approvals: (m.approvals ?? []).map((a) =>
             a.status === 'pending' && a !== gate ? { ...a, status: 'cancelled' as const } : a
           ),
@@ -220,6 +235,8 @@ export class StateStore {
         version: 1,
         settings: mergedSettings,
         missions,
+        spentStandalone: parsed.spentStandalone ?? [],
+        standaloneRecoveryBlocked: parsed.standaloneRecoveryBlocked === true,
         cachedQuotas: parsed.cachedQuotas ?? {},
         projectContexts: parsed.projectContexts ?? {},
       };
@@ -239,12 +256,14 @@ export class StateStore {
       if (fs.existsSync(bakPath)) {
         try {
           const bakRaw = fs.readFileSync(bakPath, 'utf8').replace(/^\uFEFF/, '');
-          return hydrate(bakRaw);
+          const recovered = hydrate(bakRaw);
+          recovered.standaloneRecoveryBlocked = true;
+          return recovered;
         } catch {
           // fall through to defaults
         }
       }
-      return defaults;
+      return {...defaults, standaloneRecoveryBlocked:true};
     }
   }
 
@@ -352,6 +371,12 @@ export class StateStore {
   }
 
   deleteMission(id: string): boolean {
+    const lease = this.getMission(id)?.standalone;
+    if (lease) {
+      const next = {...this.data, missions:this.data.missions.filter(m=>m.id!==id),
+        spentStandalone:[...(this.data.spentStandalone??[]),{worker:lease.worker, request:lease.request}]};
+      this.writeAtomic(next); this.data=next; return true;
+    }
     const before = this.data.missions.length;
     this.data.missions = this.data.missions.filter((m) => m.id !== id);
     if (this.data.missions.length !== before) {
@@ -361,26 +386,44 @@ export class StateStore {
     return false;
   }
 
-  flushSync(): void {
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = null;
-    }
+  spentWorker(id:string) { return this.data.standaloneRecoveryBlocked || this.data.spentStandalone?.some(s=>s.worker===id) || false; }
+  spentRequest(id:string) { return this.data.standaloneRecoveryBlocked || this.data.spentStandalone?.some(s=>s.request===id) || false; }
+
+  /** Persist the complete transition before exposing the new object or acknowledging an RPC. */
+  commitStandalone(mission: Mission): void {
+    const missions = [mission, ...this.data.missions.filter(m => m.id !== mission.id)];
+    this.writeAtomic({ ...this.data, missions });
+    this.data.missions = missions;
+  }
+
+  private writeAtomic(data: PersistedData): void {
+    const temp = this.filePath + '.' + crypto.randomUUID() + '.tmp';
+    const backup = this.filePath + '.bak';
+    let fd: number | undefined;
     try {
-      const tmp = `${this.filePath}.tmp`;
-      const bak = `${this.filePath}.bak`;
+      fd = fs.openSync(temp, 'wx', 0o600);
+      fs.writeFileSync(fd, JSON.stringify(data, null, 2));
+      fs.fsyncSync(fd);
+      fs.closeSync(fd); fd = undefined;
       if (fs.existsSync(this.filePath)) {
-        try {
-          fs.copyFileSync(this.filePath, bak);
-        } catch {
-          // ignore backup failure
-        }
+        fs.copyFileSync(this.filePath, backup);
+        if (process.platform !== 'win32') fs.chmodSync(backup, 0o600);
       }
-      fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
-      fs.renameSync(tmp, this.filePath);
-    } catch {
-      // Ignore write race errors on shutdown
+      fs.renameSync(temp, this.filePath);
+      if (process.platform !== 'win32') {
+        const directory = fs.openSync(path.dirname(this.filePath), 'r');
+        try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+      }
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+      fs.rmSync(temp, { force: true });
     }
+  }
+
+  flushSync(): void {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = null;
+    try { this.writeAtomic(this.data); } catch { /* legacy background save is best effort */ }
   }
 
   private scheduleSave(): void {

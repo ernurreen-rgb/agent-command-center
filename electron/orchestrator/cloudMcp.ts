@@ -107,10 +107,10 @@ export const CLOUD_MCP_CACHE_SCOPE = 'private' as const;
 /**
  * SHA-256 of earlier built-in default prompts (normalized: LF line endings, trimmed).
  * A saved prompt equal to one of these was never customized by the user, so the current default
- * replaces it. Duet: the pre-PR #1 default (also the stale Settings UI copy). Dots: an old UI default.
+ * replaces it. Duet includes the PR #6 default without the standalone Dots handoff. Dots: an old UI default.
  */
 export const LEGACY_DEFAULT_PROMPT_SHA256: Record<CloudMcpAgent, readonly string[]> = {
-  // Prior defaults, including the last standalone read-only and operations prompts.
+  // Prior defaults from both release lines, including the two pre-merge prompts.
   duet: [
     '0059cbbf4b03c7e33cc8a4e6d4d326096e7b9a8653af169dda5e75dd6aba574f',
     'b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590',
@@ -118,6 +118,8 @@ export const LEGACY_DEFAULT_PROMPT_SHA256: Record<CloudMcpAgent, readonly string
     'ec64e15cc34df6d2a33300f369337701281d32817d4c1d94272854ec50f463fe',
     'bfca3069bda10a6341f72f85c606ed3f60cbf9270472d82f55e5212af61af3ea',
     '23cff8f106f232ec33edd53019a8bb7b580858a40f5ad98666dbbcc51be50aaf',
+    'a29552732e2c98c25a714df8d6accf3d5d568e01ada44e936d6b82983e2b1a33',
+    '02be94f85a144ec66f8cf75f7b0a24df573c9f9c84960e30a6fd87516a9fb141',
   ],
   dots: ['44c9b64ab7be2b608f92d6ec4b36f59e776a14dcbd2296778b737f0c039b6bbb'],
 };

@@ -26,6 +26,11 @@ const LEGACY_DUET_PROMPT = fs
   .readFileSync(path.join(__dirname, 'fixtures', 'legacy-duet-system-prompt.txt'), 'utf8')
   .replace(/\r\n/g, '\n');
 
+// Verbatim built-in prompt from main after PR #6, before the standalone handoff.
+const PR6_DUET_PROMPT = fs
+  .readFileSync(path.join(__dirname, 'fixtures', 'pr6-duet-system-prompt.txt'), 'utf8')
+  .replace(/\r\n/g, '\n').trim();
+
 const BASE_TOOLS = [
   'get_connection_status',
   'get_pending_tasks',
@@ -264,6 +269,22 @@ describe('StateStore upgrades an untouched pre-PR #1 Duet prompt', () => {
     expect(settings.dotsBridge.duetSystemPrompt).toBe(DEFAULT_DUET_SYSTEM_PROMPT);
     expect(settings.dotsBridge.systemPrompt).toBe('Custom Dots prompt');
     expect(settings.dotsBridge.enabled).toBe(true);
+  });
+
+  it('recognizes and migrates the exact PR #6 Duet default, including CRLF', () => {
+    const saved = PR6_DUET_PROMPT.replace(/\n/g, '\r\n');
+    expect(isLegacyDefaultPrompt('duet', saved)).toBe(true);
+    expect(resolveCloudPrompt('duet', saved)).toBe(DEFAULT_DUET_SYSTEM_PROMPT.trim());
+    writeState({duetSystemPrompt:saved});
+    expect(new StateStore(tmpDir).getSettings().dotsBridge.duetSystemPrompt).toBe(DEFAULT_DUET_SYSTEM_PROMPT);
+  });
+
+  it('does not migrate a customized PR #6 Duet prompt', () => {
+    const saved = PR6_DUET_PROMPT + '\nCustom instruction.';
+    expect(isLegacyDefaultPrompt('duet', saved)).toBe(false);
+    expect(resolveCloudPrompt('duet', saved)).toBe(saved);
+    writeState({duetSystemPrompt:saved});
+    expect(new StateStore(tmpDir).getSettings().dotsBridge.duetSystemPrompt).toBe(saved);
   });
 
   it('keeps a customized Duet prompt untouched', () => {

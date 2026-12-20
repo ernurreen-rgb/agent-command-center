@@ -1207,7 +1207,9 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
     const withoutReadonly = (prompt: string) => prompt.split('\n')
       .filter((l) => !READONLY_PROJECT_TOOLS.some((n) => l.startsWith('- \x60' + n + '\x60')))
       .join('\n');
-    const readonlyParent = DEFAULT_DUET_SYSTEM_PROMPT.split('\n')
+    const beforeStandalone = DEFAULT_DUET_SYSTEM_PROMPT.split('\n')
+      .filter(l=>!l.startsWith('- Для отдельного задания OpenAI Dots')).join('\n');
+    const readonlyParent = beforeStandalone.split('\n')
       .filter((l) => !l.startsWith('   - \x60get_pr_status('))
       .map((l) => l.startsWith('   - \x60get_team_status()')
         ? '   - \x60get_team_status()\x60 — проверить локальную команду' : l)
@@ -1215,7 +1217,9 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
     const previous = [
       [withoutReadonly(readonlyParent), 'b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590'],
       [readonlyParent, 'bfca3069bda10a6341f72f85c606ed3f60cbf9270472d82f55e5212af61af3ea'],
-      [withoutReadonly(DEFAULT_DUET_SYSTEM_PROMPT), '23cff8f106f232ec33edd53019a8bb7b580858a40f5ad98666dbbcc51be50aaf'],
+      [withoutReadonly(beforeStandalone), '23cff8f106f232ec33edd53019a8bb7b580858a40f5ad98666dbbcc51be50aaf'],
+      [beforeStandalone, 'a29552732e2c98c25a714df8d6accf3d5d568e01ada44e936d6b82983e2b1a33'],
+      [withoutReadonly(DEFAULT_DUET_SYSTEM_PROMPT), '02be94f85a144ec66f8cf75f7b0a24df573c9f9c84960e30a6fd87516a9fb141'],
     ];
     for (const [old, digest] of previous) {
       expect(createHash('sha256').update(old.trim()).digest('hex')).toBe(digest);
@@ -1228,6 +1232,11 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
     expect(getCloudControlToolDefs('Duet')).toHaveLength(13);
     const duetNames = new Set(getMcpToolsForAgent('duet').map(t => t.name));
     expect(duetNames.size).toBe(22);
+    const dotsNames=new Set(getMcpToolsForAgent('dots').map(t=>t.name));
+    expect(dotsNames.size).toBe(21);
+    expect(dotsNames.has('get_pr_status')).toBe(false);
+    expect(dotsNames.has('claim_task')).toBe(false);
+    expect(duetNames.has('claim_task')).toBe(false);
     expect(duetNames.has('get_pr_status')).toBe(true);
     for (const name of READONLY_PROJECT_TOOLS) expect(duetNames.has(name)).toBe(true);
   });
@@ -1786,13 +1795,28 @@ describe('readability on the real public repository', () => {
       'electron/orchestrator/projectReadonlyTools.ts','electron/orchestrator/projectReadonlyPaths.ts',
       'electron/orchestrator/driveSync.ts','docs/duet-readonly-tools.md','docs/AUDIT_AND_ROADMAP.md',
     ]);
-    const stats={files:files.length,changedFiles:0,rows:0,changed:0,blanked:0,marked:0,named:[] as
-      Array<{file:string;rows:number;changed:number;blanked:number;marked:number}>};
+    type FileReview={file:string;rows:number;changed:number;blanked:number;marked:number; reasons:Record<string,number>};
+    const stats={files:files.length,changedFiles:0,rows:0,changed:0,blanked:0,marked:0,
+      named:[] as FileReview[],maskedFiles:[] as FileReview[]};
+    // Report only known classes, not source prefixes, literals, rhs text or arbitrary identifiers.
+    const reasonFor = (row:string):string => {
+      if (row.includes('[REDACTED PRIVATE KEY]')) return 'private-key block';
+      if (row.includes('[OMITTED]')) return 'bounded long line';
+      const at=row.lastIndexOf('[REDACTED]');
+      if (at<0) return 'control cleanup';
+      const match=/([A-Za-z_][\w.-]{0,120})["']?\]?[ \t]*(?:\+=|:=|=|:|-=|\*=|\/=|%=|\?=|&=|\|=|\^=)[ \t]*$/.exec(row.slice(0,at));
+      const word=(match?.[1]??'').replace(/([a-z0-9])([A-Z])/g,'$1_$2')
+        .replace(/([A-Z])([A-Z][a-z])/g,'$1_$2').toLowerCase().replace(/[^a-z0-9]+/g,'_');
+      const raw=(match?.[1]??'').toLowerCase().replace(/[^a-z0-9]+/g,'_');
+      const known=/(?:^|_)(password|passwd|passphrase|pwd|secret|token|credentials?|api_key|apikey|access_key|private_key|client_key_data|auth)$/;
+      return known.exec(word)?.[1] ?? known.exec(raw)?.[1] ?? 'known masked value';
+    };
     expect(files.length).toBeGreaterThan(70);
     for(const file of files) {
       const text=fs.readFileSync(path.join(cwd,file),'utf8').replace(/^\uFEFF/,'');
       const source=text.match(/[^\n]*\n|[^\n]+$/g)?.map(line=>line.replace(/\r?\n$/,''))??[];
       let cursor=1, changed=0, blanked=0, marked=0;
+      const reasons:Record<string,number>=Object.create(null);
       while(cursor<=source.length) {
         const out=await readProjectFile(repoRoot,{path:file,start_line:cursor,max_lines:200});
         const lines=out.content.split('\n');
@@ -1805,13 +1829,16 @@ describe('readability on the real public repository', () => {
             changed++;
             if(raw.trim()&&!row.trim()) blanked++;
             if(row.includes('[REDACTED]')||row.includes('[REDACTED PRIVATE KEY]')) marked++;
+            const reason=reasonFor(row);
+            reasons[reason]=(reasons[reason]??0)+1;
           }
         }
         cursor+=out.lines_returned;
       }
       stats.rows+=source.length; stats.changed+=changed; stats.blanked+=blanked; stats.marked+=marked;
-      if(changed) stats.changedFiles++;
-      if(named.has(file)) stats.named.push({file,rows:source.length,changed,blanked,marked});
+      const review={file,rows:source.length,changed,blanked,marked,reasons};
+      if(changed) { stats.changedFiles++; stats.maskedFiles.push(review); }
+      if(named.has(file)) stats.named.push(review);
       if(file==='package.json'||file==='tsconfig.json') expect(changed).toBe(0);
     }
     expect(JSON.parse((await readProjectFile(repoRoot,{path:'package.json'})).content).private).toBe(true);

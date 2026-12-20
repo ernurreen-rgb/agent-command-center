@@ -11,6 +11,7 @@ import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
 import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
 import * as cli from '../electron/orchestrator/cliDetect';
 import * as runners from '../electron/orchestrator/runners';
+import * as worktrees from '../electron/orchestrator/worktree';
 
 const success = (outputText: string): runners.RunAgentResult => ({
   ok: true, aborted: false, outputText, exitCode: 0, usage: {},
@@ -27,10 +28,12 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
   let hook: http.Server | undefined;
   const cliRun = vi.spyOn(runners, 'runCliAgent');
   const stages: string[] = [];
+  const desktopDecision = vi.fn(async () => true);
   function newEngine() {
     return new OrchestratorEngine(state, dir, {
       onSnapshotChanged: (snapshot) => { const stage = snapshot.missions[0]?.pipeline?.stage; if (stage) stages.push(stage); },
       onStreamEvent: () => {}, onNotify: () => {}, onConfirmDotsConnection: async () => true,
+      onConfirmRemoteRun: desktopDecision,
     });
   }
   const mission = (id: string) => engine.getSnapshot().missions.find((m) => m.id === id)!;
@@ -49,6 +52,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     fs.writeFileSync(path.join(project, 'sample'), 'baseline\n');
     git('add', 'sample'); git('commit', '-m', 'fixture');
     stages.length = 0;
+    desktopDecision.mockReset().mockResolvedValue(true);
     const store = new StateStore(state);
     const defaults = store.getSettings();
     store.updateSettings({
@@ -114,18 +118,18 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     });
   }
 
-  async function rpc(agent: AgentId, key: string, method: string, params: object) {
-    const res = await postLocal(agent === 'duet' ? '/mcp/duet' : '/mcp',
+  async function rpc(agent: AgentId | 'worker', key: string, method: string, params: object) {
+    const res = await postLocal(agent === 'duet' ? '/mcp/duet' : agent === 'worker' ? '/mcp/worker' : '/mcp',
       JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), key);
     expect(res.status).toBe(200);
     const json = JSON.parse(res.body); expect(json.error).toBeUndefined();
     return json.result;
   }
-  async function tool(agent: 'dots' | 'duet', key: string, name: string, args: object = {}) {
+  async function tool(agent: 'dots' | 'duet' | 'worker', key: string, name: string, args: object = {}) {
     return JSON.parse((await rpc(agent, key, 'tools/call', { name, arguments: args })).content[0].text);
   }
   // Exercise normal client registration + desktop consent + PKCE. All HTTP stays on loopback.
-  async function connectDots() {
+  async function connectDots(worker = false) {
     const redirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
     const reg = await postLocal('/oauth/register',
       JSON.stringify({ client_name: 'ChatGPT Test', redirect_uris: [redirect], token_endpoint_auth_method: 'none' }));
@@ -133,7 +137,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     const { client_id } = JSON.parse(reg.body);
     const verifier = crypto.randomBytes(32).toString('base64url');
     const auth = await postLocal('/oauth/authorize', new URLSearchParams({
-      client_id, redirect_uri: redirect, state: 'fixture', decision: 'approve',
+      client_id, redirect_uri: redirect, state: 'fixture', decision: 'approve', ...(worker ? {resource:base+'/mcp/worker'} : {}),
       code_challenge_method: 'S256', code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'),
     }));
     expect(auth.status).toBe(302);
@@ -169,6 +173,127 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     });
     return { events, url: 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/hook' };
   }
+
+  it.each(['delegate_to_local_agent', 'start_mission'] as const)(
+    '%s queues just one authenticated Dots worker, streams public progress and notifies Duet', async (name) => {
+      const dots = await connectDots(true);
+      const { events, url } = await receiver();
+      const settings = engine.getSnapshot().settings;
+      engine.updateSettings({ workspaceMode: 'worktree',
+        remoteControl: { ...settings.remoteControl, requireDesktopConfirm: true },
+        dotsBridge: { ...settings.dotsBridge, duetWebhookUrl: url } });
+      engine.updateProjectContext(project, { memory: 'fixture-private-project-memory' });
+      const other = engine.createMission({ title: 'unrelated local work', chiefAgent: 'codex' });
+      const args = name === 'start_mission' ? { chief_agent: 'dots', title: 'Fixture' } : { target_agent: 'dots', task_title: 'Fixture' };
+      const sub = await rpc('worker', dots, 'events/subscribe', { name: 'app.message.created', arguments: { channel: 'default' },
+        delivery: { url, secret: 'whsec_' + crypto.randomBytes(32).toString('base64') } });
+      expect(sub.id).toBeTruthy();
+      await rpc('duet', duetKey, 'events/subscribe', {name:'app.message.created',delivery:{url,secret:'fixture-owner-secret'}});
+      const started = await tool('duet', duetKey, name, { ...args, prompt: 'Summarize the sample' });
+      expect(started).toMatchObject({ ok: true, agent: 'dots', queued: true, project_path: project });
+      const id = started.mission_id, m = mission(id);
+      expect(id).not.toBe(other.id);
+      expect(mission(other.id).directives).toHaveLength(0);
+      expect(m).toMatchObject({ dotsWorkerOnly: true, missionMode: 'chief', chiefAgent: 'dots', remoteSource: 'duet', workspaceMode: 'direct' });
+      expect(m.worktreePath).toBeUndefined();
+      expect(m.runs.map(r => [r.agent,r.isChief])).toEqual([['dots',false]]);
+      expect(desktopDecision).toHaveBeenCalledWith(expect.objectContaining({ sourceAgent:'duet', action:name }));
+      const [task] = (await tool('worker', dots, 'get_pending_tasks')).tasks;
+      expect(task).toMatchObject({ mission_id:id, from:'duet', title:'Fixture', prompt:'Summarize the sample' });
+      await vi.waitFor(() => expect(events).toHaveLength(1), eventWait);
+      expect(events[0].data).toMatchObject({channel:'default'});
+      expect(JSON.stringify(events[0])).not.toContain(task.prompt); expect(events[0].data.task_id).toBeUndefined();
+      expect((await tool('worker', dots, 'claim_task',{task_id:task.task_id,attempt_id:'execution'})).claimed).toBe(true);
+      expect((await tool('worker', dots, 'report_task_progress', { task_id:task.task_id, message:'Sample checked' })).ok).toBe(true);
+      const feed = () => tool('duet', duetKey, 'get_mission_feed', { mission_id:id });
+      expect((await feed()).entries).toContainEqual(expect.objectContaining({ text:'[progress dots] Sample checked' }));
+      const failed = name === 'delegate_to_local_agent';
+      await tool('worker', dots, 'reply_to_task', { task_id:task.task_id, response:'Synthetic result', status:failed?'failed':'completed' });
+      await vi.waitFor(() => expect(mission(id).status).toBe(failed?'failed':'completed'), eventWait);
+      expect((await feed()).entries.some((e: { text: string }) => e.text.includes('[dots → duet') && e.text.includes('Synthetic result'))).toBe(true);
+      await vi.waitFor(() => expect(events).toHaveLength(2),eventWait);
+      expect(events[1].data).toMatchObject({event:'mission_'+mission(id).status,mission_id:id,remote_source:'duet'});
+      expect((await tool('worker',dots,'reply_to_task',{ task_id:task.task_id,response:'Second receipt' })).ok).toBe(false);
+      expect(cliRun).not.toHaveBeenCalled();
+    });
+
+  it('reserves the Dots worker role and refuses unsupported selectors or an unscoped caller', async () => {
+    const dots = await connectDots(true);
+    const cfg = engine.getSnapshot().settings;
+    engine.updateSettings({ dotsBridge:{ ...cfg.dotsBridge,requireOAuth:false } });
+    const args = { chief_agent:'dots',prompt:'Read the fixture' };
+    expect((await tool('duet','','start_mission',args)).ok).toBe(false);
+    expect((await tool('dots',await connectDots(),'start_mission',args)).ok).toBe(false);
+    expect((await tool('duet',duetKey,'start_mission',{ ...args, dots_model:'example' })).ok).toBe(false);
+    expect((await tool('duet',duetKey,'start_mission',{ ...args, mission_mode:'pipeline' })).ok).toBe(false);
+    expect((await tool('duet',duetKey,'start_mission',{ ...args, project_path:dir })).ok).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect((await tool('duet',duetKey,'start_mission',args)).ok).toBe(false); // no anonymous bridge for standalone
+    engine.updateSettings({dotsBridge:{...cfg.dotsBridge,requireOAuth:true}});
+    const { mission_id } = await tool('duet',duetKey,'start_mission',args);
+    const [t] = (await tool('worker',dots,'get_pending_tasks')).tasks;
+    for (const [name, params] of [
+      ['delegate_to_local_agent',{ target_agent:'codex', task_title:'Fixture', prompt:'fixture' }],
+      ['answer_approval',{ approval_id:'fixture', option:'yes' }], ['read_memory',{}],
+      ['start_mission',{ chief_agent:'claude', prompt:'fixture' }],
+    ] as const) expect((await tool('worker',dots,name,params)).ok).toBe(false);
+    expect((await postLocal('/mcp', JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'get_pending_tasks'}}))).status).toBe(401);
+    expect((await tool('duet',duetKey,'start_mission',args)).mission_id).toBe(mission_id); // identical retry
+    expect((await tool('duet',duetKey,'start_mission',{...args,request_id:'distinct'})).ok).toBe(false);
+    expect((await tool('duet',duetKey,'stop_mission',{ mission_id })).ok).toBe(true);
+    expect((await tool('worker',dots,'reply_to_task',{ task_id:t.task_id,response:'late result' })).ok).toBe(false);
+    expect(mission(mission_id).status).toBe('aborted');
+    expect((await tool('duet',duetKey,'send_directive',{ mission_id,text:'follow-up' })).ok).toBe(false);
+    expect(cliRun).not.toHaveBeenCalled();
+  });
+
+  it('keeps local target routing and the audit trail without passing a bridge credential into tasks or feed', async () => {
+    const dots = await connectDots(true), cfg = engine.getSnapshot().settings;
+    const mirror = path.join(dir, 'synthetic-mirror');
+    engine.updateSettings({ driveSync:{ ...cfg.driveSync,enabled:true,rootPath:mirror } });
+    const m = engine.createMission({ title:'Existing local mission', chiefAgent:'claude', missionMode:'chief' });
+    const receipt = await tool('duet',duetKey,'delegate_to_local_agent',{
+      target_agent:'dots', task_title:'Fixture', prompt:'Synthetic token: '+duetKey });
+    const [t] = (await tool('worker',dots,'get_pending_tasks')).tasks;
+    expect((await tool('worker',dots,'claim_task',{task_id:t.task_id,attempt_id:'execution'})).claimed).toBe(true);
+    expect(t.prompt).toContain('[REDACTED]'); expect(t.prompt).not.toContain(duetKey);
+    await tool('worker',dots,'reply_to_task',{ task_id:t.task_id,response:'Result '+duetKey });
+    await vi.waitFor(() => expect(mission(receipt.mission_id).status).toBe('completed'),eventWait);
+    const feed = await tool('duet',duetKey,'get_mission_feed',{ mission_id:receipt.mission_id,include_run_output:true });
+    expect(JSON.stringify(feed)).not.toContain(duetKey);
+    await vi.waitFor(() => {
+      const logs = path.join(mirror,'remote-log');
+      const log = fs.readFileSync(path.join(logs,fs.readdirSync(logs)[0]),'utf8');
+      expect(log).toContain('Claude Duet · delegate_to_local_agent · Duet → Dots');
+      expect(log).not.toContain(duetKey);
+    },eventWait);
+    const local = await tool('dots',await connectDots(),'delegate_to_local_agent',{ target_agent:'codex',task_title:'Fixture',prompt:'Review sample' });
+    expect(local).toMatchObject({ ok:true,agent:'codex' });
+    expect(cliRun.mock.calls.map(([o]) => [o.agent,o.missionId])).toEqual([['codex',m.id]]);
+    expect(mission(receipt.mission_id).runs).toHaveLength(1);
+  });
+
+  it('checks pause, connection, desktop denial and a pause while confirmation is open before enqueueing', async () => {
+    const rc = engine.getSnapshot().settings.remoteControl;
+    const start = () => tool('duet',duetKey,'delegate_to_local_agent',{ target_agent:'dots', task_title:'Fixture', prompt:'Read fixture' });
+    expect((await start()).ok).toBe(false); // no connected Dots identity
+    await connectDots(true);
+    engine.updateSettings({ remoteControl:{ ...rc,paused:true,requireDesktopConfirm:true } });
+    expect((await start()).ok).toBe(false);
+    expect(desktopDecision).not.toHaveBeenCalled();
+    engine.updateSettings({ remoteControl:{ ...rc,paused:false,requireDesktopConfirm:true } });
+    desktopDecision.mockResolvedValueOnce(false);
+    expect((await start()).ok).toBe(false);
+    let allow!: () => void;
+    desktopDecision.mockImplementationOnce(() => new Promise<boolean>(resolve => { allow = () => resolve(true); }));
+    const pending = start();
+    await vi.waitFor(() => expect(allow).toBeTypeOf('function'),eventWait);
+    engine.updateSettings({ remoteControl:{ ...rc,paused:true,requireDesktopConfirm:true } });
+    allow();
+    expect((await pending).ok).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect(cliRun).not.toHaveBeenCalled();
+  });
 
   it('uses real Dots task/reply, full worker output, mission diff, and an independently actionable Duet webhook approval', async () => {
     const dots = await connectDots();
@@ -332,6 +457,156 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(m.reports.some((report) => report.status === 'needs_approval')).toBe(false);
     expect((await engine.sendDirective({ missionId, text: 'поздняя директива' })).ok).toBe(false);
     expect(m.status).toBe('aborted');
+  });
+
+  async function expectCleanDelete(id: string, beforeAwait?: () => void) {
+    const cleanup = vi.spyOn(worktrees, 'removeMissionWorktree');
+    try {
+      const deletion = engine.deleteMission(id,true);
+      beforeAwait?.();
+      const ok = await deletion;
+      const detail = await cleanup.mock.results.at(-1)?.value;
+      expect(ok, detail?.message ?? 'Deletion did not reach worktree cleanup.').toBe(true);
+    } finally { cleanup.mockRestore(); }
+  }
+
+  function holdWorktree() {
+    const create = worktrees.createMissionWorktree;
+    let release!: () => void, created!: (path: string) => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const ready = new Promise<string>(r => { created = r; });
+    const spy = vi.spyOn(worktrees, 'createMissionWorktree').mockImplementationOnce(async (...args) => {
+      const wt = await create(...args);
+      created(wt.worktreePath);
+      await gate;
+      return wt;
+    });
+    return { ready, release: () => { release(); spy.mockRestore(); } };
+  }
+
+  it('acknowledges Stop during chief preparation and never dispatches the stopped directive', async () => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirective({text:'fixture',chiefAgent:'codex',missionMode:'chief',workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    try {
+      await prep.ready;
+      expect(m.status).toBe('running');
+      expect(await tool('duet',duetKey,'stop_mission',{mission_id:m.id})).toMatchObject({ok:true,status:'aborted'});
+      expect((await engine.sendDirective({missionId:m.id,text:'overlap'})).ok).toBe(false);
+    } finally { prep.release(); }
+    expect(await launch).toMatchObject({ok:false,missionId:m.id});
+    expect(m).toMatchObject({status:'aborted',directives:[],runs:[],worktreeOwned:true});
+    expect(cliRun).not.toHaveBeenCalled();
+  });
+
+  it.each(['chief','pipeline'] as const)('persists the owned %s worktree on withdrawn approval and cleans only that checkout', async mode => {
+    engine.updateSettings({pipeline:localRoles});
+    const prep = holdWorktree();
+    let approved = true;
+    const launch = engine.sendDirective({text:'fixture',chiefAgent:'codex',missionMode:mode,workspaceMode:'worktree',
+      source:'duet',current:()=>approved});
+    let worktree: string;
+    try { worktree = await prep.ready; approved = false; } finally { prep.release(); }
+    expect((await launch).ok).toBe(false);
+    const [m] = engine.getSnapshot().missions;
+    const reloaded = new StateStore(state).getMission(m.id);
+    expect(reloaded).toMatchObject({status:'aborted',worktreePath:worktree,worktreeOwned:true});
+    expect(cliRun).not.toHaveBeenCalled();
+    const unrelated = path.join(dir,'unrelated');
+    execFileSync('git',['worktree','add','-b','other-tree',unrelated],{cwd:project,stdio:'pipe'});
+    fs.writeFileSync(path.join(unrelated,'draft'),'keep');
+    fs.writeFileSync(path.join(worktree,'draft'),'keep too');
+    expect(await engine.deleteMission(m.id,true)).toBe(false);
+    expect(fs.readFileSync(path.join(worktree,'draft'),'utf8')).toBe('keep too');
+    expect(mission(m.id).worktreePath).toBe(worktree);
+    fs.unlinkSync(path.join(worktree,'draft')); // synthetic owner removed its draft
+    await expectCleanDelete(m.id);
+    expect(fs.existsSync(worktree)).toBe(false);
+    expect(execFileSync('git',['branch','--list',m.worktreeBranch!],{cwd:project,encoding:'utf8'}).trim()).toBe('');
+    expect(fs.readFileSync(path.join(unrelated,'draft'),'utf8')).toBe('keep');
+  });
+
+  it('waits for pending chief preparation when deleting a mission', async () => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirective({text:'fixture',chiefAgent:'codex',missionMode:'chief',workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    let worktree: string;
+    try {
+      worktree = await prep.ready;
+      await expectCleanDelete(m.id,prep.release);
+    } finally { prep.release(); }
+    expect((await launch).ok).toBe(false);
+    expect(fs.existsSync(worktree)).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect(cliRun).not.toHaveBeenCalled();
+  });
+
+  it.each(['Stop', 'Delete', 'Shutdown'] as const)('cleans a direct worktree on %s during preparation without dispatch', async action => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirectMessage({targetAgent:'codex', text:'direct fixture', workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    let checkout: string;
+    let finish: Promise<boolean | void> | undefined;
+    try {
+      checkout = await prep.ready;
+      expect(m.status).toBe('running');
+      expect((await engine.sendDirectMessage({missionId:m.id, targetAgent:'claude', text:'overlap'})).ok).toBe(false);
+      expect((await engine.sendDirective({missionId:m.id,text:'overlap'})).ok).toBe(false);
+      if (action === 'Delete') finish = engine.deleteMission(m.id,true);
+      else if (action === 'Shutdown') finish = engine.shutdown();
+      else engine.abortMission(m.id);
+    } finally { prep.release(); }
+    expect(await launch).toMatchObject({ok:false,missionId:m.id});
+    if (action === 'Delete') expect(await finish).toBe(true);
+    else await finish;
+    expect(fs.existsSync(checkout)).toBe(false);
+    expect(cliRun).not.toHaveBeenCalled();
+    const saved = new StateStore(state).getMission(m.id);
+    if (action === 'Delete') expect(engine.getSnapshot().missions).toHaveLength(0);
+    else {
+      expect(saved).toMatchObject({status:'aborted',directives:[],runs:[]});
+      expect(saved?.worktreePath).toBeUndefined();
+    }
+    if (action === 'Shutdown') {
+      expect((await engine.sendDirectMessage({targetAgent:'codex',text:'late'})).ok).toBe(false);
+    }
+  });
+
+  it('retains changes in the stopped direct checkout rather than removing it', async () => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirectMessage({targetAgent:'codex',text:'direct fixture',workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    let draft: string;
+    try {
+      draft = path.join(await prep.ready, 'draft.txt');
+      fs.writeFileSync(draft, 'keep');
+      engine.abortMission(m.id);
+    } finally { prep.release(); }
+    expect((await launch).ok).toBe(false);
+    expect(fs.readFileSync(draft,'utf8')).toBe('keep');
+    expect(new StateStore(state).getMission(m.id)).toMatchObject({status:'aborted',worktreeOwned:true});
+    expect(cliRun).not.toHaveBeenCalled();
+  });
+
+  it.each(['legacy','missing'] as const)('deletes only the mission record for a %s worktree when requested', async status => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirectMessage({targetAgent:'codex',text:'direct fixture',workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    let checkout: string;
+    try { checkout = await prep.ready; } finally { prep.release(); }
+    expect((await launch).ok).toBe(true);
+    await vi.waitFor(() => expect(m.status).not.toBe('running'), stageWait);
+    const branch = m.worktreeBranch!;
+    if (status === 'legacy') {
+      m.worktreeOwned = undefined;
+      fs.writeFileSync(path.join(checkout,'draft'),'keep');
+    } else execFileSync('git',['worktree','remove',checkout],{cwd:project,stdio:'pipe'});
+    expect(await engine.deleteMission(m.id,true)).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(1);
+    expect(await engine.deleteMission(m.id,false)).toBe(true);
+    expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect(execFileSync('git',['branch','--list',branch],{cwd:project,encoding:'utf8'})).toContain(branch);
+    if (status === 'legacy') expect(fs.readFileSync(path.join(checkout,'draft'),'utf8')).toBe('keep');
   });
 
   it('does not dispatch a worker after shutdown during initial worktree setup', async () => {
