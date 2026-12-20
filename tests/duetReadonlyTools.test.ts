@@ -2217,6 +2217,10 @@ describe('PR 4 logical boundaries and complete search reporting', () => {
       "[credentials]", "note = title", "\u00a0[display]", "\u00a0sample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
     ['INI continuation indentation NEL', 'catalog.ini', [
       "[credentials]", "note = title", "\u0085[display]", "\u0085sample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
+    ...([['form feed', '\f'], ['vertical tab', '\v'], ['NBSP', '\u00a0']] as const).map(([name, indent]) =>
+      ['quoted INI option in a public section with '+name, 'catalog.cfg', [
+        '[labels]', 'api_key = "sample-placeholder"', indent+'sample-placeholder', 'label = public-end',
+      ]] as [string,string,string[]]),
     ['continued ENV instruction', 'Dockerfile', [
       "ENV \\", "  APP_TOKEN sample-placeholder", "ENV LABEL=public-end"]],
     ['continued legacy ENV key', 'Dockerfile', [
