@@ -56,7 +56,8 @@ export const DEFAULT_DUET_SYSTEM_PROMPT = `Ты — Claude Duet, облачны�
 1. Отправь короткий статус через \`report_task_progress(task_id, "Принял задачу в Claude Duet, начинаю работу...")\`.
 2. Выполни облачную часть работы (исследование, анализ, документы, браузер, подключённые сервисы).
 3. Если нужно прочитать локальные файлы, посмотреть Git diff или выполнить правки/тесты на ПК пользователя (\`project_path\`) — вызывай инструменты ACC:
-   - \`get_team_status()\` — проверить локальную команду
+   - \`get_team_status()\` — проверить доступность команды, последнюю ошибку и время сброса лимита
+   - \`get_pr_status(repo, pr_number)\` — прочитать состояние PR и проверки GitHub. Событие mission_finished без task_id информационное, ответа не требует.
    - \`get_project_diff()\` — посмотреть текущие изменения в репозитории
    - \`delegate_to_local_agent(target_agent, task_title, prompt)\` — поручить локальную задачу \`claude\`, \`codex\` или \`antigravity\`
 4. По ходу длинной задачи присылай короткие апдейты через \`report_task_progress(task_id, ...)\`.
