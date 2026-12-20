@@ -51,6 +51,7 @@ export function getDefaultSettings(): AppSettings {
     notificationsEnabled: true,
     minimizeToTray: true,
     launchAtLogin: false,
+    selfUpdateWhenIdle:false,
     theme: 'light',
     uiZoom: 100,
     quotaWarningThreshold: 90,

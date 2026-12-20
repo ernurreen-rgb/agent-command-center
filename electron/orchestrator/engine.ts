@@ -412,6 +412,19 @@ export class OrchestratorEngine {
     });
   }
 
+  idleForSelfUpdate():boolean {
+    const s=this.store.getSettings(), status=this.dotsBridge.getStatus();
+    return s.selfUpdateWhenIdle===true && !this.isShutdown && !this.activeKillers.size && !this.runKillers.size &&
+      !this.pendingApprovals.size && !this.preparing.size && !this.deleting.size && !this.pendingProjectReads.size &&
+      !status.pendingTasksCount && !status.duetPendingTasksCount && !this.standalone.busy() &&
+      !this.store.getMissions().some(m=>m.status==='running'||m.status==='waiting_approval'||m.runs.some(r=>r.status==='running'));
+  }
+  reportSelfUpdateFailure(message:string,version='') {
+    const settings=this.store.getSettings();
+    if(settings.notificationsEnabled) this.callbacks.onNotify('Обновление ACC',message);
+    if(settings.remoteControl.wakeDuetOnEvents) void this.dotsBridge.fireDuetWake(message,
+      {event:'self_update_failed',status:'failed'},{force:true,transition:'self-update:'+version});
+  }
   async init(): Promise<void> {
     await this.bridge.start();
     const dotsCfg = this.store.getSettings().dotsBridge;

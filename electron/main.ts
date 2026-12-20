@@ -16,6 +16,8 @@ import {
   Tray,
   webContents,
 } from 'electron';
+import {prepareIdleUpdate,startHandoff,handoffActive,consumeUpdateError} from './orchestrator/selfUpdate';
+import {resolveNodeExe} from './orchestrator/cliDetect';
 import { approvalPage } from './orchestrator/approvalReview';
 import { OrchestratorEngine } from './orchestrator/engine';
 import { LocalPreviewServer } from './orchestrator/previewServer';
@@ -871,7 +873,9 @@ function registerIpcHandlers(): void {
   });
 }
 
-const gotLock = app.requestSingleInstanceLock();
+const gotLock = !(!app.isPackaged && process.platform==='win32' && handoffActive(app.getAppPath())) && app.requestSingleInstanceLock();
+let selfUpdateTimer:NodeJS.Timeout|undefined;
+let checkingUpdate=false, nextUpdateAttempt=0;
 if (!gotLock) {
   app.quit();
 } else {
@@ -1055,6 +1059,22 @@ if (!gotLock) {
     }, bridgeResourcesDir);
 
     await engine.init();
+    if(process.platform==='win32' && !app.isPackaged && !process.env.VITE_DEV_SERVER_URL) {
+      if(consumeUpdateError(appRootDir)) engine.reportSelfUpdateFailure('Не удалось применить подготовленное обновление ACC.');
+      const poll=async()=>{
+        const idle=()=>!isQuitting && engine?.idleForSelfUpdate()===true;
+        if(checkingUpdate || Date.now()<nextUpdateAttempt || !idle()) return;
+        checkingUpdate=true;
+        try {
+          const node=resolveNodeExe();
+          await prepareIdleUpdate({root:appRootDir,node,idle,failed:(message,target)=>{
+            nextUpdateAttempt=Date.now()+60*60_000;engine?.reportSelfUpdateFailure(message,target);
+          },handoff:p=>startHandoff(p,node,idle,()=>{isQuitting=true;app.quit();})});
+        } finally { checkingUpdate=false; }
+      };
+      selfUpdateTimer=setInterval(()=>void poll(),5*60_000);selfUpdateTimer.unref();
+      void poll();
+    }
     if (engine.getSnapshot().settings.launchAtLogin) {
       try {
         app.setLoginItemSettings({
@@ -1088,6 +1108,7 @@ if (!gotLock) {
   let flushing: Promise<void> | undefined;
   let flushed = false;
   app.on('before-quit', (event) => {
+    clearInterval(selfUpdateTimer);
     isQuitting = true;
     destroyTray();
     previewServer?.stop();

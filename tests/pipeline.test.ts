@@ -174,6 +174,28 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     return { events, url: 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/hook' };
   }
 
+  it('requires desktop opt-in and defers self-update through a live turn and its acceptance card',async()=>{
+    expect(engine.getSnapshot().settings.selfUpdateWhenIdle).toBe(false);
+    expect(engine.idleForSelfUpdate()).toBe(false);
+    engine.updateSettings({selfUpdateWhenIdle:true,pipeline:localRoles});
+    expect(engine.idleForSelfUpdate()).toBe(true);
+    let finish!:(r:runners.RunAgentResult)=>void;
+    cliRun.mockImplementationOnce(()=>new Promise(r=>{finish=r;}));
+    const {missionId}=await engine.sendDirective({text:'local update fixture'});
+    await vi.waitFor(()=>expect(finish).toBeTypeOf('function'),stageWait);expect(engine.idleForSelfUpdate()).toBe(false);
+    finish(success('done'));await finishAt(missionId,'duet_acceptance');expect(engine.idleForSelfUpdate()).toBe(false);
+    expect(engine.resolveApproval(mission(missionId).approvals.at(-1)!.id,ACCEPT,undefined,'user')).toEqual({ok:true});
+    await vi.waitFor(()=>expect(engine.idleForSelfUpdate()).toBe(true),stageWait);
+    engine.updateSettings({selfUpdateWhenIdle:false});expect(engine.idleForSelfUpdate()).toBe(false);
+  });
+  it('sends an update failure to the configured Duet receiver without command output',async()=>{
+    const {events,url}=await receiver(),settings=engine.getSnapshot().settings;
+    engine.updateSettings({dotsBridge:{...settings.dotsBridge,duetWebhookUrl:url}});
+    engine.reportSelfUpdateFailure('Не удалось подготовить обновление. Текущая версия продолжает работать.','fixture');
+    await vi.waitFor(()=>expect(events).toHaveLength(1),eventWait);
+    expect(events[0]).toMatchObject({event:'self_update_failed',status:'failed',mission_id:''});
+  });
+
   it.each(['delegate_to_local_agent', 'start_mission'] as const)(
     '%s queues just one authenticated Dots worker, streams public progress and notifies Duet', async (name) => {
       const dots = await connectDots(true);
