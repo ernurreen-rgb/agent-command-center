@@ -110,8 +110,15 @@ export const CLOUD_MCP_CACHE_SCOPE = 'private' as const;
  * replaces it. Duet: the pre-PR #1 default (also the stale Settings UI copy). Dots: an old UI default.
  */
 export const LEGACY_DEFAULT_PROMPT_SHA256: Record<CloudMcpAgent, readonly string[]> = {
-  // Supplied release fingerprint plus the independently measured 28b0f21 checkout default.
-  duet: ['0059cbbf4b03c7e33cc8a4e6d4d326096e7b9a8653af169dda5e75dd6aba574f', 'b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590', '3c924851f168a08bf46a8290dced25e937ab8965d1e768cef936a415f74ff2fe', 'ec64e15cc34df6d2a33300f369337701281d32817d4c1d94272854ec50f463fe'],
+  // Prior defaults, including the last standalone read-only and operations prompts.
+  duet: [
+    '0059cbbf4b03c7e33cc8a4e6d4d326096e7b9a8653af169dda5e75dd6aba574f',
+    'b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590',
+    '3c924851f168a08bf46a8290dced25e937ab8965d1e768cef936a415f74ff2fe',
+    'ec64e15cc34df6d2a33300f369337701281d32817d4c1d94272854ec50f463fe',
+    'bfca3069bda10a6341f72f85c606ed3f60cbf9270472d82f55e5212af61af3ea',
+    '23cff8f106f232ec33edd53019a8bb7b580858a40f5ad98666dbbcc51be50aaf',
+  ],
   dots: ['44c9b64ab7be2b608f92d6ec4b36f59e776a14dcbd2296778b737f0c039b6bbb'],
 };
 

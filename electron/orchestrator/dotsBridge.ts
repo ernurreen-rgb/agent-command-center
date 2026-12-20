@@ -15,7 +15,8 @@ import {
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PanelSessions, credentialBinding, type Binding } from './panelSessions';
 import { statusPage, loginPage, type PanelData } from './statusPanel';
-import { STATE_EVENTS, shortPublic } from './missionNotice';
+import { prStatusTool } from './prStatus';
+import { reportPreview, STATE_EVENTS, shortPublic } from './missionNotice';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -112,6 +113,7 @@ export interface DotsBridgeCallbacks {
   onWakeAttempt?: (safeLine: string) => void;
   onStatusChanged: () => void;
   onGetTeamStatus: () => Promise<unknown>;
+  onGetPrStatus?: (args: Record<string, unknown>) => Promise<unknown>;
   onGetProjectDiff: () => Promise<unknown>;
   onDelegateLocal: (payload: {
     sourceAgent?: CloudBridgeAgent;
@@ -558,7 +560,7 @@ export function getMcpToolsForAgent(agent: CloudBridgeAgent) {
     },
     {
       name: 'get_team_status',
-      description: 'Check installed local AI agents, active mission, and live busy/idle state in ACC.',
+      description: 'Check team installation, live state, availability, last error category and time, and known limit reset.',
       inputSchema: { type: 'object', properties: {} },
     },
     {
@@ -566,6 +568,7 @@ export function getMcpToolsForAgent(agent: CloudBridgeAgent) {
       description: 'Inspect current Git changed files and unified diff in the active ACC mission workspace.',
       inputSchema: { type: 'object', properties: {} },
     },
+    ...(agent === 'duet' ? [prStatusTool] : []),
     ...getCloudControlToolDefs(agentLabel),
   ];
 }
@@ -611,6 +614,10 @@ function getMcpEventCatalogForAgent(agent: CloudBridgeAgent) {
       payloadSchema: {
         type: 'object',
         properties: {
+          ...(agent === 'duet' ? {
+            event: { type: 'string', description: 'mission_finished is informational; it has no task_id and needs no reply.' },
+            status: { type: 'string' }, remote_source: { type: 'string' }, last_report_summary: { type: 'string' },
+          } : {}),
           task_id: { type: 'string' },
           mission_id: { type: 'string' },
           channel: { type: 'string' },
@@ -2817,6 +2824,10 @@ export class DotsBridgeServer {
       });
     }
 
+    if (name === 'get_pr_status' && cloudAgent === 'duet') {
+      if (!duetCredential || !this.callbacks.onGetPrStatus) return { ok: false, error: 'Requires an authenticated Duet connection and a configured PR reader.' };
+      return this.callbacks.onGetPrStatus(args);
+    }
     if (name === 'get_team_status') {
       return this.callbacks.onGetTeamStatus();
     }
@@ -2877,7 +2888,9 @@ export class DotsBridgeServer {
       mission_id: id,
       title: clean(details.title),
       status: clean(details.status, 80),
-      last_report_summary: clean(details.last_report_summary ?? details.summary, 500),
+      last_report_summary: event === 'mission_finished'
+        ? reportPreview(typeof details.last_report_summary === 'string' ? details.last_report_summary : '', s => this.redactForSharing(s))
+        : clean(details.last_report_summary ?? details.summary, 500),
       ...(details.report_title ? { report_title: clean(details.report_title) } : {}),
       ...(details.approval_id ? { approval_id: clean(details.approval_id, 140) } : {}),
       ...(details.approval_title ? { approval_title: clean(details.approval_title, 160) } : {}),
@@ -2990,6 +3003,7 @@ export class DotsBridgeServer {
             (s) =>
               s.agent === 'duet' &&
               s.eventName === 'app.message.created' &&
+              (event !== 'mission_finished' || s.channel === 'duet') &&
               Date.parse(s.refreshBefore) > Date.now() &&
               isAllowedRedirectUri(s.url)
           )

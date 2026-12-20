@@ -36,7 +36,7 @@ const BASE_TOOLS = [
   'get_team_status',
   'get_project_diff',
 ];
-const ALL_TOOLS = [...BASE_TOOLS, ...CLOUD_CONTROL_TOOLS];
+const ALL_TOOLS = [...BASE_TOOLS, 'get_pr_status', ...CLOUD_CONTROL_TOOLS];
 
 function settingsWith(overrides: Partial<DotsBridgeSettings> = {}): DotsBridgeSettings {
   return {
@@ -140,10 +140,10 @@ describe('Duet /mcp/duet tool list is stable', () => {
     await record({ sessionId: 'acc-duet-unknown-0000' });
     const last = await record({ auth: 'x-api-key' });
 
-    // The exact list: 8 base tools + 13 cloud control tools, no duplicates, nothing conditional.
+    // 8 base tools + the Duet-only PR reader + 13 cloud-control tools.
     const names = (last.json.result.tools as Array<{ name: string }>).map((t) => t.name);
     expect(names).toEqual(ALL_TOOLS);
-    expect(new Set(names).size).toBe(21);
+    expect(new Set(names).size).toBe(22);
     expect(new Set(seen).size).toBe(1);
     expect(last.json.result).toMatchObject({
       resultType: 'complete',
@@ -197,7 +197,7 @@ describe('Duet /mcp/duet tool list is stable', () => {
       return String(init.json.result.instructions);
     };
 
-    // Untouched old default -> current default (which already names all 21 tools).
+    // An untouched saved default upgrades to the combined Duet catalogue.
     const legacy = await instructionsFor(LEGACY_DUET_PROMPT);
     expect(legacy).toBe(DEFAULT_DUET_SYSTEM_PROMPT.trim());
     // Same with Windows line endings, as it can come back from the settings file.
@@ -227,7 +227,8 @@ describe('cloud MCP prompt helpers', () => {
     const duetTools = getMcpToolsForAgent('duet');
     expect(withToolCatalogue(DEFAULT_DUET_SYSTEM_PROMPT, duetTools)).toBe(DEFAULT_DUET_SYSTEM_PROMPT);
     const dotsInstructions = withToolCatalogue(DEFAULT_DOTS_SYSTEM_PROMPT, getMcpToolsForAgent('dots'));
-    for (const name of ALL_TOOLS) expect(dotsInstructions).toContain(name);
+    expect(dotsInstructions).not.toContain('get_pr_status');
+    for (const name of [...BASE_TOOLS, ...CLOUD_CONTROL_TOOLS]) expect(dotsInstructions).toContain(name);
   });
 
   it('Settings UI has no inline copy of the prompts (single shared source)', () => {

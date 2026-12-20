@@ -52,6 +52,7 @@ describe('Duet control tools over /mcp/duet', () => {
       },
       {
         onStatusChanged: () => {},
+        onGetPrStatus: async args => ({ok:true, repo:args.repo, pr_number:args.pr_number}),
         onGetTeamStatus: async () => ({}),
         onGetProjectDiff: async () => ({}),
         onDelegateLocal: async () => ({ ok: true, agent: 'claude', output: '' }),
@@ -95,6 +96,14 @@ describe('Duet control tools over /mcp/duet', () => {
     expect(payload).toMatchObject({ ok: true, echoed: 'start_mission' });
     expect(controlCalls).toHaveLength(1);
     expect(controlCalls[0]).toMatchObject({ sourceAgent: 'duet', name: 'start_mission', args: { prompt: 'Fix tests' } });
+  });
+
+  it('advertises and calls the read-only PR tool over the authenticated Duet endpoint', async () => {
+    const list = await rpc('tools/list', {});
+    expect(list.json.result.tools).toContainEqual(expect.objectContaining({name:'get_pr_status',annotations:expect.objectContaining({readOnlyHint:true})}));
+    const params = {name:'get_pr_status',arguments:{repo:'ernurreen-rgb/sample',pr_number:7}};
+    expect(JSON.parse((await rpc('tools/call',params)).json.result.content[0].text)).toEqual({ok:true,...params.arguments});
+    expect((await rpc('tools/call',params,'invalid-fixture')).status).toBe(401);
   });
 
   it('rejects the tools without a valid key', async () => {

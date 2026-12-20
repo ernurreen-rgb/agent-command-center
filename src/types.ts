@@ -25,6 +25,7 @@ export type MissionStatus =
   | 'running'
   | 'waiting_approval'
   | 'completed'
+  | 'blocked'
   | 'failed'
   | 'aborted';
 

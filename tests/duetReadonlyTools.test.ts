@@ -48,7 +48,7 @@ import {
 import { missionWorktreeLocation } from '../electron/orchestrator/worktreeLocation';
 import { appendLocalAudit, isUnlinkedRegular } from '../electron/orchestrator/localAudit';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
-import { DotsBridgeServer, type DotsBridgeCallbacks } from '../electron/orchestrator/dotsBridge';
+import { DotsBridgeServer, getMcpToolsForAgent, type DotsBridgeCallbacks } from '../electron/orchestrator/dotsBridge';
 import { DEFAULT_DUET_SYSTEM_PROMPT } from '../electron/orchestrator/cloudPrompts';
 import { isLegacyDefaultPrompt, LEGACY_DEFAULT_PROMPT_SHA256 } from '../electron/orchestrator/cloudMcp';
 import { READONLY_PROJECT_TOOLS, getCloudControlToolDefs } from '../electron/orchestrator/remoteControl';
@@ -1308,19 +1308,33 @@ describe('security hardening from the PR #4 review', () => {
 });
 
 describe('authenticated Duet bridge, actual engine and synthetic local audit destinations', () => {
-  it('advertises 21 unique tools and migrates only the exact old default', () => {
-    const old = DEFAULT_DUET_SYSTEM_PROMPT.split('\n')
+  it('advertises 22 unique Duet tools and migrates only exact defaults from either parent', () => {
+    const withoutReadonly = (prompt: string) => prompt.split('\n')
       .filter((l) => !READONLY_PROJECT_TOOLS.some((n) => l.startsWith('- \x60' + n + '\x60')))
       .join('\n');
-    expect(createHash('sha256').update(old.trim()).digest('hex')).toBe(
-      'b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590'
-    );
+    const readonlyParent = DEFAULT_DUET_SYSTEM_PROMPT.split('\n')
+      .filter((l) => !l.startsWith('   - \x60get_pr_status('))
+      .map((l) => l.startsWith('   - \x60get_team_status()')
+        ? '   - \x60get_team_status()\x60 — проверить локальную команду' : l)
+      .join('\n');
+    const previous = [
+      [withoutReadonly(readonlyParent), 'b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590'],
+      [readonlyParent, 'bfca3069bda10a6341f72f85c606ed3f60cbf9270472d82f55e5212af61af3ea'],
+      [withoutReadonly(DEFAULT_DUET_SYSTEM_PROMPT), '23cff8f106f232ec33edd53019a8bb7b580858a40f5ad98666dbbcc51be50aaf'],
+    ];
+    for (const [old, digest] of previous) {
+      expect(createHash('sha256').update(old.trim()).digest('hex')).toBe(digest);
+      expect(isLegacyDefaultPrompt('duet', old)).toBe(true);
+      expect(isLegacyDefaultPrompt('duet', old + '\ncustom')).toBe(false);
+    }
     expect(LEGACY_DEFAULT_PROMPT_SHA256.duet).toContain(
       '3c924851f168a08bf46a8290dced25e937ab8965d1e768cef936a415f74ff2fe'
     );
-    expect(isLegacyDefaultPrompt('duet', old)).toBe(true);
-    expect(isLegacyDefaultPrompt('duet', old + '\ncustom')).toBe(false);
     expect(getCloudControlToolDefs('Duet')).toHaveLength(13);
+    const duetNames = new Set(getMcpToolsForAgent('duet').map(t => t.name));
+    expect(duetNames.size).toBe(22);
+    expect(duetNames.has('get_pr_status')).toBe(true);
+    for (const name of READONLY_PROJECT_TOOLS) expect(duetNames.has(name)).toBe(true);
   });
   it('audits all paused and successful RPCs, input refusals and denied npm execution, without raw arguments or result content', async () => {
     setupGit();
