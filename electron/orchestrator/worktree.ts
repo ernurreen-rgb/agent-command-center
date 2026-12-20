@@ -365,20 +365,26 @@ export async function removeMissionWorktree(
     // Validate registration and current branch; never recursively delete a
     // replacement directory, force removal, or prune unrelated worktrees.
     const entries = (await runGit(projectPath, ['worktree', 'list', '--porcelain', '-z'])).stdout.split('\0\0');
-    const expected = fs.realpathSync(worktreePath);
-    const registered = entries.some(entry => {
-      const [dir, ...fields] = entry.split('\0');
-      if (!dir.startsWith('worktree ') || !fields.includes('branch refs/heads/' + worktreeBranch)) return false;
-      try { return fs.realpathSync(dir.slice(9)) === expected; } catch { return false; }
-    });
-    if (!registered || fs.realpathSync(projectPath) === expected) {
+    const sameDirectory = (a: string, b: string) => {
+      try {
+        // Git for Windows can report a long mixed-case path for an 8.3 TEMP
+        // directory. Compare actual directory identities, not printed spellings.
+        if (path.relative(fs.realpathSync.native(a), fs.realpathSync.native(b)) === '') return true;
+        const x = fs.statSync(a, {bigint:true}), y = fs.statSync(b, {bigint:true});
+        return x.isDirectory() && y.isDirectory() && x.ino > 0n && x.ino === y.ino && x.dev === y.dev;
+      } catch { return false; }
+    };
+    const registered = entries.map(entry => entry.split('\0')).find(([dir, ...fields]) =>
+      dir.startsWith('worktree ') && fields.includes('branch refs/heads/' + worktreeBranch) &&
+      sameDirectory(dir.slice(9), worktreePath))?.[0].slice(9);
+    if (!registered || sameDirectory(projectPath, worktreePath)) {
       return { ok: false, message: 'Worktree registration changed; nothing removed.' };
     }
     // Even non-forced removal may drop ignored files. Retain these too.
     if ((await runGit(worktreePath, ['status', '--porcelain', '--ignored', '--untracked-files=all'])).stdout) {
       return { ok: false, message: 'Worktree has local files or changes; nothing removed.' };
     }
-    await runGit(projectPath, ['worktree', 'remove', worktreePath]);
+    await runGit(projectPath, ['worktree', 'remove', registered]);
     try {
       await runGit(projectPath, ['branch', '-d', worktreeBranch]);
     } catch {

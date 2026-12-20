@@ -459,6 +459,17 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(m.status).toBe('aborted');
   });
 
+  async function expectCleanDelete(id: string, beforeAwait?: () => void) {
+    const cleanup = vi.spyOn(worktrees, 'removeMissionWorktree');
+    try {
+      const deletion = engine.deleteMission(id,true);
+      beforeAwait?.();
+      const ok = await deletion;
+      const detail = await cleanup.mock.results.at(-1)?.value;
+      expect(ok, detail?.message ?? 'Deletion did not reach worktree cleanup.').toBe(true);
+    } finally { cleanup.mockRestore(); }
+  }
+
   function holdWorktree() {
     const create = worktrees.createMissionWorktree;
     let release!: () => void, created!: (path: string) => void;
@@ -509,7 +520,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(fs.readFileSync(path.join(worktree,'draft'),'utf8')).toBe('keep too');
     expect(mission(m.id).worktreePath).toBe(worktree);
     fs.unlinkSync(path.join(worktree,'draft')); // synthetic owner removed its draft
-    expect(await engine.deleteMission(m.id,true)).toBe(true);
+    await expectCleanDelete(m.id);
     expect(fs.existsSync(worktree)).toBe(false);
     expect(execFileSync('git',['branch','--list',m.worktreeBranch!],{cwd:project,encoding:'utf8'}).trim()).toBe('');
     expect(fs.readFileSync(path.join(unrelated,'draft'),'utf8')).toBe('keep');
@@ -519,10 +530,12 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     const prep = holdWorktree();
     const launch = engine.sendDirective({text:'fixture',chiefAgent:'codex',missionMode:'chief',workspaceMode:'worktree'});
     const [m] = engine.getSnapshot().missions;
-    let remove: Promise<boolean>, worktree: string;
-    try { worktree = await prep.ready; remove = engine.deleteMission(m.id,true); } finally { prep.release(); }
+    let worktree: string;
+    try {
+      worktree = await prep.ready;
+      await expectCleanDelete(m.id,prep.release);
+    } finally { prep.release(); }
     expect((await launch).ok).toBe(false);
-    expect(await remove).toBe(true);
     expect(fs.existsSync(worktree)).toBe(false);
     expect(engine.getSnapshot().missions).toHaveLength(0);
     expect(cliRun).not.toHaveBeenCalled();

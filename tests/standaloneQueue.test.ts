@@ -55,18 +55,18 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       });r.on('error',reject);r.end(body);
     });
   }
-  async function authorize(route:string, registered?:string){
+  async function authorize(route:string, registered?:string, origin=base){
     const redirect_uri='http://127.0.0.1:31234/consent';
     const client_id=registered ?? (await post('/oauth/register',{client_name:'ACC fixture',redirect_uris:[redirect_uri]})).json.client_id;
-    const verifier=crypto.randomBytes(32).toString('base64url'), resource=route ? engine.getSnapshot().dotsStatus.publicUrl+route : '';
+    const verifier=crypto.randomBytes(32).toString('base64url'), resource=route ? origin+route : '';
     const auth=await post('/oauth/authorize',new URLSearchParams({client_id,redirect_uri,resource,decision:'approve',code_challenge_method:'S256',
       code_challenge:crypto.createHash('sha256').update(verifier).digest('base64url')}));
     expect(auth.status).toBe(302);
     const code=new URL(auth.location!).searchParams.get('code')!;
     return {client_id,redirect_uri,...(resource?{resource}:{}),code,grant_type:'authorization_code',code_verifier:verifier};
   }
-  async function connect(route='/mcp/worker'){
-    const token=await post('/oauth/token',new URLSearchParams(await authorize(route)));
+  async function connect(route='/mcp/worker', origin=base){
+    const token=await post('/oauth/token',new URLSearchParams(await authorize(route,undefined,origin)));
     expect(token.status).toBe(200);
     if(route.endsWith('worker')){expect(token.json.scope).toBe('acc:standalone-worker');expect(token.json.refresh_token).toBeUndefined();}
     return token.json.access_token as string;
@@ -145,7 +145,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await rpc('/mcp/worker',old,'tools/list')).status).toBe(401);
     expect((await submit('stale-only')).ok).toBe(false);
     expect(engine.getSnapshot().missions.map(m=>m.standalone?.phase)).toEqual(['aborted']);
-    const fresh=await connect();
+    const fresh=await connect('/mcp/worker','https://new-bridge.invalid');
     const next=await submit('after-change');expect(next.queued).toBe(true);
     expect((await wt(fresh,'get_pending_tasks')).tasks.map((t:{task_id:string})=>t.task_id)).toEqual([next.task_id]);
   });
@@ -180,6 +180,8 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect(sub.json.result.id).toBeTruthy();
     await rpc('/mcp',normal,'events/subscribe',{name:'app.message.created',delivery:endpoint2.delivery});
     await rpc('/mcp',normal,'events/unsubscribe',{id:sub.json.result.id});
+    // Test routing/privacy, not elapsed wall time. Retry boundaries are independently tested.
+    vi.spyOn(Date,'now').mockReturnValue(Date.now());
     const task=await submit();expect(task.ok).toBe(true);
     expect((await rpc('/mcp/worker',w,'events/unsubscribe',{id:sub.json.result.id})).json.error).toBeTruthy();
     expect((await rpc('/mcp/worker',w,'events/subscribe',{name:'app.message.created',delivery:endpoint2.delivery})).json.error).toBeTruthy();
