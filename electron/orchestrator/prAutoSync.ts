@@ -17,13 +17,22 @@ export type SyncResult={kind:'unchanged'|'stale'|'synced'|'conflict';main?:strin
 function cleanEnv() {
   const env={...process.env};
   for(const k of Object.keys(env)) if(/^GIT_/i.test(k)) delete env[k];
-  return {...env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:os.devNull,GIT_TERMINAL_PROMPT:'0',
+  return {...env,GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',
     GH_PROMPT_DISABLED:'1',GH_DEBUG:'',GH_NO_UPDATE_NOTIFIER:'1'};
 }
-const git=async(cwd:string,args:string[])=> (await exec('git',['-c','core.hooksPath='+os.devNull,
-  '-c','credential.helper=','-c','credential.https://github.com.helper=!gh auth git-credential',
-  '-c','user.name=Agent Command Center','-c','user.email=acc-sync@users.noreply.github.com',...args],
-  {cwd,env:cleanEnv(),windowsHide:true,timeout:45000,maxBuffer:1024*1024})).stdout.trim();
+async function git(cwd:string,args:string[]) {
+  // Git for Windows rejects Node's device-path form of os.devNull as a config filename.
+  // Real private paths work on both OSes and do not consult user hooks or global Git configuration.
+  const isolated=await fs.mkdtemp(path.join(os.tmpdir(),'acc-git-cfg-'));
+  try {
+    const config=path.join(isolated,'empty.gitconfig'), hooks=path.join(isolated,'empty-hooks');
+    await fs.writeFile(config,'',{flag:'wx',mode:0o600});await fs.mkdir(hooks);
+    return (await exec('git',['-c','core.hooksPath='+hooks,
+      '-c','credential.helper=','-c','credential.https://github.com.helper=!gh auth git-credential',
+      '-c','user.name=Agent Command Center','-c','user.email=acc-sync@users.noreply.github.com',...args],
+      {cwd,env:{...cleanEnv(),GIT_CONFIG_GLOBAL:config},windowsHide:true,timeout:45000,maxBuffer:1024*1024})).stdout.trim();
+  } finally {await fs.rm(isolated,{recursive:true,force:true});}
+}
 export async function isAccProject(project:string) {
   const origin=await git(project,['remote','get-url','origin']);
   return ['https://github.com/'+ACC_REPOSITORY,'https://github.com/'+ACC_REPOSITORY+'.git',
