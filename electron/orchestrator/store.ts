@@ -76,6 +76,7 @@ export function getDefaultSettings(): AppSettings {
       fullJournal: true,
     },
     remoteControl: {
+      readonlyProjectRoots: [],
       paused: false,
       requireDesktopConfirm: false,
       maxPreset: 'standard',

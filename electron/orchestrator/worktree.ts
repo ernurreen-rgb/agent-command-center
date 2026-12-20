@@ -1,7 +1,6 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
+import { missionWorktreeLocation } from './worktreeLocation';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { WorktreeDiffInfo, WorktreeMergeResult, WorktreePrResult } from './types';
@@ -45,16 +44,6 @@ export async function getCurrentBranch(dir: string): Promise<string> {
   }
 }
 
-/** Deterministic slot ACC reserved when creating a mission's worktree; not the current branch. */
-export function missionWorktreeLocation(projectPath:string,missionId:string) {
-  const shortId=missionId.replace(/[^a-zA-Z0-9]/g,'').slice(0,8).toLowerCase();
-  const repoName=path.basename(projectPath).replace(/[^a-zA-Z0-9_-]/g,'_');
-  const root=path.join(os.homedir(),'.agent-command-center','worktrees');
-  const tag=crypto.createHash('sha1').update(path.resolve(projectPath).toLowerCase()).digest('hex').slice(0,6);
-  return {branch:'cc/mission-'+shortId,legacyPath:path.join(root,repoName,'mission-'+shortId),
-    worktreePath:path.join(root,repoName+'-'+tag,'mission-'+shortId)};
-}
-
 export async function createMissionWorktree(
   projectPath: string,
   missionId: string
@@ -69,9 +58,11 @@ export async function createMissionWorktree(
     };
   }
 
-  const {branch,legacyPath,worktreePath}=missionWorktreeLocation(projectPath,missionId);
-  if (fs.existsSync(legacyPath)) throw new Error('Existing legacy worktree path; refusing to adopt it.');
-  fs.mkdirSync(path.dirname(worktreePath), {recursive:true});
+  const { managed: worktreePath, legacy: legacyPath, branch } = missionWorktreeLocation(projectPath, missionId);
+  if (fs.existsSync(legacyPath)) {
+    throw new Error('Existing legacy worktree path; refusing to adopt it.');
+  }
+  fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
 
   if (fs.existsSync(worktreePath)) {
     throw new Error('Existing worktree path; refusing to adopt it.');

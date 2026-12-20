@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {missionWorktreeLocation} from './worktree';
+import {missionWorktreeLocation} from './worktreeLocation';
 import type {Mission} from './types';
 
 const exec=promisify(execFile);
@@ -27,10 +27,10 @@ async function git(cwd:string,args:string[]) {
   try {
     const config=path.join(isolated,'empty.gitconfig'), hooks=path.join(isolated,'empty-hooks');
     await fs.writeFile(config,'',{flag:'wx',mode:0o600});await fs.mkdir(hooks);
-    return (await exec('git',['-c','core.hooksPath='+hooks,
+    return (await exec('git',['-C',cwd,'-c','core.hooksPath='+hooks,
       '-c','credential.helper=','-c','credential.https://github.com.helper=!gh auth git-credential',
       '-c','user.name=Agent Command Center','-c','user.email=acc-sync@users.noreply.github.com',...args],
-      {cwd,env:{...cleanEnv(),GIT_CONFIG_GLOBAL:config},windowsHide:true,timeout:45000,maxBuffer:1024*1024})).stdout.trim();
+      {cwd:isolated,env:{...cleanEnv(),GIT_CONFIG_GLOBAL:config},windowsHide:true,timeout:45000,maxBuffer:1024*1024})).stdout.trim();
   } finally {await fs.rm(isolated,{recursive:true,force:true});}
 }
 export async function isAccProject(project:string) {
@@ -44,7 +44,7 @@ export interface WorktreeIdentity {branch:string;localHead:string}
 export async function verifiedMissionBranch(m:Pick<Mission,'id'|'worktreeOwned'|'projectPath'|'worktreePath'|'worktreeBranch'>):Promise<WorktreeIdentity|undefined> {
   if(m.worktreeOwned!==true || !m.worktreePath) return;
   const expected=missionWorktreeLocation(m.projectPath,m.id), wt=m.worktreePath;
-  if(m.worktreeBranch!==expected.branch || path.relative(expected.worktreePath,wt)!=='' ||
+  if(m.worktreeBranch!==expected.branch || path.relative(expected.managed,wt)!=='' ||
     !(await fs.lstat(wt)).isDirectory() || !await isAccProject(m.projectPath) || !await isAccProject(wt)) return;
   const real=await fs.realpath(wt);
   const common=(cwd:string)=>git(cwd,['rev-parse','--path-format=absolute','--git-common-dir']).then(v=>fs.realpath(v));
