@@ -3,12 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
+import {missionWorktreeLocation} from './worktree';
+import type {Mission} from './types';
 
 const exec=promisify(execFile);
 export const ACC_REPOSITORY='ernurreen-rgb/agent-command-center';
 const remote='https://github.com/'+ACC_REPOSITORY+'.git';
 const hex=(s:unknown):s is string=>typeof s==='string' && /^[a-f0-9]{40}$/.test(s);
-const owned=(s:string)=>/^cc\/mission-[a-z0-9]+$/.test(s);
+const eligible=(s:string)=>s.length<=200 && /^[a-zA-Z0-9][a-zA-Z0-9_./-]*$/.test(s) &&
+  !/(?:^|\/)(?:\.|-|$)|\.\.|\/\/|\.lock(?:\/|$)|[./]$/.test(s) &&
+  !/^(?:main|master|trunk|develop|dev|staging|prod|production|release|refs|HEAD)(?:\/|$)/i.test(s);
 export type SyncResult={kind:'unchanged'|'stale'|'synced'|'conflict';main?:string;head?:string;merge?:string};
 function cleanEnv() {
   const env={...process.env};
@@ -25,15 +29,45 @@ export async function isAccProject(project:string) {
   return ['https://github.com/'+ACC_REPOSITORY,'https://github.com/'+ACC_REPOSITORY+'.git',
     'git@github.com:'+ACC_REPOSITORY+'.git','ssh://git@github.com/'+ACC_REPOSITORY+'.git'].includes(origin);
 }
+export interface WorktreeIdentity {branch:string;localHead:string}
+/** Compare the engine-created location, real Git registration, current symbolic ref and HEAD.
+ * Mission text, markdown reports and the title/body of a PR are never authority. */
+export async function verifiedMissionBranch(m:Pick<Mission,'id'|'worktreeOwned'|'projectPath'|'worktreePath'|'worktreeBranch'>):Promise<WorktreeIdentity|undefined> {
+  if(m.worktreeOwned!==true || !m.worktreePath) return;
+  const expected=missionWorktreeLocation(m.projectPath,m.id), wt=m.worktreePath;
+  if(m.worktreeBranch!==expected.branch || path.relative(expected.worktreePath,wt)!=='' ||
+    !(await fs.lstat(wt)).isDirectory() || !await isAccProject(m.projectPath) || !await isAccProject(wt)) return;
+  const real=await fs.realpath(wt);
+  const common=(cwd:string)=>git(cwd,['rev-parse','--path-format=absolute','--git-common-dir']).then(v=>fs.realpath(v));
+  if(path.relative(await common(m.projectPath),await common(wt))!=='') return;
+  const ref=await git(wt,['symbolic-ref','--quiet','HEAD']).catch(()=>'');
+  if(!ref.startsWith('refs/heads/')) return;
+  const branch=ref.slice(11);
+  if(!eligible(branch) || (branch.startsWith('cc/mission-') && branch!==expected.branch)) return;
+  const localHead=await git(wt,['rev-parse','HEAD']);
+  const worktrees=await git(m.projectPath,['worktree','list','--porcelain','-z']);
+  for(const row of worktrees.split('\0\0')) {
+    const fields=row.split('\0'),loc=fields.find(v=>v.startsWith('worktree '))?.slice(9);
+    if(!loc || !fields.includes('branch '+ref) || !fields.includes('HEAD '+localHead) || !hex(localHead)) continue;
+    if(path.relative(await fs.realpath(loc),real)==='') return {branch,localHead};
+  }
+}
+export function boundPr(m:Pick<Mission,'prSyncProof'>,worktree:WorktreeIdentity,p:OpenPr):boolean {
+  const proof=m.prSyncProof;
+  return p.branch===worktree.branch && (p.head===worktree.localHead || Boolean(proof &&
+    proof.number===p.number && proof.branch===p.branch && proof.localHead===worktree.localHead && proof.lastPushed===p.head));
+}
 export type OpenPr={number:number;branch:string;head:string};
 export async function readOpenAccPr(branch:string):Promise<OpenPr|undefined> {
-  if(!owned(branch)) return;
+  if(!eligible(branch)) return;
   const {stdout}=await exec('gh',['api','--hostname','github.com','--method','GET','repos/'+ACC_REPOSITORY+'/pulls',
     '-f','state=open','-f','base=main','-f','head=ernurreen-rgb:'+branch,'-F','per_page=2',
     '--jq','[.[]|{n:.number,s:.state,h:.head.sha,b:.head.ref,r:.head.repo.full_name,base:.base.ref,repo:.base.repo.full_name}]'],
     {env:cleanEnv(),windowsHide:true,timeout:15000,maxBuffer:32768});
-  const rows:unknown=JSON.parse(stdout);
-  if(!Array.isArray(rows)||rows.length!==1) return;
+  return parseOpenAccPr(branch,JSON.parse(stdout));
+}
+export function parseOpenAccPr(branch:string,rows:unknown):OpenPr|undefined {
+  if(!eligible(branch) || !Array.isArray(rows) || rows.length!==1) return;
   const p=rows[0];
   if(p?.s==='open' && p.r===ACC_REPOSITORY && p.repo===ACC_REPOSITORY && p.base==='main' && p.b===branch &&
     hex(p.h) && Number.isSafeInteger(p.n) && p.n>0) return {number:p.n,branch,head:p.h};
@@ -42,7 +76,7 @@ export async function readOpenAccPr(branch:string):Promise<OpenPr|undefined> {
 /** Bare object database: never checks out PR code, runs hooks, modifies a working tree or resolves conflicts itself.
  * The transport argument is a test seam supplied by a local bare Git fixture; production uses the constant above. */
 export async function syncOpenBranch(pr:OpenPr,current:()=>Promise<boolean>,transport=remote):Promise<SyncResult> {
-  if(!owned(pr.branch)||!hex(pr.head)||!await current()) return {kind:'stale'};
+  if(!eligible(pr.branch)||!hex(pr.head)||!await current()) return {kind:'stale'};
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'acc-pr-sync-'));
   try {
     await git(dir,['init','--bare','--quiet']);

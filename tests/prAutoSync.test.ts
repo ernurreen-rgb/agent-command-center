@@ -43,3 +43,51 @@ it('does not push after opt-out or on a stale head or an unrelated branch',async
   expect((await syncOpenBranch({number:7,branch:'main',head},async()=>true,bare)).kind).toBe('stale');
   expect(git(bare,'rev-parse',branch)).toBe(head);
 });
+
+it('links a named branch only through the actual ACC-owned registered worktree, canonical remotes, PR ref and head',async()=>{
+  const {verifiedMissionBranch,boundPr,ACC_REPOSITORY}=await import('../electron/orchestrator/prAutoSync');
+  const {createMissionWorktree}=await import('../electron/orchestrator/worktree');
+  const {vi}=await import('vitest');
+  vi.stubEnv('HOME',root);vi.stubEnv('USERPROFILE',root);
+  try {
+    git(repo,'checkout','main');
+    const id='m_a1b2c3d4',wt=await createMissionWorktree(repo,id);
+    const m={id,projectPath:repo,worktreeOwned:true,worktreePath:wt.worktreePath,worktreeBranch:wt.branch};
+    const named='feat/explicit-owned-example';
+    git(wt.worktreePath,'switch','-c',named);
+    fs.writeFileSync(path.join(wt.worktreePath,'owned.txt'),'fixture');
+    git(wt.worktreePath,'add','owned.txt');git(wt.worktreePath,'commit','-m','owned feature');
+    const head=git(wt.worktreePath,'rev-parse','HEAD');git(wt.worktreePath,'push','origin',named);
+    // Configure the canonical identity only after fixture pushes; no network access follows.
+    expect(await verifiedMissionBranch(m)).toBeUndefined();
+    git(repo,'remote','set-url','origin','https://github.com/'+ACC_REPOSITORY+'.git');
+    const binding=await verifiedMissionBranch(m);
+    expect(binding).toEqual({branch:named,localHead:head});
+    const pr={number:12,branch:named,head};
+    expect(boundPr({},binding!,pr)).toBe(true);
+    expect(boundPr({},binding!,{...pr,head:base})).toBe(false);
+    expect(boundPr({},binding!,{...pr,branch:'feat/unrelated'})).toBe(false);
+    expect(await verifiedMissionBranch({...m,worktreeOwned:false})).toBeUndefined();
+    expect(await verifiedMissionBranch({...m,worktreePath:repo})).toBeUndefined();
+    git(wt.worktreePath,'switch','--detach',head);
+    expect(await verifiedMissionBranch(m)).toBeUndefined();
+    git(wt.worktreePath,'switch',named);
+    // Leave the owner working tree untouched and push only to a local bare remote.
+    commit('main2.txt','main advanced');git(repo,'push',bare,'main');
+    const updated=await syncOpenBranch(pr,async()=>{
+      const actual=await verifiedMissionBranch(m);return !!actual && boundPr({},actual,pr);
+    },bare);
+    expect(updated.kind).toBe('synced');expect(git(bare,'rev-parse',named)).toBe(updated.merge);
+    expect(git(wt.worktreePath,'rev-parse','HEAD')).toBe(head);
+    expect(boundPr({prSyncProof:{number:pr.number,branch:named,localHead:head,lastPushed:updated.merge!}},
+      binding!,{...pr,head:updated.merge!})).toBe(true);
+  } finally {vi.unstubAllEnvs();}
+});
+it('requires one open same-repository named PR targeting main, and rejects forks, other refs and invalid heads',async()=>{
+  const {ACC_REPOSITORY:r,parseOpenAccPr}=await import('../electron/orchestrator/prAutoSync');
+  const branch='feat/verified',p={n:13,s:'open',h:base,b:branch,r,base:'main',repo:r};
+  expect(parseOpenAccPr(branch,[p])).toEqual({number:13,branch,head:base});
+  for(const patch of [{s:'closed'},{base:'release'},{b:'feat/unrelated'},{r:'other/fork'},{repo:'other/base'},{h:'not-a-sha'}])
+    expect(parseOpenAccPr(branch,[{...p,...patch}])).toBeUndefined();
+  expect(parseOpenAccPr(branch,[p,p])).toBeUndefined();
+});

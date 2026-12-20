@@ -31,7 +31,7 @@ import type {
 import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
 import { availability, runSignals } from './agentAvailability';
-import { ACC_REPOSITORY, isAccProject, readOpenAccPr, syncOpenBranch } from './prAutoSync';
+import { ACC_REPOSITORY, boundPr, isAccProject, readOpenAccPr, syncOpenBranch, verifiedMissionBranch } from './prAutoSync';
 import { createPrStatusReader } from './prStatus';
 import { buildPanelData } from './statusPanel';
 import { RunLogger } from './runLogger';
@@ -416,17 +416,28 @@ export class OrchestratorEngine {
       for(const m of candidates) {
         if (!enabled()) return;
         try {
-          const branch=m.worktreeBranch!;
+          const identity=await verifiedMissionBranch(m);
+          if(!identity) continue;
+          const {branch,localHead}=identity;
           const valid=()=>enabled() && this.store.getMission(m.id)===m && !m.archived && m.worktreeOwned===true &&
-            m.projectPath===settings.projectPath && m.worktreeBranch===branch;
+            m.projectPath===settings.projectPath;
           if(!valid()) continue;
           const pr=await readOpenAccPr(branch);
-          if(!pr||!valid()) continue;
-          const current=async()=>{if(!valid()) return false;const now=await readOpenAccPr(branch);
-            return valid() && now?.number===pr.number && now.head===pr.head;};
+          if(!pr || !boundPr(m,identity,pr) || !valid()) continue;
+          const current=async()=>{
+            if(!valid()) return false;
+            const actual=await verifiedMissionBranch(m);
+            if(!actual || actual.branch!==branch || actual.localHead!==localHead) return false;
+            const now=await readOpenAccPr(branch);
+            return valid() && now?.number===pr.number && now.head===pr.head && boundPr(m,actual,now);
+          };
           const result=await syncOpenBranch(pr,current);
           if(!valid()||result.kind==='stale') continue;
           if(result.kind!=='conflict') {
+            if(result.kind==='synced' && result.merge) {
+              m.prSyncProof={number:pr.number,branch,localHead,lastPushed:result.merge};
+              this.store.upsertMission(m);this.store.flushSync();
+            }
             if(m.prSyncConflict) {this.syncTasks.get(m.id)?.();this.syncTasks.delete(m.id);delete m.prSyncConflict;this.store.upsertMission(m);}
             continue;
           }

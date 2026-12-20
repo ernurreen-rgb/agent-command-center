@@ -342,6 +342,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     const m=engine.createMission();
     m.worktreeBranch='cc/mission-'+m.id.replace(/[^a-zA-Z0-9]/g,'').slice(0,8).toLowerCase();
     const head='1'.repeat(40),main='2'.repeat(40);
+    const identity=vi.spyOn(prSync,'verifiedMissionBranch').mockResolvedValue({branch:m.worktreeBranch,localHead:head});
     const origin=vi.spyOn(prSync,'isAccProject').mockResolvedValue(true);
     vi.spyOn(prSync,'readOpenAccPr').mockResolvedValue({number:12,branch:m.worktreeBranch,head});
     const merge=vi.spyOn(prSync,'syncOpenBranch').mockResolvedValue({kind:'conflict',main,head});
@@ -355,7 +356,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       expect(m.reports.filter(r=>r.title.includes('PR #12'))).toHaveLength(1);
       expect(m.prSyncConflict?.dispatched).toBe(true);
       await vi.waitFor(()=>expect(events.filter(e=>e.event==='pr_sync_conflict')).toHaveLength(1),eventWait);
-    } finally {origin.mockRestore();vi.mocked(prSync.readOpenAccPr).mockRestore();merge.mockRestore();}
+    } finally {identity.mockRestore();origin.mockRestore();vi.mocked(prSync.readOpenAccPr).mockRestore();merge.mockRestore();}
   });
 
   it('keeps configured roles for the mission, accepts without a live Duet even after restart, and does not drain on rejection', async () => {

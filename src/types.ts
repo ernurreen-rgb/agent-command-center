@@ -290,6 +290,8 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  /** Last normal sync push; lets the checked-out branch stay untouched across subsequent main updates. */
+  prSyncProof?: {number:number;branch:string;localHead:string;lastPushed:string};
   /** Only written for a verified conflict on this mission's ACC-owned remote PR. */
   prSyncConflict?: { key:string; notified:boolean; dispatched:boolean; finished?:boolean };
   /** Absent only on records written before mission modes were introduced. */
