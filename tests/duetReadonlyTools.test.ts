@@ -1611,26 +1611,43 @@ describe('PR 4 consent and disclosure regressions', () => {
     expect((await searchProject(root,{glob:path,query:'final-public'})).matches).toMatchObject([{path,line:n+2}]);
     expect(yaml).not.toHaveBeenCalled();
   });
-  it('dispatches large reads to a real worker, lets main-thread work run, and preserves exact privacy', async () => {
+  it('keeps the main event loop responsive *during* large Worker classifications for read and search', async () => {
     const file = 'inventory.json', opaque = 'fixture-local-marker', escaped = '\\u0066' + opaque.slice(1);
     const row = ' {"label":"public edition","page":12},\n';
-    put(file, '[\n' + row.repeat(45000) + '{"note":"' + escaped + '","folder":' + JSON.stringify(dir) + ',"label":"public-tail"}\n]');
-    const rules = () => ({values:[opaque],paths:[dir]});
-    const worker = {file:path.resolve('dist-electron/bridge/readonlyJson.cjs'),privacy:rules};
+    const tail = '{"note":"' + escaped + '","folder":' + JSON.stringify(dir) + ',"label":"public-tail"}\n]';
+    const n = Math.floor((2 * 1024 * 1024 - Buffer.byteLength('[\n' + tail)) / Buffer.byteLength(row));
+    const source = '[\n' + row.repeat(n) + tail;
+    expect(Buffer.byteLength(source)).toBeGreaterThan(2_097_000);
+    put(file, source);
+    const worker = {
+      file:path.resolve('tests/fixtures/readonly-json-clock.cjs'),
+      privacy:() => ({values:[opaque],paths:[dir]}),
+    };
+    const clocks: BigInt64Array[] = [], ticks: bigint[] = [];
     const send = Worker.prototype.postMessage;
-    let heartbeats = 0;
     const spy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function(this: Worker, msg, ...rest) {
       if (typeof msg?.text !== 'string') return send.call(this, msg, ...rest);
       expect(this.threadId).toBeGreaterThan(0);
-      // The real classifier cannot start until a separate main event-loop turn releases it.
-      setImmediate(() => { heartbeats++; send.call(this, msg, ...rest); });
+      const clock = new BigInt64Array(new SharedArrayBuffer(2 * BigInt64Array.BYTES_PER_ELEMENT));
+      clocks.push(clock);
+      // Dispatch immediately: no deferral, artificial wait or extra work in the classification.
+      return send.call(this, { ...msg, clock, tailToken:'"' + escaped + '"' }, ...rest);
     });
+    const timer = setInterval(() => ticks.push(process.hrtime.bigint()), 1);
     try {
-      const read = await readProjectFile(root,{path:file,start_line:45002,max_lines:1},redactSecrets,()=>{},worker);
+      const read = await readProjectFile(root,{path:file,start_line:n+2,max_lines:1},redactSecrets,()=>{},worker);
       expect(read.content).toBe('{"note":[REDACTED],"folder":[REDACTED],"label":"public-tail"}');
-      expect((await searchProject(root,{glob:file,query:opaque},redactSecrets,()=>{},worker)).count).toBe(0);
-      expect(heartbeats).toBe(2);
-    } finally { spy.mockRestore(); }
+      const search = await searchProject(root,{glob:file,query:opaque},redactSecrets,()=>{},worker);
+      expect(search.count).toBe(0);
+      expect(search.truncated).toBe(false);
+      expect(clocks).toHaveLength(2);
+      for (const clock of clocks) {
+        const start = Atomics.load(clock, 0), end = Atomics.load(clock, 1);
+        expect(start).toBeGreaterThan(0n);
+        expect(end).toBeGreaterThan(start);
+        expect(ticks.some(tick => start < tick && tick < end)).toBe(true);
+      }
+    } finally { clearInterval(timer); spy.mockRestore(); }
   });
   it('bounds live JSON workers and releases their slots after cancellation without disclosing the file', async () => {
     const data = JSON.stringify('public '.repeat(12000)), send = Worker.prototype.postMessage;
