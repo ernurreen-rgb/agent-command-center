@@ -541,6 +541,74 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(cliRun).not.toHaveBeenCalled();
   });
 
+  it.each(['Stop', 'Delete', 'Shutdown'] as const)('cleans a direct worktree on %s during preparation without dispatch', async action => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirectMessage({targetAgent:'codex', text:'direct fixture', workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    let checkout: string;
+    let finish: Promise<boolean | void> | undefined;
+    try {
+      checkout = await prep.ready;
+      expect(m.status).toBe('running');
+      expect((await engine.sendDirectMessage({missionId:m.id, targetAgent:'claude', text:'overlap'})).ok).toBe(false);
+      expect((await engine.sendDirective({missionId:m.id,text:'overlap'})).ok).toBe(false);
+      if (action === 'Delete') finish = engine.deleteMission(m.id,true);
+      else if (action === 'Shutdown') finish = engine.shutdown();
+      else engine.abortMission(m.id);
+    } finally { prep.release(); }
+    expect(await launch).toMatchObject({ok:false,missionId:m.id});
+    if (action === 'Delete') expect(await finish).toBe(true);
+    else await finish;
+    expect(fs.existsSync(checkout)).toBe(false);
+    expect(cliRun).not.toHaveBeenCalled();
+    const saved = new StateStore(state).getMission(m.id);
+    if (action === 'Delete') expect(engine.getSnapshot().missions).toHaveLength(0);
+    else {
+      expect(saved).toMatchObject({status:'aborted',directives:[],runs:[]});
+      expect(saved?.worktreePath).toBeUndefined();
+    }
+    if (action === 'Shutdown') {
+      expect((await engine.sendDirectMessage({targetAgent:'codex',text:'late'})).ok).toBe(false);
+    }
+  });
+
+  it('retains changes in the stopped direct checkout rather than removing it', async () => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirectMessage({targetAgent:'codex',text:'direct fixture',workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    let draft: string;
+    try {
+      draft = path.join(await prep.ready, 'draft.txt');
+      fs.writeFileSync(draft, 'keep');
+      engine.abortMission(m.id);
+    } finally { prep.release(); }
+    expect((await launch).ok).toBe(false);
+    expect(fs.readFileSync(draft,'utf8')).toBe('keep');
+    expect(new StateStore(state).getMission(m.id)).toMatchObject({status:'aborted',worktreeOwned:true});
+    expect(cliRun).not.toHaveBeenCalled();
+  });
+
+  it.each(['legacy','missing'] as const)('deletes only the mission record for a %s worktree when requested', async status => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirectMessage({targetAgent:'codex',text:'direct fixture',workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    let checkout: string;
+    try { checkout = await prep.ready; } finally { prep.release(); }
+    expect((await launch).ok).toBe(true);
+    await vi.waitFor(() => expect(m.status).not.toBe('running'), stageWait);
+    const branch = m.worktreeBranch!;
+    if (status === 'legacy') {
+      m.worktreeOwned = undefined;
+      fs.writeFileSync(path.join(checkout,'draft'),'keep');
+    } else execFileSync('git',['worktree','remove',checkout],{cwd:project,stdio:'pipe'});
+    expect(await engine.deleteMission(m.id,true)).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(1);
+    expect(await engine.deleteMission(m.id,false)).toBe(true);
+    expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect(execFileSync('git',['branch','--list',branch],{cwd:project,encoding:'utf8'})).toContain(branch);
+    if (status === 'legacy') expect(fs.readFileSync(path.join(checkout,'draft'),'utf8')).toBe('keep');
+  });
+
   it('does not dispatch a worker after shutdown during initial worktree setup', async () => {
     engine.updateSettings({ pipeline: localRoles });
     // sendDirective reserves the mission synchronously, then yields for the real git worktree.

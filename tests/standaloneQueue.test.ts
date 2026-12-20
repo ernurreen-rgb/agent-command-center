@@ -6,11 +6,28 @@ import crypto from 'node:crypto';
 import {vi,it,expect,beforeEach,afterEach,describe} from 'vitest';
 import {OrchestratorEngine} from '../electron/orchestrator/engine';
 import {approvalPage} from '../electron/orchestrator/approvalReview';
-import type {DotsBridgeServer} from '../electron/orchestrator/dotsBridge';
+import {bridgeRequestBase, type DotsBridgeServer} from '../electron/orchestrator/dotsBridge';
 import {StateStore} from '../electron/orchestrator/store';
 import {CLAIM_MS, WORK_MS, WORKER_TOOLS} from '../electron/orchestrator/standalone';
 import * as cli from '../electron/orchestrator/cliDetect';
 import * as runners from '../electron/orchestrator/runners';
+
+describe('OAuth bridge authority selection', () => {
+  it('allows only the configured public authority or the bound loopback listener', () => {
+    const configured = 'https://bridge.fixture.invalid';
+    expect(bridgeRequestBase('bridge.fixture.invalid', 47821, configured)).toBe(configured);
+    expect(bridgeRequestBase('127.0.0.1:47821', 47821, configured)).toBe(configured);
+    expect(bridgeRequestBase('other.fixture.invalid', 47821, configured)).toBeUndefined();
+  });
+
+  it('allows standard loopback aliases with no configured address and rejects other authorities', () => {
+    expect(bridgeRequestBase('localhost:47821', 47821, '')).toBe('http://localhost:47821');
+    expect(bridgeRequestBase('127.0.0.1:47821', 47821, '')).toBe('http://127.0.0.1:47821');
+    for (const host of [undefined, 'other.fixture.invalid:47821', 'localhost:47822']) {
+      expect(bridgeRequestBase(host, 47821, '')).toBeUndefined();
+    }
+  });
+});
 
 describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
   let dir:string, engine:OrchestratorEngine, base:string, duet:string;
@@ -45,28 +62,28 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
   });
   afterEach(async()=>{vi.useRealTimers();vi.restoreAllMocks();await engine.shutdown();
     await Promise.all(hooks.map(h=>new Promise<void>(ok=>{h.close(()=>ok());h.closeAllConnections();})));fs.rmSync(dir,{recursive:true,force:true});});
-  async function post(route:string,payload:object|string,key?:string){
+  async function post(route:string,payload:object|string,key?:string,transport=base){
     const form=payload instanceof URLSearchParams, body=form?payload.toString():JSON.stringify(payload);
     return new Promise<{status:number,json:any,location?:string}>((resolve,reject)=>{
-      const r=http.request(new URL(route,base),{method:'POST',agent:false,headers:{Connection:'close','Content-Type':form?'application/x-www-form-urlencoded':'application/json',
+      const r=http.request(new URL(route,transport),{method:'POST',agent:false,family:4,headers:{Connection:'close','Content-Type':form?'application/x-www-form-urlencoded':'application/json',
         'Content-Length':Buffer.byteLength(body),...(key?{Authorization:'Bearer '+key}:{})}},res=>{
         let txt='';res.setEncoding('utf8');res.on('data',c=>txt+=c);res.on('error',reject);
         res.on('end',()=>{let json;try{json=JSON.parse(txt);}catch{}resolve({status:res.statusCode!,json,location:res.headers.location});});
       });r.on('error',reject);r.end(body);
     });
   }
-  async function authorize(route:string, registered?:string, origin=base){
+  async function authorize(route:string, registered?:string, origin=base, transport=base){
     const redirect_uri='http://127.0.0.1:31234/consent';
-    const client_id=registered ?? (await post('/oauth/register',{client_name:'ACC fixture',redirect_uris:[redirect_uri]})).json.client_id;
+    const client_id=registered ?? (await post('/oauth/register',{client_name:'ACC fixture',redirect_uris:[redirect_uri]},undefined,transport)).json.client_id;
     const verifier=crypto.randomBytes(32).toString('base64url'), resource=route ? origin+route : '';
     const auth=await post('/oauth/authorize',new URLSearchParams({client_id,redirect_uri,resource,decision:'approve',code_challenge_method:'S256',
-      code_challenge:crypto.createHash('sha256').update(verifier).digest('base64url')}));
+      code_challenge:crypto.createHash('sha256').update(verifier).digest('base64url')}),undefined,transport);
     expect(auth.status).toBe(302);
     const code=new URL(auth.location!).searchParams.get('code')!;
     return {client_id,redirect_uri,...(resource?{resource}:{}),code,grant_type:'authorization_code',code_verifier:verifier};
   }
-  async function connect(route='/mcp/worker', origin=base){
-    const token=await post('/oauth/token',new URLSearchParams(await authorize(route,undefined,origin)));
+  async function connect(route='/mcp/worker', origin=base, transport=base){
+    const token=await post('/oauth/token',new URLSearchParams(await authorize(route,undefined,origin,transport)),undefined,transport);
     expect(token.status).toBe(200);
     if(route.endsWith('worker')){expect(token.json.scope).toBe('acc:standalone-worker');expect(token.json.refresh_token).toBeUndefined();}
     return token.json.access_token as string;
@@ -150,7 +167,80 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await wt(fresh,'get_pending_tasks')).tasks.map((t:{task_id:string})=>t.task_id)).toEqual([next.task_id]);
   });
 
-  it.each(['rotate','revoke','oauth revoke','oauth expiry'])('rechecks original Duet credential after desktop approval: %s',async mode=>{
+  it('uses a localhost worker grant for consent, queue eligibility and authenticated worker RPC', async () => {
+    const localhost = base.replace('127.0.0.1', 'localhost');
+    const worker = await connect('/mcp/worker', localhost, localhost);
+    const request = await submit('local-worker');
+    expect(request.queued).toBe(true);
+    const list = await post('/mcp/worker', {
+      jsonrpc:'2.0', id:1, method:'tools/call', params:{name:'get_pending_tasks', arguments:{}}
+    }, worker, localhost);
+    expect(list.status).toBe(200);
+    expect(JSON.parse(list.json.result.content[0].text).tasks[0].task_id).toBe(request.task_id);
+    expect((await claim(worker, request.task_id)).claimed).toBe(true);
+  });
+
+  it('revokes old general codes, Dots and Duet credentials, and callbacks when the configured address changes', async () => {
+    const redeem = (grant: Awaited<ReturnType<typeof authorize>>) => post('/oauth/token', new URLSearchParams(grant));
+    const oldDuet = await redeem(await authorize('/mcp/duet'));
+    const oldDots = await redeem(await authorize('/mcp'));
+    const oldCodes = [await authorize('/mcp'), await authorize('/mcp/duet')];
+    const hooks = await endpoint();
+    for (const [route, token] of [['/mcp',oldDots], ['/mcp/duet',oldDuet]] as const) {
+      const sub = await rpc(route, token.json.access_token, 'events/subscribe', {
+        name:'app.message.created', delivery:hooks.delivery
+      });
+      expect(sub.json.result.id).toBeTruthy();
+    }
+    const settings = engine.getSnapshot().settings.dotsBridge;
+    const next = 'https://replacement.fixture.invalid';
+    engine.updateSettings({dotsBridge:{...settings, publicUrl:next}});
+    const status = engine.getSnapshot().dotsStatus;
+    expect(status.dotsSubscriptions).toEqual([]);
+    expect(status.duetSubscriptions).toEqual([]);
+    for (const code of oldCodes) expect((await redeem(code)).json.error).toBe('invalid_grant');
+    for (const [route, token] of [['/mcp',oldDots], ['/mcp/duet',oldDuet]] as const) {
+      expect((await rpc(route, token.json.access_token,'ping')).status).toBe(401);
+      expect((await post('/oauth/token', new URLSearchParams({
+        grant_type:'refresh_token', refresh_token:token.json.refresh_token
+      }))).json.error).toBe('invalid_grant');
+      expect((await rpc(route, await connect(route, next), 'ping')).status).toBe(200);
+    }
+    engine.updateSettings({dotsBridge:settings});
+    expect((await rpc('/mcp/duet',oldDuet.json.access_token,'ping')).status).toBe(401);
+    expect((await rpc('/mcp',oldDots.json.access_token,'ping')).status).toBe(401);
+  });
+
+  it('revokes persisted shared grants bound to the previous address even after reverting it', async () => {
+    const existing = await connect('/mcp');
+    const settings = engine.getSnapshot().settings.dotsBridge;
+    await engine.shutdown();
+    const statePath = path.join(dir,'dots-bridge-state.json');
+    const saved = JSON.parse(fs.readFileSync(statePath,'utf8'));
+    const grant = saved.tokens.find((entry: {accessToken: string}) => entry.accessToken === existing);
+    saved.tokens = [{...grant, agent:'any'}];
+    fs.writeFileSync(statePath, JSON.stringify(saved));
+    await start();
+    expect((await rpc('/mcp',existing,'ping')).status).toBe(200);
+    engine.updateSettings({dotsBridge:{...settings, publicUrl:'https://replacement.fixture.invalid'}});
+    engine.updateSettings({dotsBridge:settings});
+    expect((await rpc('/mcp',existing,'ping')).status).toBe(401);
+    expect(JSON.parse(fs.readFileSync(statePath,'utf8')).tokens).toEqual([]);
+  });
+
+  it('rejects a pending new consent after the configured address changes', async () => {
+    const settings = engine.getSnapshot().settings.dotsBridge;
+    let shown!: () => void, finish!: (decision: boolean) => void;
+    const pending = new Promise<void>(r => shown = r);
+    connectionConsent.mockImplementationOnce(() => { shown(); return new Promise(r => finish = r); });
+    const approval = authorize('/mcp/duet');
+    await pending;
+    engine.updateSettings({dotsBridge:{...settings, publicUrl:'https://replacement.fixture.invalid'}});
+    finish(true);
+    expect((await approval).code).toBeNull();
+  });
+
+  it.each(['rotate','revoke','oauth revoke','oauth expiry','oauth address change','key address change'])('rechecks original Duet credential after desktop approval: %s',async mode=>{
     const w=await connect(), owner=mode.startsWith('oauth')?await connect('/mcp/duet'):duet;
     let started!:()=>void,finish!:(b:boolean)=>void;
     const pending=new Promise<void>(r=>started=r);
@@ -158,10 +248,16 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     const result=submit('auth',owner);await pending;
     if(mode==='rotate')engine.generateDuetApiKey();else if(mode==='revoke')engine.revokeDuetApiKey();
     else if(mode==='oauth revoke')await post('/oauth/revoke',new URLSearchParams({token:owner}));
-    else vi.spyOn(Date,'now').mockReturnValue(Date.now()+31*86400_000);
+    else if(mode==='oauth expiry') vi.spyOn(Date,'now').mockReturnValue(Date.now()+31*86400_000);
+    else {
+      const settings = engine.getSnapshot().settings.dotsBridge;
+      engine.updateSettings({dotsBridge:{...settings, publicUrl:'https://replacement.fixture.invalid'}});
+      engine.updateSettings({dotsBridge:settings});
+    }
     finish(true);expect((await result).ok).toBe(false);
     expect(engine.getSnapshot().missions).toHaveLength(0);
-    if(mode!=='oauth expiry')expect((await wt(w,'get_pending_tasks')).count).toBe(0);
+    if (mode.endsWith('address change')) expect((await rpc('/mcp/worker', w, 'ping')).status).toBe(401);
+    else if (mode!=='oauth expiry') expect((await wt(w,'get_pending_tasks')).count).toBe(0);
   });
   it('requires a single unambiguous dedicated grant, not a shared OAuth or anonymous bridge',async()=>{
     const ordinary=await connect('/mcp');expect((await submit()).ok).toBe(false);
@@ -342,14 +438,14 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       refresh_token:token.json.refresh_token,resource:base+'/mcp'}))).status).toBe(400);
   });
 
-  it('preserves ordinary access but withholds dedicated rights from an unbound legacy Duet token',async()=>{
+  it('requires reconnection for a legacy Duet token with no provable resource binding',async()=>{
     await connect();const legacy=await connect('/mcp/duet');
     await engine.shutdown();
     const f=path.join(dir,'dots-bridge-state.json'),state=JSON.parse(fs.readFileSync(f,'utf8'));
     const old=state.tokens.find((t:any)=>t.accessToken===legacy);delete old.resource;delete old.role;
     fs.writeFileSync(f,JSON.stringify(state));await start();
-    expect((await tool('/mcp/duet',legacy,'get_connection_status')).connected).toBe(true);
-    expect((await submit('legacy',legacy)).ok).toBe(false);
+    expect((await rpc('/mcp/duet', legacy, 'ping')).status).toBe(401);
+    expect((await rpc('/mcp/duet', await connect('/mcp/duet'), 'ping')).status).toBe(200);
   });
 
   it.each(['chief','project','mode','roles','authorization'])('cancels a local run if consent changes: %s',async field=>{

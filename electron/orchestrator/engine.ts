@@ -116,7 +116,7 @@ export class OrchestratorEngine {
   private agyMcpConnected = false;
   private liveAgents: Record<AgentId, LiveAgentState>;
   private isShutdown = false;
-  private readonly preparing = new Map<string, ReturnType<typeof createMissionWorktree>>();
+  private readonly preparing = new Map<string, Promise<unknown>>();
   private readonly deleting = new Set<string>();
   private activeKillers = new Map<string, Set<() => void>>();
   private runKillers = new Map<string, () => void>();
@@ -1917,6 +1917,7 @@ export class OrchestratorEngine {
     projectPath?: string;
     attachments?: AttachmentItem[];
   }): Promise<{ ok: boolean; missionId: string; error?: string }> {
+    if (this.isShutdown) return { ok: false, missionId: params.missionId ?? '', error: 'ACC завершает работу.' };
     const attachments = params.attachments ?? [];
     const cleanText = params.text.trim();
     if (!cleanText && attachments.length === 0) {
@@ -1946,7 +1947,7 @@ export class OrchestratorEngine {
       };
     }
 
-    if ((target === 'dots' && this.standalone.busy()) || this.liveAgents[target]?.state === 'working') {
+    if (this.directTargetBusy(target)) {
       return {
         ok: false,
         missionId: params.missionId || '',
@@ -1954,32 +1955,54 @@ export class OrchestratorEngine {
       };
     }
 
-    let mission = params.missionId ? this.store.getMission(params.missionId) : undefined;
-    const chosenMode = params.workspaceMode || settings.workspaceMode;
-    const chosenProject = params.projectPath || mission?.projectPath || settings.projectPath;
+    const existing = params.missionId ? this.store.getMission(params.missionId) : undefined;
+    if (params.missionId && !existing) return { ok: false, missionId: params.missionId, error: 'Mission not found.' };
+    if (existing?.status === 'running' || existing?.status === 'waiting_approval') {
+      return { ok: false, missionId: existing.id, error: 'Миссия уже выполняется или ожидает решения.' };
+    }
+    const chosenMode = params.workspaceMode || existing?.workspaceMode || settings.workspaceMode;
+    const chosenProject = params.projectPath || existing?.projectPath || settings.projectPath;
 
-    if (!mission) {
-      mission = this.createMission({
-        title: autoTitle,
-        projectPath: chosenProject,
-        chiefAgent: settings.chiefAgent,
-        missionMode: 'chief',
-        workspaceMode: chosenMode,
-      });
-    } else if (mission.directives.length === 0 && !mission.worktreePath) {
+    const mission = existing ?? this.createMission({
+      title: autoTitle,
+      projectPath: chosenProject,
+      chiefAgent: settings.chiefAgent,
+      missionMode: 'chief',
+      workspaceMode: chosenMode,
+    });
+    if (mission.directives.length === 0 && !mission.worktreePath) {
       mission.title = autoTitle;
       mission.workspaceMode = chosenMode;
       mission.projectPath = chosenProject;
     }
 
     if (mission.workspaceMode === 'worktree' && !mission.worktreePath) {
-      let wt;
-      try { wt = await createMissionWorktree(mission.projectPath, mission.id); }
-      catch (err) { return {ok:false,missionId:mission.id,error:err instanceof Error ? err.message : String(err)}; }
-      mission.worktreeOwned = !wt.fallbackDirect;
-      mission.worktreePath = wt.worktreePath;
-      mission.worktreeBranch = wt.branch || undefined;
-      if (wt.fallbackDirect) mission.workspaceMode = 'direct';
+      mission.status = 'running';
+      this.store.upsertMission(mission);
+      const setup = this.prepareDirectWorktree(mission);
+      this.preparing.set(mission.id, setup);
+      this.emitSnapshot();
+      try {
+        const error = await setup;
+        if (error) return { ok: false, missionId: mission.id, error };
+      } catch (err) {
+        if (mission.status === 'running') {
+          mission.status = 'failed';
+          this.store.upsertMission(mission);
+          this.notifyTerminal(mission);
+          this.emitSnapshot();
+        }
+        return { ok: false, missionId: mission.id, error: err instanceof Error ? err.message : String(err) };
+      } finally {
+        this.preparing.delete(mission.id);
+      }
+      if (!this.directPreparationCurrent(mission)) {
+        return { ok: false, missionId: mission.id, error: 'Запуск остановлен.' };
+      }
+      if (this.directTargetBusy(target)) {
+        this.abortMission(mission.id);
+        return { ok: false, missionId: mission.id, error: `${this.cliStatuses[target].name} уже занят выполнением задачи.` };
+      }
     }
 
     const directive: DirectiveItem = {
@@ -2006,6 +2029,37 @@ export class OrchestratorEngine {
     void this.executeDirectTurn(mission.id, directive);
 
     return { ok: true, missionId: mission.id };
+  }
+
+  private directTargetBusy(target: AgentId): boolean {
+    return (target === 'dots' && this.standalone.busy()) || this.liveAgents[target]?.state === 'working';
+  }
+
+  private directPreparationCurrent(mission: Mission): boolean {
+    return !this.isShutdown && !this.deleting.has(mission.id) &&
+      this.store.getMission(mission.id) === mission && mission.status === 'running';
+  }
+
+  private async prepareDirectWorktree(mission: Mission): Promise<string | undefined> {
+    const wt = await createMissionWorktree(mission.projectPath, mission.id);
+    if (!wt.fallbackDirect) {
+      // Persist ownership before Stop/Delete/Shutdown decide whether to keep or remove it.
+      mission.worktreePath = wt.worktreePath;
+      mission.worktreeBranch = wt.branch;
+      mission.worktreeOwned = true;
+      this.store.upsertMission(mission);
+      this.store.flushSync();
+    }
+    if (!this.directPreparationCurrent(mission)) {
+      // Delete waits on this promise and performs its own cleanup. Stop and shutdown
+      // remove only the clean checkout just created; dirty or mismatched trees are retained.
+      if (mission.worktreeOwned && !this.deleting.has(mission.id)) {
+        await this.discardWorktree(mission.id);
+        this.store.flushSync();
+      }
+      return 'Запуск остановлен.';
+    }
+    if (wt.fallbackDirect) mission.workspaceMode = 'direct';
   }
 
   private async executeDirectTurn(missionId: string, directive: DirectiveItem): Promise<void> {

@@ -45,7 +45,7 @@ interface MissionsSidebarProps {
     id: string,
     patch: { title?: string; pinned?: boolean; archived?: boolean }
   ) => void;
-  onDeleteMission: (id: string) => void;
+  onDeleteMission: (id: string, cleanupWorktree: boolean) => void;
   onPickFolder: () => void;
   onOpenQuotas: () => void;
   onRefreshQuotas: () => Promise<void>;
@@ -474,21 +474,34 @@ export const MissionsSidebar: React.FC<MissionsSidebarProps> = ({
               <div className="px-2.5 py-1.5 space-y-1.5 bg-[#FDF6F3] dark:bg-[#332420] rounded-b-lg">
                 <div className="text-[11px] text-[#7A3E2A] dark:text-[#E5B8A8] leading-snug">
                   {mission.worktreePath
-                    ? 'Удалить миссию и её worktree?'
+                    ? 'Удалить миссию с worktree или оставить рабочую папку и ветку?'
                     : 'Удалить миссию навсегда?'}
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => {
                       setConfirmDeleteId(null);
                       setOpenMenuMissionId(null);
-                      onDeleteMission(mission.id);
+                      onDeleteMission(mission.id, true);
                     }}
                     className="flex-1 px-2 py-1 rounded bg-[#B84A39] hover:bg-[#9E3D2E] text-white text-[11px] font-medium cursor-pointer"
                   >
                     Удалить
                   </button>
+                  {mission.worktreePath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmDeleteId(null);
+                        setOpenMenuMissionId(null);
+                        onDeleteMission(mission.id, false);
+                      }}
+                      className="shrink-0 px-2 py-1 rounded bg-white dark:bg-[#332420] text-[#7A3E2A] dark:text-[#E5B8A8] text-[11px] cursor-pointer"
+                    >
+                      Только запись
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setConfirmDeleteId(null)}

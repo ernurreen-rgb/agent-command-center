@@ -649,11 +649,14 @@ export default function App() {
     void window.commandCenter.updateMission(id, patch);
   };
 
-  const handleDeleteMission = async (id: string) => {
-    if (!await window.commandCenter.deleteMission(id, true)) {
-      setErrorBanner('Миссия не удалена. Проверьте принадлежность рабочей папки и сохраните локальные изменения.');
+  const handleDeleteMission = async (id: string, cleanupWorktree: boolean) => {
+    if (!await window.commandCenter.deleteMission(id, cleanupWorktree)) {
+      setErrorBanner(cleanupWorktree
+        ? 'Не удалось безопасно удалить worktree. Чтобы сохранить папку и ветку, выберите «Только запись» в меню удаления.'
+        : 'Миссия не удалена. Попробуйте ещё раз.');
       return;
     }
+    setErrorBanner(null);
     if (selectedMissionId === id) {
       setSelectedMissionId(null);
     }
@@ -829,7 +832,7 @@ export default function App() {
         }}
         onCreateMission={() => void handleCreateMission()}
         onUpdateMission={handleUpdateMission}
-        onDeleteMission={(id) => void handleDeleteMission(id)}
+        onDeleteMission={(id, cleanupWorktree) => void handleDeleteMission(id, cleanupWorktree)}
         onPickFolder={() => void window.commandCenter.pickFolder()}
         onOpenQuotas={() => setQuotaModalOpen(true)}
         onRefreshQuotas={async () => {
