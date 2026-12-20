@@ -387,6 +387,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </div>
 
+                    <label className="block text-xs">Резервный агент при исчерпании лимита
+                      <select className="ml-2 rounded border px-2" value={cfg.fallbackAgent ?? ''}
+                        onChange={e=>onUpdateSettings({agents:{...settings.agents,[id]:{...cfg,
+                          fallbackAgent:(e.target.value || undefined) as AgentId | undefined}}})}>
+                        <option value="">Не повторять</option>
+                        {AGENTS.filter(a=>a!==id && settings.agents[a].enabled).map(a=>
+                          <option key={a} value={a}>{AGENT_META[a].label}</option>)}
+                      </select>
+                    </label>
                     <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
                       <input
                         type="text"

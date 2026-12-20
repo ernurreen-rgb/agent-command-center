@@ -74,6 +74,7 @@ export interface CliStatus {
 }
 
 export interface AgentRoleConfig {
+  fallbackAgent?: AgentId;
   enabled: boolean;
   role: string;
   model?: string;

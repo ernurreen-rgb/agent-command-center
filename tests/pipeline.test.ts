@@ -335,6 +335,48 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect([...new Set(stages)]).toEqual(['ready', 'worker', 'reviewer', 'duet_acceptance', 'completed']);
   });
 
+  it('serializes chief and direct runs across missions in FIFO order and reports real queue length via MCP',async()=>{
+    let release!:()=>void;
+    const hold=new Promise<void>(resolve=>{release=resolve;});
+    const order:string[]=[];
+    cliRun.mockImplementation(async o=>{order.push(o.prompt); if(order.length===1) await hold; return success('fixture');});
+    const a=await engine.sendDirective({text:'fixture-first',chiefAgent:'codex',missionMode:'chief'});
+    const b=await engine.sendDirectMessage({text:'fixture-second',targetAgent:'codex'});
+    const c=await engine.sendDirective({text:'fixture-third',chiefAgent:'codex',missionMode:'chief'});
+    try {
+      expect([a.ok,b.ok,c.ok]).toEqual([true,true,true]);
+      const info=await tool('duet',duetKey,'get_team_status');
+      expect(info.agents.find((x:{id:string})=>x.id==='codex')).toMatchObject({queue_length:2});
+      expect(order).toHaveLength(1);
+    } finally {release();}
+    await vi.waitFor(()=>expect(mission(c.missionId).status).toBe('completed'),stageWait);
+    expect(order.map(o=>o.match(/fixture-(first|second|third)/)?.[0])).toEqual(['fixture-first','fixture-second','fixture-third']);
+  });
+
+  it.each([['usage limit reached',true],['invalid API key',false]])('retries only a limit diagnostic (%s) and emits a Duet fallback notice',async(error,retry)=>{
+    const {url,events}=await receiver();
+    const settings=engine.getSnapshot().settings;
+    engine.updateSettings({agents:{...settings.agents,codex:{...settings.agents.codex,fallbackAgent:'claude'},
+      claude:{...settings.agents.claude,fallbackAgent:'antigravity'}},dotsBridge:{...settings.dotsBridge,duetWebhookUrl:url}});
+    cliRun.mockImplementation(async o=>({...success(''),ok:false,errorText:o.agent==='codex'?String(error):'usage limit reached'}));
+    const a=await engine.sendDirectMessage({text:'fixture',targetAgent:'codex'});
+    await vi.waitFor(()=>expect(mission(a.missionId).status).toBe('failed'),stageWait);
+    expect(cliRun.mock.calls.map(([o])=>o.agent)).toEqual(retry?['codex','claude']:['codex']);
+    expect(mission(a.missionId).runs.map(r=>r.status)).toEqual(retry?['failed','failed']:['failed']);
+    await vi.waitFor(()=>expect(events.some(e=>e.event==='mission_failed')).toBe(true),eventWait);
+    expect(events.filter(e=>e.event==='agent_fallback')).toHaveLength(retry?1:0);
+  });
+
+  it('removes queued work on stop without cancelling another mission occupying the seat',async()=>{
+    let release!:()=>void;
+    cliRun.mockImplementationOnce(async()=>{await new Promise<void>(r=>{release=r});return success('fixture')});
+    const first=await engine.sendDirectMessage({text:'first',targetAgent:'codex'});
+    const stopped=await engine.sendDirectMessage({text:'never-run',targetAgent:'codex'});
+    engine.abortMission(stopped.missionId);release();
+    await vi.waitFor(()=>expect(mission(first.missionId).status).toBe('completed'),stageWait);
+    expect(mission(stopped.missionId).status).toBe('aborted');expect(cliRun).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps configured roles for the mission, accepts without a live Duet even after restart, and does not drain on rejection', async () => {
     engine.updateSettings({ pipeline: localRoles });
     const m = engine.createMission();
