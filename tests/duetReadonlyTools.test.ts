@@ -1559,6 +1559,44 @@ describe('PR 4 consent and disclosure regressions', () => {
       expect((await searchProject(root, {glob:path, query:tail})).matches).toMatchObject([{path,line:secret.length+2}]);
     });
   });
+  describe.each([['LF', '\n'], ['CRLF', '\r\n']])('Python dictionary fields (%s)', (_, newline) => {
+    it('classifies a mid-line literal key as one field and keeps both public neighbours', async () => {
+      const path = 'catalog.py';
+      const rows = [
+        'catalog = {"before": "public-before", "api_key": (  # grouped value',
+        '    "fake-placeholder-first"',
+        '    "fake-placeholder-middle"',
+        '), "after": "public-after",',
+        "   'service-token':",
+        "      (('fake-placeholder-final',),),",
+        '   "last": "public-last"}',
+      ];
+      put(path, rows.join(newline));
+      const whole = await readProjectFile(root, {path});
+      expect(whole.lines_returned).toBe(rows.length);
+      expect(whole.content).toContain('[REDACTED]');
+      expect(whole.content).not.toContain('fake-placeholder');
+      for (let i = 0; i < rows.length; i++) {
+        const page = await readProjectFile(root, {path, start_line:i + 1, max_lines:1});
+        expect(page.content).toBe(whole.content.split('\n')[i]);
+      }
+      expect((await searchProject(root, {glob:path, query:'fake-placeholder'})).matches).toEqual([]);
+      for (const [line, term] of [[1, 'public-before'], [4, 'public-after'], [7, 'public-last']] as const) {
+        expect(whole.content.split('\n')[line-1]).toContain(term);
+        expect((await searchProject(root,{glob:path,query:term})).matches).toMatchObject([{path,line}]);
+      }
+    });
+    it('withholds the rest when a grouped field has no trustworthy boundary', async () => {
+      const path = 'catalog.py';
+      for (const boundary of ['# unfinished', ']']) {
+        put(path, ['row = {"before": 0, "api_key": (', '   "fake-placeholder-one"', boundary,
+          '   "fake-placeholder-two"'].join(newline));
+        expect((await readProjectFile(root,{path})).content).not.toContain('fake-placeholder');
+        expect((await readProjectFile(root,{path,start_line:4,max_lines:1})).content).toBe('');
+        expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
+      }
+    });
+  });
   it('applies the shared private-block filter even when a Python assignment masks its opener', async () => {
     const path = 'config.py';
     put(path, ['API_TOKEN = "-----BEGIN PRIVATE KEY-----"', 'fixture-private-record',
@@ -1687,7 +1725,15 @@ describe('PR 4 consent and disclosure regressions', () => {
     const clean=(v:string)=>v;
     expect(await readProjectFile(root,{path:file},clean,()=>{},missing))
       .toMatchObject({content:'[OMITTED]',truncation_reason:'structured_withheld'});
-    expect((await searchProject(root,{glob:file,query:needle},clean,()=>{},missing)).count).toBe(0);
+    // Don't supply a filename in the request: the failed file must not be identified in the reply.
+    const partial = await searchProject(root,{query:needle},clean,()=>{},missing);
+    expect(partial).toMatchObject({count:0, matches:[], truncated:true});
+    expect(JSON.stringify(partial)).not.toContain(file);
+    expect(JSON.stringify(partial)).not.toContain('missing-compiled-worker');
+    expect(JSON.stringify(partial)).not.toContain('structured_withheld');
+    put('sibling.txt', needle);
+    expect(await searchProject(root,{query:needle},clean,()=>{},missing))
+      .toMatchObject({count:1, matches:[{path:'sibling.txt',line:1}], truncated:true});
     expect(await readProjectFile(root,{path:file},clean))
       .toMatchObject({content:'[OMITTED]',truncation_reason:'structured_withheld'});
     let revisions=0;

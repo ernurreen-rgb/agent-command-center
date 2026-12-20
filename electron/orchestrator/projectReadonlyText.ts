@@ -102,51 +102,77 @@ function quoteEnd(line: string, start: number, delimiter: string, literal = fals
 // (Final, unions, forward references, etc.) or treat an individual literal as the whole RHS.
 // Start at the sensitive name's separator, then consume complete physical lines until all
 // nested delimiters, quotes and explicit continuations close. Never evaluate Python source.
-type PythonValue = { closers: string[]; quote: string; uncertain: boolean };
-function pythonValueStart(line: string, prefix: { quote: string }): number | undefined {
+type PythonValue = { dict: boolean; closers: string[]; quote: string; uncertain: boolean };
+type PythonStart = { key: number; rhs: number; dict: boolean };
+const privatePythonName = (s: string) => s.toLowerCase() === 'key' || sensitiveKey(s);
+function pythonValueStart(line: string, prefix: { quote: string }, offset: number): PythonStart | undefined {
   // Skip public strings and comments before the target. Otherwise an assignment-shaped
   // string could select the wrong separator and obscure the *real* assignment after it.
   const tokens = /#|"""|'''|["']|(?:\b([a-z_]\w*)|\[[ \t]*(["'])([a-z_]\w*)\2[ \t]*\])[ \t]*(?:=(?!=)|:(?![:=])|\\$)/gi;
+  tokens.lastIndex = offset;
+  let quoteStart: number | undefined;
   for (;;) {
     if (prefix.quote) {
       const end = quoteEnd(line, tokens.lastIndex, prefix.quote);
       if (end === undefined) return;
+      // Only a complete string token followed by ':' can be a literal mapping key.
+      // Never interpret syntax inside a public string. If the literal spans lines or
+      // needs escape decoding, don't guess its name: protect its value conservatively.
+      let colon = end;
+      while (line[colon] === ' ' || line[colon] === '\t') colon++;
+      const delimiter = prefix.quote;
       prefix.quote = '';
       tokens.lastIndex = end;
+      if (line[colon] === ':' && line[colon + 1] !== '=') {
+        const name = quoteStart === undefined ? undefined : line.slice(quoteStart + delimiter.length, end - delimiter.length);
+        if (name === undefined || name.includes('\\') || privatePythonName(name))
+          return { key: quoteStart ?? offset, rhs: colon + 1, dict: true };
+      }
     }
     const m = tokens.exec(line);
     if (!m || m[0] === '#') return;
     const name = m[1] ?? m[3];
-    if (name === undefined) prefix.quote = m[0];
-    else if (name.toLowerCase() === 'key' || sensitiveKey(name))
-      return tokens.lastIndex - (m[0].endsWith('\\') ? 1 : 0);
+    if (name === undefined) { quoteStart = m.index; prefix.quote = m[0]; }
+    else if (privatePythonName(name))
+      return { key: m.index, rhs: tokens.lastIndex - (m[0].endsWith('\\') ? 1 : 0), dict: false };
   }
 }
-// Return true only when the end of the logical value is known.
-function finishPythonValue(s: string, i: number, state: PythonValue): boolean {
-  if (state.uncertain) return false;
+// Return the first safe suffix, or undefined if the logical value continues. A dictionary
+// already supplies an outer grouping: a newline alone never ends its value.
+function finishPythonValue(s: string, i: number, state: PythonValue): number | undefined {
+  if (state.uncertain) return;
   while (i < s.length) {
     if (state.quote) {
       const end = quoteEnd(s, i, state.quote);
-      if (end === undefined) return false;
+      if (end === undefined) return;
       state.quote = '';
       i = end;
       continue;
     }
     const ch = s[i++];
     if (ch === '#') break;
+    if (state.dict && state.closers.length === 0) {
+      if (ch === ',' || ch === '}') return i - 1;
+      // An ungrouped lambda can use commas in its parameter list. An unmatched
+      // closer is similarly ambiguous. Withhold rather than guess a boundary.
+      if (CLOSERS.includes(ch) || (ch === 'l' && s.startsWith('lambda', i - 1) &&
+          !/\w/.test(s[i - 2] ?? '') && !/\w/.test(s[i + 5] ?? ''))) {
+        state.uncertain = true;
+        return;
+      }
+    }
     if (ch === '"' || ch === "'") {
       const triple = s[i] === ch && s[i + 1] === ch;
       state.quote = triple ? ch.repeat(3) : ch;
       if (triple) i += 2;
     } else if (OPENERS.includes(ch)) {
-      if (state.closers.length === 512) { state.uncertain = true; return false; }
+      if (state.closers.length === 512) { state.uncertain = true; return; }
       state.closers.push(CLOSERS[OPENERS.indexOf(ch)]);
     } else if (CLOSERS.includes(ch) && state.closers.length) {
-      if (state.closers.pop() !== ch) { state.uncertain = true; return false; }
-    } else if (ch === '\\' && i === s.length) return false;
+      if (state.closers.pop() !== ch) { state.uncertain = true; return; }
+    } else if (ch === '\\' && i === s.length) return;
   }
-  return !state.quote && !state.closers.length;
+  return !state.dict && !state.quote && !state.closers.length ? s.length : undefined;
 }
 function valueEnd(line: string, v: number, toml: boolean): { end: number; open?: OpenValue } {
   const triple = tripleAt(line, v);
@@ -427,12 +453,36 @@ export function* redactedLines(text: string, clean: Clean, file?: string, partia
     const raw = source.next();
     if (raw.done) { yield withheld; continue; }
     const line = stripVTControlCharacters(raw.value);
-    const continuing = !!value;
-    const start = continuing ? 0 : pythonValueStart(line, prefix);
-    if (start === undefined) { yield safe; continue; }
-    value ??= { closers: [], quote: '', uncertain: false };
-    if (finishPythonValue(line, start, value)) value = undefined;
-    yield { ...safe, ...(continuing ? withheld : marker('[REDACTED]')) };
+    // Keep only prefix/suffix text that also survived the independent shared filter.
+    // Statements retain their existing whole-line policy. For dict fields resume at
+    // the field separator, so a public neighbour (or a second private key) isn't lost.
+    let offset = 0, touched = !!value, prefixText = '', suffixText = '';
+    let showMarker = false;
+    for (;;) {
+      if (!value) {
+        const start = pythonValueStart(line, prefix, offset);
+        if (!start) {
+          const suffix = line.slice(offset);
+          if (touched && safe.searchable && safe.text.endsWith(suffix)) suffixText = suffix;
+          break;
+        }
+        if (!touched && start.dict && safe.searchable) {
+          const before = line.slice(0, start.key);
+          if (safe.text.startsWith(before)) prefixText = before;
+        }
+        touched = showMarker = true;
+        value = { dict: start.dict, closers: [], quote: '', uncertain: false };
+        offset = start.rhs;
+      }
+      const end = finishPythonValue(line, offset, value);
+      if (end === undefined) break;
+      value = undefined;
+      if (end === line.length) break;
+      offset = end;
+    }
+    if (!touched) { yield safe; continue; }
+    const text = prefixText + (showMarker ? '[REDACTED]' : '') + suffixText;
+    yield { ...safe, text, searchable: !!(prefixText.trim() || suffixText.trim()) };
   }
 }
 function* baseRedactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {

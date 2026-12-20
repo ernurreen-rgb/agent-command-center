@@ -367,6 +367,12 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     verifyLarge?.();
     const view = await prepareJsonPage(text, r, false, clean, guard, jsonWorker);
     if (view.mask && !verifyLarge) verifyLarge = view.check;
+    // A refused/failed worker is an unsearched file, not a verified absence of matches.
+    // Only report the aggregate flag; neither the filename nor the cause is public.
+    if (view.mask && 'reason' in view.mask && view.mask.reason === 'structured_withheld') {
+      state.truncated = true;
+      continue;
+    }
     for (const line of redactedLines(text, clean, r, false, view.mask)) {
       if (view.cooperative && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); view.check(); }
       n++;
