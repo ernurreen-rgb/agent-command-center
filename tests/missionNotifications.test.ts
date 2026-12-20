@@ -211,8 +211,17 @@ describe('bounded Duet mission notices, loopback only', () => {
       const e = new OrchestratorEngine(dir, process.cwd(), { onNotify() {}, onSnapshotChanged() {}, onStreamEvent() {} });
       try {
         // Actual PR #3 delivery to the fake subscription, instead of contacting Duet.
-        vi.spyOn((e as any).dotsBridge, 'fireDuetWake').mockImplementation((...args: any[]) =>
-          bridge.fireDuetWake(args[0],args[1],args[2]));
+        const engineBridge = (e as any).dotsBridge as DotsBridgeServer;
+        // Snapshot projection normally probes installed tunnel executables on Windows;
+        // those synchronous OS calls are irrelevant to this isolated delivery test.
+        vi.spyOn(engineBridge, 'getStatus').mockReturnValue(bridge.getStatus());
+        let received!: (result: Awaited<ReturnType<typeof bridge.fireDuetWake>>) => void;
+        const delivered = new Promise<Awaited<ReturnType<typeof bridge.fireDuetWake>>>(r => { received = r; });
+        const wake = vi.spyOn(engineBridge, 'fireDuetWake').mockImplementation(async (...args) => {
+          const result = await bridge.fireDuetWake(...args);
+          received(result);
+          return result;
+        });
         const snap = e.getSnapshot();
         snap.cliStatuses.codex.installed = true;
         e.updateSettings({projectPath:dir, workspaceMode:'direct'});
@@ -225,7 +234,9 @@ describe('bounded Duet mission notices, loopback only', () => {
           summary:['First ' + signed,'Second','Third','Fourth-private'].join('\n')});
         if (status === 'aborted') e.abortMission(missionId);
         settle({ok:status !== 'failed',aborted:status === 'aborted',exitCode:status === 'failed'?1:0,usage:{},outputText:'not the report'});
-        await vi.waitFor(() => expect(calls).toHaveLength(1));
+        expect(await delivered).toMatchObject({ok:true});
+        expect(wake).toHaveBeenCalledTimes(1);
+        expect(calls).toHaveLength(1);
         expect(calls[0].path).toBe('/event');
         expect(JSON.parse(calls[0].body).data).toMatchObject({event:'mission_finished',channel:'duet',mission_id:missionId,
           remote_source:'duet',title:'Review',status,last_report_summary:'First [REDACTED]\nSecond\nThird'});
