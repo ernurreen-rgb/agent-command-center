@@ -65,7 +65,7 @@ export async function createMissionWorktree(
   const legacyRoot = path.join(os.homedir(), '.agent-command-center', 'worktrees', repoName);
   const legacyPath = path.join(legacyRoot, `mission-${shortId}`);
   if (fs.existsSync(legacyPath)) {
-    return { worktreePath: legacyPath, branch };
+    throw new Error('Existing legacy worktree path; refusing to adopt it.');
   }
   const repoHash = crypto
     .createHash('sha1')
@@ -83,26 +83,12 @@ export async function createMissionWorktree(
   const worktreePath = path.join(worktreesRoot, `mission-${shortId}`);
 
   if (fs.existsSync(worktreePath)) {
-    return { worktreePath, branch };
+    throw new Error('Existing worktree path; refusing to adopt it.');
   }
-
-  try {
-    await runGit(projectPath, ['worktree', 'add', '-b', branch, worktreePath, 'HEAD']);
-    return { worktreePath, branch };
-  } catch (err) {
-    // Branch might already exist — try attaching it
-    try {
-      await runGit(projectPath, ['worktree', 'add', worktreePath, branch]);
-      return { worktreePath, branch };
-    } catch {
-      return {
-        worktreePath: projectPath,
-        branch: '',
-        fallbackDirect: true,
-        reason: `Could not create worktree (${err instanceof Error ? err.message : String(err)}); falling back to direct folder.`,
-      };
-    }
-  }
+  // A successful -b creates both objects. Never adopt a pre-existing branch
+  // or silently switch to the project checkout on a name collision.
+  await runGit(projectPath, ['worktree', 'add', '-b', branch, worktreePath, 'HEAD']);
+  return { worktreePath, branch };
 }
 
 export async function getWorktreeDiff(
@@ -372,24 +358,34 @@ export async function removeMissionWorktree(
     return { ok: true, message: 'No separate worktree to remove.' };
   }
 
+  if (!worktreeBranch || !/^cc\/mission-[a-z0-9]+$/.test(worktreeBranch)) {
+    return { ok: false, message: 'Cannot verify the mission branch; worktree retained.' };
+  }
   try {
-    await runGit(projectPath, ['worktree', 'remove', '--force', worktreePath]);
-  } catch {
-    try {
-      fs.rmSync(worktreePath, { recursive: true, force: true });
-      await runGit(projectPath, ['worktree', 'prune']);
-    } catch {
-      // Best effort cleanup
+    // Validate registration and current branch; never recursively delete a
+    // replacement directory, force removal, or prune unrelated worktrees.
+    const entries = (await runGit(projectPath, ['worktree', 'list', '--porcelain', '-z'])).stdout.split('\0\0');
+    const expected = fs.realpathSync(worktreePath);
+    const registered = entries.some(entry => {
+      const [dir, ...fields] = entry.split('\0');
+      if (!dir.startsWith('worktree ') || !fields.includes('branch refs/heads/' + worktreeBranch)) return false;
+      try { return fs.realpathSync(dir.slice(9)) === expected; } catch { return false; }
+    });
+    if (!registered || fs.realpathSync(projectPath) === expected) {
+      return { ok: false, message: 'Worktree registration changed; nothing removed.' };
     }
-  }
-
-  if (worktreeBranch) {
-    try {
-      await runGit(projectPath, ['branch', '-D', worktreeBranch]);
-    } catch {
-      // Branch may already be merged or absent
+    // Even non-forced removal may drop ignored files. Retain these too.
+    if ((await runGit(worktreePath, ['status', '--porcelain', '--ignored', '--untracked-files=all'])).stdout) {
+      return { ok: false, message: 'Worktree has local files or changes; nothing removed.' };
     }
+    await runGit(projectPath, ['worktree', 'remove', worktreePath]);
+    try {
+      await runGit(projectPath, ['branch', '-d', worktreeBranch]);
+    } catch {
+      return { ok: true, message: 'Worktree removed; Git retained the branch.' };
+    }
+    return { ok: true, message: 'Worktree removed.' };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
   }
-
-  return { ok: true, message: 'Worktree removed.' };
 }

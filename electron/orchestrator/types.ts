@@ -309,6 +309,8 @@ export interface Mission {
   archived?: boolean;
   worktreePath?: string;
   worktreeBranch?: string;
+  /** Set only when ACC created both the worktree and branch, never inferred from their names. */
+  worktreeOwned?: boolean;
   sessions: Partial<Record<AgentId, string>>;
   directives: DirectiveItem[];
   reports: ReportItem[];

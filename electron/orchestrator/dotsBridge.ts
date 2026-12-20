@@ -664,7 +664,7 @@ export class DotsBridgeServer {
   private lastPreferredProvider?: 'ngrok' | 'cloudflared' | 'ssh';
 
   /** Only one desktop consent dialog at a time; short cooldown after a denial/timeout. */
-  private consentPending = false;
+  private consentPending?: { agent: CloudBridgeAgent; clientId: string; cancelled: boolean };
   private readonly panelSessions = new PanelSessions();
   private readonly wakeAbort = new AbortController();
   private readonly wakeInFlight = new Set<string>();
@@ -1368,18 +1368,33 @@ export class DotsBridgeServer {
   }
 
   revokeAllConnections(scope: 'all' | 'dots' | 'duet' = 'all'): void {
+    const pending = this.consentPending;
+    if (pending && (scope === 'all' || pending.agent === scope)) pending.cancelled = true;
     if (scope === 'all') {
       this.state = { clients: [], tokens: [], subscriptions: [] };
       this.authCodes.clear();
-    } else if (scope === 'dots') {
-      this.state.clients = this.state.clients.filter((c) => (c.agent ?? 'dots') !== 'dots');
-      this.state.tokens = this.state.tokens.filter((t) => (t.agent ?? 'dots') !== 'dots');
-      this.state.subscriptions = this.state.subscriptions.filter((s) => (s.agent ?? 'dots') !== 'dots');
-    } else if (scope === 'duet') {
-      this.state.clients = this.state.clients.filter((c) => c.agent !== 'duet');
-      this.state.tokens = this.state.tokens.filter((t) => t.agent !== 'duet');
-      this.state.subscriptions = this.state.subscriptions.filter((s) => s.agent !== 'duet');
-      delete this.state.duetApiKey;
+    } else {
+      const other = scope === 'dots' ? 'duet' : 'dots';
+      // Registration names/redirects are display hints, not the approved audience.
+      // Drop shared or ambiguous legacy grants on either selective disconnect.
+      this.state.tokens = this.state.tokens.filter(t => {
+        if (t.agent !== other) return false;
+        if (!t.resource) return true; // Old but explicitly single-agent, never 'any'.
+        try {
+          const route = new URL(t.resource).pathname;
+          return other === 'duet' ? route.endsWith('/mcp/duet') : /\/mcp(?:\/worker)?$/.test(route);
+        } catch { return false; }
+      });
+      for (const [code, grant] of this.authCodes) {
+        if (grant.agent !== other) this.authCodes.delete(code);
+      }
+      const keep = new Set(this.state.tokens.map(t => t.clientId));
+      for (const grant of this.authCodes.values()) keep.add(grant.clientId);
+      if (pending?.agent === other && !pending.cancelled) keep.add(pending.clientId);
+      this.state.clients = this.state.clients.filter(c => keep.has(c.clientId));
+      this.state.subscriptions = this.state.subscriptions.filter(s =>
+        (s.agent ?? 'dots') === other && (s.worker ? this.acceptsWorker(s.worker) : this.liveCallback(s.binding, other)));
+      if (scope === 'duet') delete this.state.duetApiKey;
     }
     this.saveState();
     this.callbacks.onStatusChanged();
@@ -1420,7 +1435,7 @@ export class DotsBridgeServer {
   }
 
   private workerGrant(t: StoredToken): boolean {
-    return t.agent === 'dots' && t.role === 'worker' && !!t.resource && t.resource.endsWith('/mcp/worker') && t.scope === WORKER_SCOPE && t.expiresAt > Date.now() &&
+    return t.agent === 'dots' && t.role === 'worker' && t.resource === this.getEffectivePublicUrl() + '/mcp/worker' && t.scope === WORKER_SCOPE && t.expiresAt > Date.now() &&
       this.state.clients.some(c => c.clientId === t.clientId && c.role === 'worker') &&
       !this.state.tokens.some(other => other.clientId === t.clientId && other.scope !== WORKER_SCOPE);
   }
@@ -2254,7 +2269,7 @@ export class DotsBridgeServer {
             );
             return;
           }
-          this.consentPending = true;
+          const pending = this.consentPending = { agent: targetAgent, clientId, cancelled: false };
           let approvedOnDesktop = false;
           let consentTimer: NodeJS.Timeout | undefined;
           try {
@@ -2276,9 +2291,9 @@ export class DotsBridgeServer {
             approvedOnDesktop = false;
           } finally {
             if (consentTimer) clearTimeout(consentTimer);
-            this.consentPending = false;
+            this.consentPending = undefined;
           }
-          if (!approvedOnDesktop) {
+          if (!approvedOnDesktop || pending.cancelled) {
             this.consentCooldownUntil = Date.now() + CONSENT_COOLDOWN_MS;
             deny();
             return;
@@ -2288,7 +2303,7 @@ export class DotsBridgeServer {
           // A worker connection cannot double as a control connection. Recheck after consent.
           const liveClient = this.state.clients.find(c => c.clientId === clientId);
           if (liveClient !== checked.client || this.getEffectivePublicUrl(req) !== origin || (liveClient.role && liveClient.role !== role) ||
-              (role === 'worker' && (targetAgent !== 'dots' || resource !== origin + '/mcp/worker' ||
+              (role === 'worker' && (targetAgent !== 'dots' || resource !== this.getEffectivePublicUrl() + '/mcp/worker' ||
                 this.state.tokens.some(t => t.clientId === clientId && t.scope !== WORKER_SCOPE)))) {
             deny(); return;
           }
@@ -2357,6 +2372,7 @@ export class DotsBridgeServer {
           }
 
           if (!codeClient || !rec.resource || rec.role !== codeClient.role ||
+              (rec.role === 'worker' && rec.resource !== this.getEffectivePublicUrl() + '/mcp/worker') ||
               (params.resource !== undefined && params.resource !== rec.resource) ||
               (params.scope !== undefined && params.scope !== rec.scope)) {
             this.sendJson(res, 400, {error:'invalid_grant'}); return;

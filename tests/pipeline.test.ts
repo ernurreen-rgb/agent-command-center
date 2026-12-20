@@ -11,6 +11,7 @@ import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
 import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
 import * as cli from '../electron/orchestrator/cliDetect';
 import * as runners from '../electron/orchestrator/runners';
+import * as worktrees from '../electron/orchestrator/worktree';
 
 const success = (outputText: string): runners.RunAgentResult => ({
   ok: true, aborted: false, outputText, exitCode: 0, usage: {},
@@ -456,6 +457,75 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(m.reports.some((report) => report.status === 'needs_approval')).toBe(false);
     expect((await engine.sendDirective({ missionId, text: 'поздняя директива' })).ok).toBe(false);
     expect(m.status).toBe('aborted');
+  });
+
+  function holdWorktree() {
+    const create = worktrees.createMissionWorktree;
+    let release!: () => void, created!: (path: string) => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const ready = new Promise<string>(r => { created = r; });
+    const spy = vi.spyOn(worktrees, 'createMissionWorktree').mockImplementationOnce(async (...args) => {
+      const wt = await create(...args);
+      created(wt.worktreePath);
+      await gate;
+      return wt;
+    });
+    return { ready, release: () => { release(); spy.mockRestore(); } };
+  }
+
+  it('acknowledges Stop during chief preparation and never dispatches the stopped directive', async () => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirective({text:'fixture',chiefAgent:'codex',missionMode:'chief',workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    try {
+      await prep.ready;
+      expect(m.status).toBe('running');
+      expect(await tool('duet',duetKey,'stop_mission',{mission_id:m.id})).toMatchObject({ok:true,status:'aborted'});
+      expect((await engine.sendDirective({missionId:m.id,text:'overlap'})).ok).toBe(false);
+    } finally { prep.release(); }
+    expect(await launch).toMatchObject({ok:false,missionId:m.id});
+    expect(m).toMatchObject({status:'aborted',directives:[],runs:[],worktreeOwned:true});
+    expect(cliRun).not.toHaveBeenCalled();
+  });
+
+  it.each(['chief','pipeline'] as const)('persists the owned %s worktree on withdrawn approval and cleans only that checkout', async mode => {
+    engine.updateSettings({pipeline:localRoles});
+    const prep = holdWorktree();
+    let approved = true;
+    const launch = engine.sendDirective({text:'fixture',chiefAgent:'codex',missionMode:mode,workspaceMode:'worktree',
+      source:'duet',current:()=>approved});
+    let worktree: string;
+    try { worktree = await prep.ready; approved = false; } finally { prep.release(); }
+    expect((await launch).ok).toBe(false);
+    const [m] = engine.getSnapshot().missions;
+    const reloaded = new StateStore(state).getMission(m.id);
+    expect(reloaded).toMatchObject({status:'aborted',worktreePath:worktree,worktreeOwned:true});
+    expect(cliRun).not.toHaveBeenCalled();
+    const unrelated = path.join(dir,'unrelated');
+    execFileSync('git',['worktree','add','-b','other-tree',unrelated],{cwd:project,stdio:'pipe'});
+    fs.writeFileSync(path.join(unrelated,'draft'),'keep');
+    fs.writeFileSync(path.join(worktree,'draft'),'keep too');
+    expect(await engine.deleteMission(m.id,true)).toBe(false);
+    expect(fs.readFileSync(path.join(worktree,'draft'),'utf8')).toBe('keep too');
+    expect(mission(m.id).worktreePath).toBe(worktree);
+    fs.unlinkSync(path.join(worktree,'draft')); // synthetic owner removed its draft
+    expect(await engine.deleteMission(m.id,true)).toBe(true);
+    expect(fs.existsSync(worktree)).toBe(false);
+    expect(execFileSync('git',['branch','--list',m.worktreeBranch!],{cwd:project,encoding:'utf8'}).trim()).toBe('');
+    expect(fs.readFileSync(path.join(unrelated,'draft'),'utf8')).toBe('keep');
+  });
+
+  it('waits for pending chief preparation when deleting a mission', async () => {
+    const prep = holdWorktree();
+    const launch = engine.sendDirective({text:'fixture',chiefAgent:'codex',missionMode:'chief',workspaceMode:'worktree'});
+    const [m] = engine.getSnapshot().missions;
+    let remove: Promise<boolean>, worktree: string;
+    try { worktree = await prep.ready; remove = engine.deleteMission(m.id,true); } finally { prep.release(); }
+    expect((await launch).ok).toBe(false);
+    expect(await remove).toBe(true);
+    expect(fs.existsSync(worktree)).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect(cliRun).not.toHaveBeenCalled();
   });
 
   it('does not dispatch a worker after shutdown during initial worktree setup', async () => {

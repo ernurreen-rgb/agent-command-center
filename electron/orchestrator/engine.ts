@@ -116,6 +116,8 @@ export class OrchestratorEngine {
   private agyMcpConnected = false;
   private liveAgents: Record<AgentId, LiveAgentState>;
   private isShutdown = false;
+  private readonly preparing = new Map<string, ReturnType<typeof createMissionWorktree>>();
+  private readonly deleting = new Set<string>();
   private activeKillers = new Map<string, Set<() => void>>();
   private runKillers = new Map<string, () => void>();
   private pendingApprovals = new Map<
@@ -437,7 +439,12 @@ export class OrchestratorEngine {
     this.dotsBridge.shutdown();
     this.bridge.stop();
     this.store.flushSync();
-    return this.runLogger.shutdown();
+    const logs = this.runLogger.shutdown();
+    if (!this.preparing.size) return logs;
+    return Promise.allSettled([...this.preparing.values()]).then(() => {
+      this.store.flushSync();
+      return logs;
+    });
   }
 
   private syncDotsStatusIntoAgentMaps(): void {
@@ -929,7 +936,9 @@ export class OrchestratorEngine {
         if (!mission) return { ok: false, error: 'Mission not found.' };
         void this.driveSync?.logRemote(`${source} · stop_mission · ${mission.id}`);
         this.abortMission(mission.id);
-        return { ok: true, mission_id: mission.id, status: this.store.getMission(mission.id)?.status };
+        const status = this.store.getMission(mission.id)?.status;
+        return { ok: status === 'aborted', mission_id: mission.id, status,
+          ...(status !== 'aborted' ? {error:'Mission was not running.'} : {}) };
       }
 
       case 'read_memory': {
@@ -1544,14 +1553,25 @@ export class OrchestratorEngine {
   }
 
   async deleteMission(missionId: string, cleanupWorktree = true): Promise<boolean> {
-    this.abortMission(missionId);
-    const mission = this.store.getMission(missionId);
-    if (mission && cleanupWorktree && mission.worktreePath) {
-      await removeMissionWorktree(mission.projectPath, mission.worktreePath, mission.worktreeBranch);
+    if (this.deleting.has(missionId)) return false;
+    this.deleting.add(missionId);
+    try {
+      this.abortMission(missionId);
+      // The launch continuation records ownership before this awaiting deleter runs.
+      const setup = this.preparing.get(missionId);
+      if (setup) await setup.catch(() => undefined);
+      const mission = this.store.getMission(missionId);
+      if (mission && cleanupWorktree && mission.worktreeBranch && mission.worktreePath) {
+        if (!mission.worktreeOwned) return false;
+        const removed = await removeMissionWorktree(mission.projectPath, mission.worktreePath, mission.worktreeBranch);
+        if (!removed.ok) return false; // Keep the record so the owner can recover local changes.
+      }
+      const deleted = this.store.deleteMission(missionId);
+      this.emitSnapshot();
+      return deleted;
+    } finally {
+      this.deleting.delete(missionId);
     }
-    const deleted = this.store.deleteMission(missionId);
-    this.emitSnapshot();
-    return deleted;
   }
 
   abortMission(missionId: string): void {
@@ -1727,7 +1747,14 @@ export class OrchestratorEngine {
     const settings = this.store.getSettings();
     let mission = params.missionId ? this.store.getMission(params.missionId) : undefined;
 
+    if (params.missionId && (this.preparing.has(params.missionId) || this.deleting.has(params.missionId))) {
+      return { ok: false, missionId: params.missionId, error: 'Mission workspace is busy.' };
+    }
     if (params.missionId && !mission) return {ok:false,missionId:'',error:'Mission not found.'};
+    if (mission?.worktreePath && ((params.projectPath && path.resolve(params.projectPath) !== path.resolve(mission.projectPath)) ||
+        (params.workspaceMode && params.workspaceMode !== mission.workspaceMode))) {
+      return {ok:false,missionId:mission.id,error:'A recorded workspace belongs to another route.'};
+    }
     if (mission?.dotsWorkerOnly) return { ok: false, missionId: mission.id, error: 'Start a new standalone Dots task for a follow-up.' };
     const mode = params.missionMode ?? mission?.missionMode ?? settings.missionMode;
     if (mode !== 'chief' && mode !== 'pipeline') return { ok: false, missionId: mission?.id || '', error: 'Неизвестный режим миссии.' };
@@ -1773,7 +1800,7 @@ export class OrchestratorEngine {
       mission.chiefAgent = chosenChief;
       mission.missionMode = mode;
       if (mode !== 'pipeline') mission.pipeline = undefined;
-      if (mission.directives.length === 0) {
+      if (mission.directives.length === 0 && !mission.worktreePath) {
         mission.title = autoTitle;
         mission.workspaceMode = chosenMode;
         mission.projectPath = chosenProject;
@@ -1784,27 +1811,51 @@ export class OrchestratorEngine {
     const pipeline: MissionPipeline | undefined = mode === 'pipeline' ? {
       workerAgent: roles.workerAgent, reviewerAgent: roles.reviewerAgent, stage: 'worker', directiveId,
     } : undefined;
-    if (pipeline) {
-      // Reserve synchronously, before worktree setup yields to another directive or Stop.
-      mission.pipeline = pipeline;
-      mission.status = 'running';
-      this.store.upsertMission(mission);
-    }
-    // Prepare worktree on first run if workspaceMode === 'worktree'
+    // Reserve both chief and pipeline before the first asynchronous Git operation.
+    if (pipeline) mission.pipeline = pipeline;
+    mission.status = 'running';
+    this.store.upsertMission(mission);
     if (mission.workspaceMode === 'worktree' && !mission.worktreePath) {
       const route = this.missionRoute(mission);
+      const setup = createMissionWorktree(mission.projectPath, mission.id);
+      this.preparing.set(mission.id, setup);
+      this.emitSnapshot();
       let wt;
       try {
-        wt = await createMissionWorktree(mission.projectPath, mission.id);
+        wt = await setup;
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
-        if (pipeline && this.pipelineActive(mission, pipeline)) this.stopPipeline(mission, 'failed', error);
+        if (mission.status === 'running') {
+          if (pipeline) this.stopPipeline(mission, 'failed', error);
+          else {
+            mission.status = 'failed';
+            this.store.upsertMission(mission);
+            this.notifyTerminal(mission);
+            this.emitSnapshot();
+          }
+        }
         return { ok: false, missionId: mission.id, error };
+      } finally {
+        this.preparing.delete(mission.id);
       }
-      if (pipeline && !this.pipelineActive(mission, pipeline)) return { ok: false, missionId: mission.id, error: 'Запуск остановлен.' };
-      if (params.current && (!params.current() || this.store.getMission(mission.id) !== mission ||
-          this.missionRoute(mission) !== route || mission.status === 'aborted' || wt.fallbackDirect)) {
-        if (pipeline && this.pipelineActive(mission,pipeline)) this.stopPipeline(mission,'aborted','Remote route changed.');
+      // Evaluate the approved route before adding the path it produced. A Stop,
+      // shutdown, or revoked approval prevents launch, not ownership accounting.
+      const sameRoute = this.missionRoute(mission) === route;
+      if (!wt.fallbackDirect) {
+        mission.worktreePath = wt.worktreePath;
+        mission.worktreeBranch = wt.branch;
+        mission.worktreeOwned = true;
+        this.store.upsertMission(mission);
+        this.store.flushSync();
+      }
+      if (this.isShutdown || this.store.getMission(mission.id) !== mission || mission.status !== 'running' ||
+          (pipeline && !this.pipelineActive(mission, pipeline))) {
+        return { ok: false, missionId: mission.id, error: 'Запуск остановлен.' };
+      }
+      if (params.current && (!params.current() || !sameRoute || wt.fallbackDirect)) {
+        if (pipeline) this.stopPipeline(mission,'aborted','Remote route changed.');
+        else this.abortMission(mission.id);
+        this.store.flushSync();
         return {ok:false,missionId:mission.id,error:'Approved route is no longer available.'};
       }
       if (pipeline && wt.fallbackDirect) {
@@ -1812,8 +1863,6 @@ export class OrchestratorEngine {
         this.stopPipeline(mission, 'failed', error);
         return { ok: false, missionId: mission.id, error };
       }
-      mission.worktreePath = wt.worktreePath;
-      mission.worktreeBranch = wt.branch || undefined;
       if (wt.fallbackDirect && wt.reason) {
         mission.workspaceMode = 'direct';
         mission.reports.push({
@@ -1879,6 +1928,9 @@ export class OrchestratorEngine {
 
     const settings = this.store.getSettings();
     const target = params.targetAgent;
+    if (params.missionId && (this.preparing.has(params.missionId) || this.deleting.has(params.missionId))) {
+      return { ok: false, missionId: params.missionId, error: 'Mission workspace is busy.' };
+    }
     if (params.missionId && this.store.getMission(params.missionId)?.dotsWorkerOnly) {
       return { ok: false, missionId: params.missionId, error: 'Start a new standalone Dots task for a follow-up.' };
     }
@@ -1914,14 +1966,17 @@ export class OrchestratorEngine {
         missionMode: 'chief',
         workspaceMode: chosenMode,
       });
-    } else if (mission.directives.length === 0) {
+    } else if (mission.directives.length === 0 && !mission.worktreePath) {
       mission.title = autoTitle;
       mission.workspaceMode = chosenMode;
       mission.projectPath = chosenProject;
     }
 
     if (mission.workspaceMode === 'worktree' && !mission.worktreePath) {
-      const wt = await createMissionWorktree(mission.projectPath, mission.id);
+      let wt;
+      try { wt = await createMissionWorktree(mission.projectPath, mission.id); }
+      catch (err) { return {ok:false,missionId:mission.id,error:err instanceof Error ? err.message : String(err)}; }
+      mission.worktreeOwned = !wt.fallbackDirect;
       mission.worktreePath = wt.worktreePath;
       mission.worktreeBranch = wt.branch || undefined;
       if (wt.fallbackDirect) mission.workspaceMode = 'direct';
@@ -3096,6 +3151,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     if (!mission || !mission.worktreePath) {
       return { ok: false, message: 'Нет активного worktree.' };
     }
+    if (!mission.worktreeOwned) return {ok:false, message:'Worktree ownership is unverified; retained.'};
     const res = await removeMissionWorktree(
       mission.projectPath,
       mission.worktreePath,
@@ -3104,6 +3160,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     if (res.ok) {
       mission.worktreePath = undefined;
       mission.worktreeBranch = undefined;
+      mission.worktreeOwned = undefined;
       mission.updatedAt = new Date().toISOString();
       this.store.upsertMission(mission);
       this.emitSnapshot();

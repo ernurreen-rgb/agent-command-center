@@ -650,7 +650,10 @@ export default function App() {
   };
 
   const handleDeleteMission = async (id: string) => {
-    await window.commandCenter.deleteMission(id, true);
+    if (!await window.commandCenter.deleteMission(id, true)) {
+      setErrorBanner('Миссия не удалена. Проверьте принадлежность рабочей папки и сохраните локальные изменения.');
+      return;
+    }
     if (selectedMissionId === id) {
       setSelectedMissionId(null);
     }

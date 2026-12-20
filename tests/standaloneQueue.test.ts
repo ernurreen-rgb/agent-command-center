@@ -16,8 +16,9 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
   let dir:string, engine:OrchestratorEngine, base:string, duet:string;
   let hooks:http.Server[] = [];
   const approve=vi.fn(async()=>true);
+  const connectionConsent=vi.fn(async()=>true);
   const newEngine=()=>new OrchestratorEngine(dir,dir,{onSnapshotChanged:()=>{},onStreamEvent:()=>{},onNotify:()=>{},
-    onConfirmRemoteRun:approve,onConfirmDotsConnection:async()=>true});
+    onConfirmRemoteRun:approve,onConfirmDotsConnection:connectionConsent});
   async function start(){
     engine=newEngine();
     const snapshot=engine.getSnapshot();
@@ -39,6 +40,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       dotsBridge:{...cfg.dotsBridge,enabled:true,requireOAuth:true,port},remoteControl:{...cfg.remoteControl,requireDesktopConfirm:true}});
     store.flushSync(); approve.mockReset().mockResolvedValue(true);
     vi.spyOn(runners,'runCliAgent').mockReset().mockResolvedValue({ok:true,exitCode:0,outputText:'fixture',usage:{}});
+    connectionConsent.mockReset().mockResolvedValue(true);
     await start(); duet=engine.generateDuetApiKey().apiKey;
   });
   afterEach(async()=>{vi.useRealTimers();vi.restoreAllMocks();await engine.shutdown();
@@ -53,10 +55,10 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       });r.on('error',reject);r.end(body);
     });
   }
-  async function authorize(route:string){
+  async function authorize(route:string, registered?:string){
     const redirect_uri='http://127.0.0.1:31234/consent';
-    const {json:{client_id}}=await post('/oauth/register',{client_name:'ACC fixture',redirect_uris:[redirect_uri]});
-    const verifier=crypto.randomBytes(32).toString('base64url'), resource=route ? base+route : '';
+    const client_id=registered ?? (await post('/oauth/register',{client_name:'ACC fixture',redirect_uris:[redirect_uri]})).json.client_id;
+    const verifier=crypto.randomBytes(32).toString('base64url'), resource=route ? engine.getSnapshot().dotsStatus.publicUrl+route : '';
     const auth=await post('/oauth/authorize',new URLSearchParams({client_id,redirect_uri,resource,decision:'approve',code_challenge_method:'S256',
       code_challenge:crypto.createHash('sha256').update(verifier).digest('base64url')}));
     expect(auth.status).toBe(302);
@@ -86,6 +88,68 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     await new Promise<void>(ok=>h.listen(0,'127.0.0.1',ok));hooks.push(h);
     return {events,delivery:{url:'http://127.0.0.1:'+(h.address() as {port:number}).port,secret:'synthetic-hint-secret'}};
   }
+  it.each(['dots','duet'] as const)('revokes only the approved %s audience and shared legacy grants',async selected=>{
+    const chosen=selected==='dots'?'/mcp':'/mcp/duet', other=selected==='dots'?'/mcp/duet':'/mcp';
+    // A deliberately misleading display name is not the authority for this client.
+    const {json:{client_id}}=await post('/oauth/register',{client_name:selected==='dots'?'Claude Duet':'OpenAI Dots',
+      redirect_uris:['http://127.0.0.1:31234/consent']});
+    const redeem=(grant:Awaited<ReturnType<typeof authorize>>)=>post('/oauth/token',new URLSearchParams(grant));
+    const selectedGrant=await redeem(await authorize(chosen, client_id));
+    const otherGrant=await redeem(await authorize(other, client_id));
+    // Seed only offline synthetic legacy state, then exercise the patched desktop operation.
+    await engine.shutdown();
+    const f=path.join(dir,'dots-bridge-state.json'), saved=JSON.parse(fs.readFileSync(f,'utf8'));
+    saved.tokens.push({...saved.tokens[0],agent:'any',resource:undefined,accessToken:'fixture-shared',refreshToken:'fixture-shared-refresh'});
+    fs.writeFileSync(f,JSON.stringify(saved));await start();
+    const selectedCode=await authorize(chosen,client_id),otherCode=await authorize(other,client_id);
+    engine.revokeDotsConnections(selected);
+    const remaining=JSON.parse(fs.readFileSync(f,'utf8'));
+    expect(remaining.tokens.map((t:{accessToken:string})=>t.accessToken)).toEqual([otherGrant.json.access_token]);
+    expect(Boolean(remaining.duetApiKey)).toBe(selected==='dots');
+    expect((await redeem(selectedCode)).json.error).toBe('invalid_grant');
+    expect((await redeem(otherCode)).status).toBe(200);
+    expect((await rpc(chosen,selectedGrant.json.access_token,'ping')).status).toBe(401);
+    expect((await rpc(other,otherGrant.json.access_token,'ping')).status).toBe(200);
+    for(const [grant,expected] of [[selectedGrant,400],[otherGrant,200]] as const) {
+      expect((await post('/oauth/token',new URLSearchParams({grant_type:'refresh_token',client_id,
+        refresh_token:grant.json.refresh_token}))).status).toBe(expected);
+    }
+  });
+
+  it.each(['dots','duet','all'] as const)('does not accept a pending desktop decision after %s disconnect',async selected=>{
+    const route=selected==='dots'?'/mcp':'/mcp/duet';
+    const {client_id}=await authorize(selected==='dots'?'/mcp/duet':'/mcp');
+    let shown!:()=>void,finish!:(ok:boolean)=>void;
+    const pending=new Promise<void>(r=>shown=r);
+    connectionConsent.mockImplementationOnce(()=>{shown();return new Promise(r=>finish=r);});
+    const decision=authorize(route,client_id);
+    await pending;engine.revokeDotsConnections(selected);finish(true);
+    expect((await decision).code).toBeNull();
+  });
+
+  it('preserves a pending desktop decision for the other audience',async()=>{
+    let shown!:()=>void,finish!:(ok:boolean)=>void;
+    const pending=new Promise<void>(r=>shown=r);
+    connectionConsent.mockImplementationOnce(()=>{shown();return new Promise(r=>finish=r);});
+    const decision=authorize('/mcp/duet');await pending;engine.revokeDotsConnections('dots');finish(true);
+    expect((await post('/oauth/token',new URLSearchParams(await decision))).status).toBe(200);
+  });
+
+  it('binds invitations, queued delivery and worker RPC to the current bridge URI',async()=>{
+    const old=await connect(), oldCode=await authorize('/mcp/worker');
+    expect((await submit('before-change')).queued).toBe(true);
+    const cfg=engine.getSnapshot().settings;
+    // Requests still use the loopback transport; this address is only an audience label.
+    engine.updateSettings({dotsBridge:{...cfg.dotsBridge,publicUrl:'https://new-bridge.invalid'}});
+    expect((await post('/oauth/token',new URLSearchParams(oldCode))).status).toBe(400);
+    expect((await rpc('/mcp/worker',old,'tools/list')).status).toBe(401);
+    expect((await submit('stale-only')).ok).toBe(false);
+    expect(engine.getSnapshot().missions.map(m=>m.standalone?.phase)).toEqual(['aborted']);
+    const fresh=await connect();
+    const next=await submit('after-change');expect(next.queued).toBe(true);
+    expect((await wt(fresh,'get_pending_tasks')).tasks.map((t:{task_id:string})=>t.task_id)).toEqual([next.task_id]);
+  });
+
   it.each(['rotate','revoke','oauth revoke','oauth expiry'])('rechecks original Duet credential after desktop approval: %s',async mode=>{
     const w=await connect(), owner=mode.startsWith('oauth')?await connect('/mcp/duet'):duet;
     let started!:()=>void,finish!:(b:boolean)=>void;
