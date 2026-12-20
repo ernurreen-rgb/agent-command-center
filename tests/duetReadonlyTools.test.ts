@@ -1536,6 +1536,38 @@ describe('PR 4 consent and disclosure regressions', () => {
     expect((await searchProject(root, {query:'fixture-private'})).count).toBe(0);
     expect((await searchProject(root, {query:'public_end'})).matches).toMatchObject([{path,line:5}]);
   });
+  describe.each([['LF', '\n'], ['CRLF', '\r\n']])('Python logical assignments (%s)', (_, newline) => {
+    it.each([
+      ['parenthesized literals', ['KEY = (', '    "fixture-private-first"', '    "fixture-private-last")']],
+      ['inline opening literal', ['API_TOKEN = ("fixture-private-first"', '             "fixture-private-last")']],
+      ['square bracket continuation', ['KEY = [', '    "fixture-private-first",', '    "fixture-private-last"]']],
+      ['inline after public string', ['label = "token=public #"; KEY = (', '    "fixture-private-first"', '    "fixture-private-last")']],
+      ['nested expression and comment', ['obj.api_key = (  # )', '  ("fixture-private-)")', '  "fixture-private-last")']],
+      ['annotated triple', ['KEY: Final[str] = """fixture-private-first', 'fixture-private-middle', 'fixture-private-last"""']],
+      ['typed parenthesized', ['KEY: typing.Optional[str] = (', '    "fixture-private-first"', "    'fixture-private-last')"]],
+      ['multiline annotation', ['KEY: Annotated[', '    str, "label"', '] = (', '    "fixture-private-last")']],
+      ['parenthesized triple', ['cfg["api_key"] = (r"""fixture-private-first', ') fixture-private-middle', 'fixture-private-last"""', '    "fixture-private-tail")']],
+      ['explicitly joined literals', ['API_TOKEN = "fixture-private-first" \\', '  "fixture-private-middle" \\', '  "fixture-private-last"']],
+    ] as [string, string[]][])('withholds %s across read, page and search', async (_, secret) => {
+      const path = 'config.py', tail = 'public_end = 42';
+      put(path, ['public_start = 1', ...secret, tail].join(newline));
+      const whole = await readProjectFile(root, {path});
+      expect(whole.content.split('\n')).toEqual(['public_start = 1', '[REDACTED]', ...secret.slice(1).map(() => ''), tail]);
+      for (let i = 1; i < secret.length; i++)
+        expect((await readProjectFile(root, {path, start_line:2+i, max_lines:1})).content).toBe('');
+      expect((await searchProject(root, {glob:path, query:'fixture-private'})).matches).toEqual([]);
+      expect((await searchProject(root, {glob:path, query:tail})).matches).toMatchObject([{path,line:secret.length+2}]);
+    });
+  });
+  it('keeps an ambiguous or unclosed Python credential expression withheld to EOF', async () => {
+    const path = 'config.py';
+    for (const end of [']', '# no closing delimiter']) {
+      put(path, ['API_TOKEN = (', '"fixture-private-first"', end, 'fixture-private-last'].join('\r\n'));
+      expect((await readProjectFile(root,{path})).content).toBe('[REDACTED]\n\n\n');
+      expect((await readProjectFile(root,{path,start_line:4,max_lines:1})).content).toBe('');
+      expect((await searchProject(root,{glob:path,query:'fixture-private'})).count).toBe(0);
+    }
+  });
   it('keeps tracking adjacent triple strings and withholds unterminated input to EOF', async () => {
     const path = 'examples.py';
     put(path, ['configure(password="""fixture-private', 'fixture-private \\""" more',

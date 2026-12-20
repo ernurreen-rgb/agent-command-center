@@ -98,6 +98,56 @@ function quoteEnd(line: string, start: number, delimiter: string, literal = fals
   }
   return undefined;
 }
+// A Python annotation and RHS form one logical statement. Do not guess where a type ends
+// (Final, unions, forward references, etc.) or treat an individual literal as the whole RHS.
+// Start at the sensitive name's separator, then consume complete physical lines until all
+// nested delimiters, quotes and explicit continuations close. Never evaluate Python source.
+type PythonValue = { closers: string[]; quote: string; uncertain: boolean };
+function pythonValueStart(line: string, prefix: { quote: string }): number | undefined {
+  // Skip public strings and comments before the target. Otherwise an assignment-shaped
+  // string could select the wrong separator and obscure the *real* assignment after it.
+  const tokens = /#|"""|'''|["']|(?:\b([a-z_]\w*)|\[[ \t]*(["'])([a-z_]\w*)\2[ \t]*\])[ \t]*(?:=(?!=)|:(?![:=])|\\$)/gi;
+  for (;;) {
+    if (prefix.quote) {
+      const end = quoteEnd(line, tokens.lastIndex, prefix.quote);
+      if (end === undefined) return;
+      prefix.quote = '';
+      tokens.lastIndex = end;
+    }
+    const m = tokens.exec(line);
+    if (!m || m[0] === '#') return;
+    const name = m[1] ?? m[3];
+    if (name === undefined) prefix.quote = m[0];
+    else if (name.toLowerCase() === 'key' || sensitiveKey(name))
+      return tokens.lastIndex - (m[0].endsWith('\\') ? 1 : 0);
+  }
+}
+// Return true only when the end of the logical value is known.
+function finishPythonValue(s: string, i: number, state: PythonValue): boolean {
+  if (state.uncertain) return false;
+  while (i < s.length) {
+    if (state.quote) {
+      const end = quoteEnd(s, i, state.quote);
+      if (end === undefined) return false;
+      state.quote = '';
+      i = end;
+      continue;
+    }
+    const ch = s[i++];
+    if (ch === '#') break;
+    if (ch === '"' || ch === "'") {
+      const triple = s[i] === ch && s[i + 1] === ch;
+      state.quote = triple ? ch.repeat(3) : ch;
+      if (triple) i += 2;
+    } else if (OPENERS.includes(ch)) {
+      if (state.closers.length === 512) { state.uncertain = true; return false; }
+      state.closers.push(CLOSERS[OPENERS.indexOf(ch)]);
+    } else if (CLOSERS.includes(ch) && state.closers.length) {
+      if (state.closers.pop() !== ch) { state.uncertain = true; return false; }
+    } else if (ch === '\\' && i === s.length) return false;
+  }
+  return !state.quote && !state.closers.length;
+}
 function valueEnd(line: string, v: number, toml: boolean): { end: number; open?: OpenValue } {
   const triple = tripleAt(line, v);
   if (triple) {
@@ -394,8 +444,22 @@ export function* redactedLines(text: string, clean: Clean, file?: string, partia
       return;
     }
   }
+  const python = !!file && /\.py[iw]?$/i.test(file);
+  const pythonPrefix = { quote: '' };
+  let pythonValue: PythonValue | undefined;
   let block: Block | undefined;
   for (let raw of rawLines(text)) {
+    if (python) {
+      const line = stripVTControlCharacters(raw);
+      const continuing = !!pythonValue;
+      const start = continuing ? 0 : pythonValueStart(line, pythonPrefix);
+      if (start !== undefined) {
+        pythonValue ??= { closers: [], quote: '', uncertain: false };
+        if (finishPythonValue(line, start, pythonValue)) pythonValue = undefined;
+        yield continuing ? withheld : marker('[REDACTED]');
+        continue;
+      }
+    }
     if (block?.kind === 'quote' && block.end.length === 3) {
       const end = quoteEnd(raw, 0, block.end, block.literal);
       if (end === undefined) { yield withheld; continue; }
