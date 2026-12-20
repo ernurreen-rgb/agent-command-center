@@ -8,6 +8,7 @@ export interface PipelineRoles {
   reviewerAgent: AgentId;
 }
 export interface MissionPipeline extends PipelineRoles {
+  reviewRound?: number;
   stage: PipelineStage;
   directiveId?: string;
   approvalId?: string;
@@ -292,6 +293,8 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  acceptanceCriteria?: string;
+  maxReviewRounds?: number;
   /** Standalone Duet → Dots turn; never continue it through a local chief. */
   dotsWorkerOnly?: boolean;
   standalone?: import('./standalone').StandaloneLease;

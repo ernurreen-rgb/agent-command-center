@@ -10,6 +10,9 @@ const digest = (...values: string[]) => crypto.createHash('sha256').update(JSON.
 const absent = {ok:false, error:'Task not available.'};
 const time = () => new Date().toISOString();
 
+// Preserve the original request digest for pre-existing standalone tasks.
+const contentId = (title:string,prompt:string,project:string,rounds:number) =>
+  rounds === 3 ? digest(title,prompt,project) : digest(title,prompt,project,String(rounds));
 export class StandaloneQueue {
   constructor(private readonly store: StateStore, private readonly bridge: DotsBridgeServer,
     private readonly closing: () => boolean, private readonly occupied: () => boolean,
@@ -63,18 +66,19 @@ export class StandaloneQueue {
     }
   }
 
-  previous(owner: string, title: string, prompt: string, project: string, key: string) {
+  previous(owner: string, title: string, prompt: string, project: string, key: string, rounds = 3) {
     if (!this.bridge.validOwner(owner)) return absent;
-    const content = digest(title,prompt,project), request = digest(owner,key || content);
+    const content = contentId(title,prompt,project,rounds), request = digest(owner,key || content);
     const prior = this.store.getMissions().find(m => m.standalone?.request === request);
     if (prior) return prior.standalone?.content === content ? this.summary(prior) : {ok:false,error:'Request id already used with different input.'};
     if (this.store.spentRequest(request)) return {ok:false,error:'Request unavailable in the durable ledger.'};
   }
 
-  enqueue(owner: string, invited: string, title: string, prompt: string, project: string, key: string) {
+  enqueue(owner: string, invited: string, title: string, prompt: string, project: string, key: string, review: Pick<Mission, 'maxReviewRounds' | 'acceptanceCriteria'> = {maxReviewRounds:3}) {
     if (!this.bridge.validOwner(owner)) return absent;
-    const content = digest(title,prompt,project), request = digest(owner,key || content);
-    const existing = this.previous(owner,title,prompt,project,key);
+    const rounds = review.maxReviewRounds ?? 3;
+    const content = contentId(title,prompt,project,rounds), request = digest(owner,key || content);
+    const existing = this.previous(owner,title,prompt,project,key,rounds);
     if (existing) return existing;
     this.tick();
     if (this.busy() || this.occupied()) return {ok:false,error:'Dots is busy. Retry with the same request_id.', retry_after_ms:2000};
@@ -82,7 +86,7 @@ export class StandaloneQueue {
     if (!worker || worker !== invited) return {ok:false,error:'Connect exactly one unused, desktop-approved Dots /mcp/worker OAuth grant. A shared connection cannot run this task.'};
     const id = 'm_' + crypto.randomUUID(), taskId = 'dot_' + crypto.randomUUID(), at = time();
     const lease: StandaloneLease = {taskId,owner,worker,request,content,phase:'pending',deadline:Date.now()+CLAIM_MS,wakeAttempts:0,nextWake:0};
-    const m: Mission = {id,title,projectPath:project,chiefAgent:'dots',workspaceMode:'direct',missionMode:'chief',
+    const m: Mission = {...review,id,title,projectPath:project,chiefAgent:'dots',workspaceMode:'direct',missionMode:'chief',
       status:'running',remoteSource:'duet',dotsWorkerOnly:true,standalone:lease,createdAt:at,updatedAt:at,
       sessions:{},approvals:[],reports:[],messages:[],runs:[{id:'run_'+crypto.randomUUID(),missionId:id,
         agent:'dots',isChief:false,taskTitle:title,prompt,cwd:project,status:'running',startedAt:at,

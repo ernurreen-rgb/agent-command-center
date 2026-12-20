@@ -19,6 +19,8 @@ const api = {
     title?: string;
     projectPath?: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
   }) => ipcRenderer.invoke('cc:create-mission', params),
@@ -32,6 +34,8 @@ const api = {
     missionId?: string;
     text: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
     projectPath?: string;

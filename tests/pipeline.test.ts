@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import { StateStore } from '../electron/orchestrator/store';
-import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
+import { ACCEPT, REJECT, REQUEST_FIXES } from '../electron/orchestrator/pipeline';
 import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
 import * as cli from '../electron/orchestrator/cliDetect';
 import * as runners from '../electron/orchestrator/runners';
@@ -333,6 +333,55 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(m.approvals[0]).toMatchObject({ status: 'resolved', decidedBy: 'duet', selectedOption: ACCEPT });
     expect(m.status).toBe('completed');
     expect([...new Set(stages)]).toEqual(['ready', 'worker', 'reviewer', 'duet_acceptance', 'completed']);
+  });
+
+  it('passes criteria from MCP, counts actual reviewer rounds, stops once at the cap and notifies Duet', async () => {
+    const {url,events} = await receiver();
+    engine.updateSettings({pipeline:localRoles, dotsBridge:{...engine.getSnapshot().settings.dotsBridge,duetWebhookUrl:url}});
+    const criteria = 'Synthetic result must contain the word violet.';
+    const res = await tool('duet',duetKey,'start_mission',{prompt:'Write a sample',mission_mode:'pipeline',
+      chief_agent:'codex',acceptanceCriteria:criteria,maxReviewRounds:2});
+    expect(res.ok).toBe(true);
+    const m = await finishAt(res.mission_id,'duet_acceptance');
+    expect(m).toMatchObject({acceptanceCriteria:criteria,maxReviewRounds:2,pipeline:{reviewRound:1}});
+    expect(cliRun.mock.calls[1][0].prompt).toContain('только по следующим критериям');
+    expect(cliRun.mock.calls[1][0].prompt).toContain(criteria);
+    const first = m.pipeline!.approvalId!;
+    expect(first).toBeTruthy();
+    const decide=(approval_id:string)=>tool('duet',duetKey,'answer_approval',{approval_id,option:REQUEST_FIXES,comment:'Add violet'});
+    expect((await decide(first)).ok).toBe(true);
+    expect((await decide(first)).ok).toBe(false);
+    await finishAt(m.id,'duet_acceptance');
+    expect(m.pipeline!.reviewRound).toBe(2);
+    expect(cliRun.mock.calls[2][0].prompt).toContain('Add violet');
+    expect(cliRun.mock.calls[3][0].prompt).toContain(criteria);
+    const last=m.pipeline!.approvalId!; expect(last).not.toBe(first);
+    expect((await decide(last)).ok).toBe(true);
+    expect(m).toMatchObject({status:'failed',pipeline:{stage:'failed',reviewRound:2}});
+    expect(m.pipeline!.detail).toContain('Лимит раундов');
+    expect((await decide(last)).ok).toBe(false);
+    expect(cliRun).toHaveBeenCalledTimes(4);
+    await vi.waitFor(()=>expect(events.filter(e=>e.event==='mission_finished')).toHaveLength(1),eventWait);
+  });
+
+  it('defaults to three reviews and accepts on the final allowed round without scheduling a fix', async () => {
+    engine.updateSettings({pipeline:localRoles});
+    const m=engine.createMission({acceptanceCriteria:'Fixture'});
+    expect(m.maxReviewRounds).toBe(3);
+    await engine.sendDirective({missionId:m.id,text:'Fixture'});
+    for (let round=1;round<=3;round++) {
+      await finishAt(m.id,'duet_acceptance');
+      expect(m.pipeline!.reviewRound).toBe(round);
+      expect(engine.resolveApproval(m.pipeline!.approvalId!,round===3?ACCEPT:REQUEST_FIXES)).toEqual({ok:true});
+    }
+    expect(m.status).toBe('completed'); expect(cliRun).toHaveBeenCalledTimes(6);
+  });
+
+  it('rejects invalid review settings before consent, mission creation or execution',async()=>{
+    for (const args of [{maxReviewRounds:0},{maxReviewRounds:1.5},{maxReviewRounds:101},{acceptanceCriteria:'a'.repeat(8001)}])
+      expect((await tool('duet',duetKey,'start_mission',{prompt:'fixture',...args})).ok).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect(desktopDecision).not.toHaveBeenCalled(); expect(cliRun).not.toHaveBeenCalled();
   });
 
   it('keeps configured roles for the mission, accepts without a live Duet even after restart, and does not drain on rejection', async () => {

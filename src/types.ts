@@ -289,6 +289,8 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  acceptanceCriteria?: string;
+  maxReviewRounds?: number;
   /** Absent only on records written before mission modes were introduced. */
   missionMode?: MissionMode;
   pipeline?: MissionPipeline;
@@ -485,6 +487,8 @@ export interface CommandCenterApi {
     title?: string;
     projectPath?: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
   }) => Promise<Mission>;
@@ -497,6 +501,8 @@ export interface CommandCenterApi {
     missionId?: string;
     text: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
     projectPath?: string;
