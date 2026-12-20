@@ -425,6 +425,30 @@ function normalizeNgrokDomain(raw: string | undefined): string {
   }
 }
 
+// Only adopt an HTTPS origin on this listener. Local status can list unrelated tunnels.
+function matchingNgrokUrl(payload: unknown, port: number, domain: string, expected?: string): string | undefined {
+  const entries = (payload as {tunnels?: unknown} | null)?.tunnels;
+  if (port <= 0 || !Array.isArray(entries)) return;
+  for (const entry of entries) {
+    const raw = entry?.public_url;
+    const target = entry?.config?.addr;
+    if (typeof raw !== 'string' || raw !== raw.trim() || typeof target !== 'string') continue;
+    const listener = target.replace(/^http:\/\//i, '').replace(/\/$/, '').toLowerCase();
+    if (listener !== '127.0.0.1:' + port && listener !== 'localhost:' + port) continue;
+    // Check the raw shape before URL parsing can discard empty query, userinfo
+    // or a normalized path. Reject authority aliases except the default port.
+    const authority = /^https:\/\/([^/?#@\\\s]+)\/?$/i.exec(raw)?.[1]?.toLowerCase();
+    if (!authority) continue;
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash ||
+          url.pathname !== '/' || (authority !== url.host && authority !== url.host + ':443') ||
+          (domain && url.hostname.toLowerCase() !== domain) || (expected && url.origin !== expected)) continue;
+      return url.origin;
+    } catch { /* invalid tunnel entry */ }
+  }
+}
+
 function hasNgrokAuthtoken(): boolean {
   const localApp = process.env.LOCALAPPDATA || '';
   const candidates = [
@@ -678,6 +702,7 @@ export class DotsBridgeServer {
   private state: PersistedDotsState;
   private authCodes = new Map<string, AuthCodeRecord>();
   private server: http.Server | null = null;
+  private serverStarting?: Promise<number>;
   private runningPort = 0;
   private addressEpoch = 0;
   private tunnelConfigEpoch = 0;
@@ -692,9 +717,11 @@ export class DotsBridgeServer {
   private manualTunnelStop = false;
   private tunnelRequested = false;
   private isShuttingDown = false;
-  private tunnelStarting = false;
+  private tunnelStart?: {epoch: number};
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
+  private static readonly reconnectDelays = [5_000, 10_000, 20_000, 30_000] as const;
+  private static readonly manualRetryLimit = 3;
   private lastPreferredProvider?: 'ngrok' | 'cloudflared' | 'ssh';
 
   /** Only one desktop consent dialog at a time; short cooldown after a denial/timeout. */
@@ -838,20 +865,28 @@ export class DotsBridgeServer {
     const wasWaiting = this.waitingForStaticTunnel();
     const routeChanged = next.publicUrl?.trim() !== this.settings.publicUrl?.trim() ||
       normalizeNgrokDomain(next.ngrokDomain) !== normalizeNgrokDomain(this.settings.ngrokDomain);
+    const restartOnNewPort = portChanged && next.enabled && !next.publicUrl?.trim() &&
+      !this.manualTunnelStop && Boolean(this.tunnelUrl || this.tunnelProc || this.startingTunnel() ||
+        this.reconnectTimer || (wasAutoStart && this.tunnelRequested));
+    const preferred = routeChanged ? undefined : this.lastPreferredProvider;
     this.settings = { ...next };
     if (wasWaiting !== this.waitingForStaticTunnel()) this.clearTransientGrants();
-    const retryPolicyChanged = Boolean(next.autoStartTunnel) !== wasAutoStart;
-    if (routeChanged || portChanged || retryPolicyChanged || !next.enabled) {
+
+    if (routeChanged || portChanged || !next.enabled) {
       this.tunnelConfigEpoch++;
       this.tunnelRequested = false;
       this.reconnectAttempts = 0;
       this.lastPreferredProvider = undefined;
       this.clearReconnectTimer();
+    } else if (wasAutoStart && !next.autoStartTunnel) {
+      // A compatible launch may finish, but do not continue the old retry chain.
+      this.tunnelRequested = false;
+      this.reconnectAttempts = 0;
+      this.clearReconnectTimer();
     }
+    const epoch = this.tunnelConfigEpoch;
 
     if (!next.enabled) {
-      // Stop accepting requests before dropping the tunnel. An offline listener
-      // does not establish a new loopback address.
       this.stopServer();
       this.stopTunnel(false);
       this.recordBridgeAddress(routeChanged);
@@ -859,67 +894,85 @@ export class DotsBridgeServer {
       return;
     }
 
-    if (routeChanged || portChanged || (retryPolicyChanged && this.tunnelStarting)) this.stopTunnel(false);
+    if (routeChanged || portChanged) this.stopTunnel(false);
     this.recordBridgeAddress();
 
     if (!wasEnabled || portChanged || !this.server) {
       this.stopServer();
-      await this.startServer(this.settings.port || 47821);
+      await this.startServer(next.port || 47821);
+    }
+    if (restartOnNewPort && epoch === this.tunnelConfigEpoch && this.runningPort && !this.isShuttingDown) {
+      // The old attempt may still be awaiting provider status. Its epoch can no
+      // longer publish a URL or clear the new attempt's lock.
+      void this.startTunnel(preferred);
     }
     this.callbacks.onStatusChanged();
   }
 
   async startServer(preferredPort: number): Promise<number> {
     if (this.server && this.runningPort > 0) return this.runningPort;
+    if (this.serverStarting) return this.serverStarting;
 
-    this.server = http.createServer((req, res) => {
+    const srv = http.createServer((req, res) => {
       void this.handleHttp(req, res);
     });
-    this.server.requestTimeout = 0;
-    this.server.headersTimeout = 0;
-    this.server.setTimeout(0);
+    this.server = srv;
+    srv.requestTimeout = 0;
+    srv.headersTimeout = 0;
+    srv.setTimeout(0);
 
     const tryListen = (port: number) =>
       new Promise<number>((resolve, reject) => {
-        const srv = this.server!;
-        const onErr = (err: Error) => {
+        const clean = () => {
           srv.removeListener('listening', onListen);
-          reject(err);
-        };
-        const onListen = () => {
           srv.removeListener('error', onErr);
+          srv.removeListener('close', onClose);
+        };
+        const onErr = (err: Error) => { clean(); reject(err); };
+        const onClose = () => onErr(new Error('Bridge listener stopped.'));
+        const onListen = () => {
+          clean();
           const addr = srv.address();
           resolve(addr && typeof addr === 'object' ? addr.port : port);
         };
         srv.once('error', onErr);
         srv.once('listening', onListen);
+        srv.once('close', onClose);
         srv.listen(port, '127.0.0.1');
       });
 
-    try {
-      this.runningPort = await tryListen(preferredPort);
-    } catch {
-      this.runningPort = await tryListen(0);
-    }
-    this.recordBridgeAddress();
-    this.callbacks.onStatusChanged();
-    return this.runningPort;
+    const opening = (async () => {
+      let port: number;
+      try {
+        port = await tryListen(preferredPort);
+      } catch {
+        if (this.server !== srv) return 0;
+        try { port = await tryListen(0); }
+        catch (error) { if (this.server !== srv) return 0; throw error; }
+      }
+      if (this.server !== srv) return 0;
+      this.runningPort = port;
+      this.recordBridgeAddress();
+      this.callbacks.onStatusChanged();
+      return port;
+    })();
+    this.serverStarting = opening;
+    try { return await opening; }
+    finally { if (this.serverStarting === opening) this.serverStarting = undefined; }
   }
 
   stopServer(): void {
-    if (this.server) {
-      try {
-        this.server.close();
-        // close() only stops accepting new connections; drop keep-alive ones too,
-        // so a disabled bridge stops answering requests arriving via an open tunnel socket.
-        this.server.closeAllConnections();
-      } catch {
-        // ignore
-      }
-      this.server = null;
-      this.runningPort = 0;
-      this.clearTransientGrants();
-    }
+    const srv = this.server;
+    if (!srv) return;
+    this.server = null;
+    this.serverStarting = undefined;
+    this.runningPort = 0;
+    this.clearTransientGrants();
+    try {
+      srv.close();
+      // close() only stops accepting new connections; drop keep-alive too.
+      srv.closeAllConnections();
+    } catch { /* already closed */ }
   }
 
   shutdown(): void {
@@ -942,6 +995,10 @@ export class DotsBridgeServer {
     }
   }
 
+  private startingTunnel(): boolean {
+    return this.tunnelStart?.epoch === this.tunnelConfigEpoch;
+  }
+
   private canRecoverTunnel(epoch = this.tunnelConfigEpoch): boolean {
     return epoch === this.tunnelConfigEpoch && !this.isShuttingDown && !this.manualTunnelStop &&
       this.settings.enabled && (this.settings.autoStartTunnel || this.tunnelRequested) &&
@@ -950,13 +1007,18 @@ export class DotsBridgeServer {
 
   private scheduleTunnelReconnect(): void {
     const epoch = this.tunnelConfigEpoch;
-    if (!this.canRecoverTunnel(epoch) || this.tunnelStarting || this.tunnelUrl || this.reconnectTimer) return;
-    const delays = [5_000, 10_000, 20_000, 30_000];
-    const delayMs = delays[this.reconnectAttempts];
-    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, delays.length - 1);
+    if (!this.canRecoverTunnel(epoch) || this.startingTunnel() || this.tunnelUrl || this.reconnectTimer) return;
+    if (!this.settings.autoStartTunnel && this.reconnectAttempts >= DotsBridgeServer.manualRetryLimit) {
+      this.tunnelRequested = false;
+      this.callbacks.onStatusChanged();
+      return;
+    }
+    const delays = DotsBridgeServer.reconnectDelays;
+    const delayMs = delays[Math.min(this.reconnectAttempts, delays.length - 1)];
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, delays.length);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.canRecoverTunnel(epoch) && !this.tunnelUrl) void this.startTunnel(this.lastPreferredProvider);
+      if (this.canRecoverTunnel(epoch) && !this.tunnelUrl) void this.startTunnel(this.lastPreferredProvider, true);
     }, delayMs);
     this.reconnectTimer.unref();
     this.callbacks.onStatusChanged();
@@ -965,7 +1027,7 @@ export class DotsBridgeServer {
   /** Called on OS wake-from-sleep: verifies the same tunnel or starts a guarded retry. */
   handleSystemResume(): void {
     const epoch = this.tunnelConfigEpoch;
-    if (!this.canRecoverTunnel(epoch) || this.tunnelStarting) return;
+    if (!this.canRecoverTunnel(epoch) || this.startingTunnel()) return;
     this.clearReconnectTimer();
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
@@ -973,20 +1035,22 @@ export class DotsBridgeServer {
       const proc = this.tunnelProc;
       // SSH sockets go stale across sleep; ngrok health needs our active URL.
       if (!proc || proc.exitCode !== null || this.tunnelProvider === 'ssh') {
-        await this.startTunnel(this.lastPreferredProvider);
+        await this.startTunnel(this.lastPreferredProvider, true);
         return;
       }
       if (this.tunnelProvider === 'ngrok') {
+        const expected = this.tunnelUrl;
+        const domain = normalizeNgrokDomain(this.settings.ngrokDomain);
+        const port = this.runningPort;
         try {
           const resp = await fetch('http://127.0.0.1:4040/api/tunnels', {signal: AbortSignal.timeout(1500)});
           if (resp.ok) {
-            const data = (await resp.json()) as { tunnels?: Array<{ public_url?: string }> };
-            if (this.tunnelUrl && data.tunnels?.some(t => t.public_url?.replace(/\/+$/, '') === this.tunnelUrl)) return;
+            if (expected && matchingNgrokUrl(await resp.json(), port, domain, expected)) return;
           }
         } catch {
           // ngrok API down after sleep -> restart
         }
-        if (this.canRecoverTunnel(epoch) && this.tunnelProc === proc) await this.startTunnel('ngrok');
+        if (this.canRecoverTunnel(epoch) && this.tunnelProc === proc) await this.startTunnel('ngrok', true);
       }
     }, 4_000);
     this.reconnectTimer.unref();
@@ -1185,38 +1249,46 @@ export class DotsBridgeServer {
   }
 
   async startTunnel(
-    preferred?: 'ngrok' | 'cloudflared' | 'ssh'
+    preferred?: 'ngrok' | 'cloudflared' | 'ssh',
+    recovering = false
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
-    if (this.tunnelStarting || this.isShuttingDown || !this.settings.enabled) {
+    if (this.startingTunnel() || this.isShuttingDown || !this.settings.enabled) {
       return {ok:false, error:'Tunnel is already starting or the bridge is disabled.'};
     }
-    const epoch = this.tunnelConfigEpoch;
+    const start = {epoch: this.tunnelConfigEpoch};
     this.clearReconnectTimer();
-    this.manualTunnelStop = false;
-    this.tunnelRequested = true;
+    if (!recovering) {
+      this.manualTunnelStop = false;
+      this.tunnelRequested = true;
+      this.reconnectAttempts = 0;
+    }
     this.lastPreferredProvider = preferred;
-    this.tunnelStarting = true;
+    this.tunnelStart = start;
     let result: { ok: boolean; publicUrl?: string; error?: string } | undefined;
     try {
-      result = await this.startTunnelInternal(preferred);
+      result = await this.startTunnelInternal(start.epoch, preferred);
       return result;
     } finally {
-      this.tunnelStarting = false;
-      if (result?.ok && epoch === this.tunnelConfigEpoch) this.reconnectAttempts = 0;
-      else if (result?.ok === false && this.canRecoverTunnel(epoch)) this.scheduleTunnelReconnect();
+      if (this.tunnelStart === start) {
+        this.tunnelStart = undefined;
+        if (start.epoch === this.tunnelConfigEpoch) {
+          if (result?.ok) this.reconnectAttempts = 0;
+          else if (result?.ok === false) this.scheduleTunnelReconnect();
+        }
+      }
     }
   }
 
   private async startTunnelInternal(
+    epoch: number,
     preferred?: 'ngrok' | 'cloudflared' | 'ssh'
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
-    const epoch = this.tunnelConfigEpoch;
     const cancelled = () => epoch !== this.tunnelConfigEpoch || this.isShuttingDown;
     const stopped = {ok:false, error:'Tunnel configuration changed or stopped.'};
     if (!this.server || !this.runningPort) {
       await this.startServer(this.settings.port || 47821);
     }
-    if (cancelled()) return stopped;
+    if (cancelled() || !this.runningPort) return stopped;
     this.stopTunnel(false);
     this.tunnelError = undefined;
 
@@ -1269,7 +1341,8 @@ export class DotsBridgeServer {
     }
 
     if (choice === 'ngrok' && ngrokExe) {
-      const args = ['http', `127.0.0.1:${this.runningPort}`, '--log=stdout'];
+      const listenerPort = this.runningPort;
+      const args = ['http', '127.0.0.1:' + listenerPort, '--log=stdout'];
       if (cleanDomain) {
         args.push(`--domain=${cleanDomain}`);
       }
@@ -1304,14 +1377,10 @@ export class DotsBridgeServer {
         try {
           const resp = await fetch('http://127.0.0.1:4040/api/tunnels', {signal: AbortSignal.timeout(1500)});
           if (resp.ok) {
-            const data = (await resp.json()) as {
-              tunnels?: Array<{ public_url?: string; proto?: string }>;
-            };
-            const httpsTunnel =
-              data.tunnels?.find((t) => t.public_url?.startsWith('https://')) ?? data.tunnels?.[0];
+            const url = matchingNgrokUrl(await resp.json(), listenerPort, cleanDomain);
             if (cancelled()) return stopped;
-            if (httpsTunnel?.public_url && this.tunnelProc === proc) {
-              this.setTunnelUrl(httpsTunnel.public_url);
+            if (url && this.tunnelProc === proc) {
+              this.setTunnelUrl(url);
               this.tunnelError = undefined;
               this.lastPreferredProvider = 'ngrok';
               this.callbacks.onStatusChanged();
@@ -1330,7 +1399,7 @@ export class DotsBridgeServer {
         : stderrBuf.trim().slice(0, 220) || 'Не удалось поднять туннель ngrok.';
       this.stopTunnel(false);
       if (!staticOnly && !preferred && cfExe) {
-        return this.startTunnelInternal('cloudflared');
+        return this.startTunnelInternal(epoch, 'cloudflared');
       }
       this.tunnelError = hint;
       this.callbacks.onStatusChanged();
@@ -1379,10 +1448,10 @@ export class DotsBridgeServer {
       }
       this.stopTunnel(false);
       if (!preferred && ngrokReady) {
-        return this.startTunnelInternal('ngrok');
+        return this.startTunnelInternal(epoch, 'ngrok');
       }
       if (!preferred && sshExe) {
-        return this.startTunnelInternal('ssh');
+        return this.startTunnelInternal(epoch, 'ssh');
       }
       this.tunnelError = cfLog.includes('429')
         ? 'Cloudflare временно ограничил бесплатные туннели (429). Вставь бесплатный ngrok token ниже — он работает стабильно.'
@@ -1456,7 +1525,7 @@ export class DotsBridgeServer {
       }
       this.stopTunnel(false);
       if (!preferred && cfExe) {
-        return this.startTunnelInternal('cloudflared');
+        return this.startTunnelInternal(epoch, 'cloudflared');
       }
       this.tunnelError = sshLog.trim().slice(-200) || 'Не удалось поднять SSH-туннель pinggy.io.';
       this.callbacks.onStatusChanged();

@@ -96,7 +96,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     if(route.endsWith('worker')){expect(token.json.scope).toBe('acc:standalone-worker');expect(token.json.refresh_token).toBeUndefined();}
     return token.json.access_token as string;
   }
-  const rpc=(route:string,key:string,method:string,params:object={})=>post(route,{jsonrpc:'2.0',id:1,method,params},key);
+  const rpc=(route:string,key:string,method:string,params:object={},transport=base)=>post(route,{jsonrpc:'2.0',id:1,method,params},key,transport);
   async function tool(route:string,key:string,name:string,args:object={}){
     const r=await rpc(route,key,'tools/call',{name,arguments:args});
     expect(r.status).toBe(200);return JSON.parse(r.json.result.content[0].text);
@@ -186,9 +186,11 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     engine.updateSettings({dotsBridge:{...cfg,publicUrl:'',ngrokDomain:'stable.fixture.invalid',autoStartTunnel:true}});
     reportTunnel(stable);
   }
+  type NgrokEntry = {public_url?:string, config?:{addr?:string}};
   function fakeProvider() {
-    const state = {ngrok:true, online:true, failure:'exit' as 'exit'|'timeout'};
-    const launches: {name:string,at:number,proc:FakeTunnel}[] = [];
+    const state = {ngrok:true, online:true, failure:'exit' as 'exit'|'timeout',
+      entries:undefined as ((target:string) => NgrokEntry[]) | undefined};
+    const launches: {name:string,at:number,target:string,proc:FakeTunnel}[] = [];
     class FakeTunnel extends EventEmitter {
       stdout = new PassThrough();
       stderr = new PassThrough();
@@ -216,16 +218,19 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       const name = candidate(cmd);
       if (!executables.includes(name)) return Reflect.apply(realSpawn,null,[cmd,args,opts]);
       const proc = new FakeTunnel();
-      launches.push({name,at:Date.now(),proc});
+      launches.push({name,at:Date.now(),target:args[1],proc});
       if (!state.online && state.failure === 'exit') queueMicrotask(() => proc.exit());
       return proc as unknown as ChildProcess;
     }) as typeof spawn);
+    const reply = (tunnels:NgrokEntry[]) => ({ok:true,json:async()=>({tunnels})});
+    const entry = (addr:string, url = stable):NgrokEntry => ({public_url:url,config:{addr}});
     const fetchAgent = vi.fn(async (url:string) => {
       expect(url).toBe('http://127.0.0.1:4040/api/tunnels');
-      return {ok:true,json:async()=>({tunnels: state.online ? [{public_url:stable}] : []})};
+      const target = launches.at(-1)?.target ?? '';
+      return reply(state.online ? state.entries?.(target) ?? [entry(target)] : []);
     });
     vi.stubGlobal('fetch',fetchAgent);
-    return {state,launches,fetchAgent};
+    return {state,launches,fetchAgent,entry,reply};
   }
 
   function setStatic(autoStartTunnel: boolean | undefined) {
@@ -401,6 +406,238 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect(await boot).toMatchObject({ok:false});
     expect(server().getStatus()).toMatchObject({tunnelActive:false,publicUrl:'https://changed.fixture.invalid',reconnecting:false});
     expect(launches).toHaveLength(1);
+  });
+
+  it.each(['domain','listener'] as const)('adopts the matching second ngrok tunnel after an unrelated %s', async wrong => {
+    const {state,entry,launches} = fakeProvider();
+    setStatic(false);
+    state.entries = target => [
+      wrong === 'domain' ? entry(target,'https://other.fixture.invalid') : entry('localhost:1'),
+      entry('http://' + target.replace('127.0.0.1','localhost') + '/', 'https://STABLE.fixture.invalid:443/'),
+    ];
+    expect(await server().startTunnel('ngrok')).toEqual({ok:true,publicUrl:stable});
+    expect(launches[0].target).toBe(new URL(base).host);
+    expect(server().getStatus().tunnelActive).toBe(true);
+  });
+
+  it.each(['domain','port','host','no target','wrong target scheme','HTTP','userinfo','query','fragment','path','HTTPS port'] as const)(
+    'rejects a nonmatching ngrok status entry (%s) without losing durable grants or a pending task', async mode => {
+      const {state,entry,launches} = fakeProvider();
+      setStatic(false);
+      expect((await server().startTunnel('ngrok')).ok).toBe(true);
+      const {d,t} = await staticArtifacts();
+      const saved = readBridgeState();
+      state.entries = addr => {
+        const invalid: Record<typeof mode, NgrokEntry> = {
+          domain:entry(addr,'https://other.fixture.invalid'),
+          port:entry('localhost:1'),
+          host:entry(addr.replace('127.0.0.1','other.fixture.invalid')),
+          'no target':{public_url:stable},
+          'wrong target scheme':entry('https://' + addr),
+          HTTP:entry(addr,'http://stable.fixture.invalid'),
+          userinfo:entry(addr,'https://fixture@stable.fixture.invalid'),
+          query:entry(addr,stable + '?'),
+          fragment:entry(addr,stable + '#'),
+          path:entry(addr,stable + '/dashboard'),
+          'HTTPS port':entry(addr,stable + ':444'),
+        };
+        return [invalid[mode]];
+      };
+      vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+      const start = server().startTunnel('ngrok');
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(await start).toMatchObject({ok:false,error:expect.any(String)});
+      expect(launches).toHaveLength(2);
+      expect(server().getStatus()).toMatchObject({publicUrl:stable,tunnelActive:false,reconnecting:true});
+      expect(readBridgeState()).toEqual(saved);
+      expect(leasePhase(t.mission_id)).toBe('pending');
+      expect((await rpc('/mcp',d,'ping')).status).toBe(503);
+    });
+
+  it.each(['domain','port','healthy second match'] as const)('validates the configured ngrok listener on resume (%s)', async mode => {
+    const {fetchAgent,entry,reply,launches} = fakeProvider();
+    setStatic(true);
+    expect((await server().startTunnel('ngrok')).ok).toBe(true);
+    const {d,t} = await staticArtifacts();
+    const saved = readBridgeState();
+    const target = launches[0].target;
+    fetchAgent.mockResolvedValueOnce(reply(mode === 'domain'
+      ? [entry(target,'https://other.fixture.invalid')]
+      : mode === 'port' ? [entry('localhost:1')]
+      : [entry('localhost:1'),entry(target)]));
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+    engine.onSystemResume(); await vi.advanceTimersByTimeAsync(4_000);
+    expect(launches).toHaveLength(mode === 'healthy second match' ? 1 : 2);
+    expect(readBridgeState()).toEqual(saved);
+    expect(leasePhase(t.mission_id)).toBe('pending');
+    expect((await rpc('/mcp',d,'ping')).status).toBe(200);
+  });
+
+  it('does not start a tunnel just because auto-start is turned on in an idle bridge', async () => {
+    const {launches} = fakeProvider();
+    setStatic(false);
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+    setStatic(true); await vi.advanceTimersByTimeAsync(60_000);
+    expect(launches).toHaveLength(0);
+    expect(server().getStatus()).toMatchObject({publicUrl:stable,tunnelActive:false,reconnecting:false});
+  });
+
+  it('keeps an in-flight manual start when auto-start is enabled, then retries beyond the manual cap', async () => {
+    const {state,fetchAgent,launches,reply} = fakeProvider();
+    setStatic(false);
+    expect((await server().startTunnel('ngrok')).ok).toBe(true);
+    const {d,t} = await staticArtifacts();
+    const saved = readBridgeState();
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+    let release!: (r:ReturnType<typeof reply>)=>void;
+    fetchAgent.mockImplementationOnce(async () => new Promise(resolve => {release=resolve;}));
+    const boot = server().startTunnel('ngrok');
+    setStatic(true);
+    expect(launches[1].proc.exitCode).toBeNull();
+    state.online = false;
+    launches[1].proc.exit(); release(reply([]));
+    await vi.advanceTimersByTimeAsync(350);
+    expect((await boot).ok).toBe(false);
+    for (const [i,delay] of [5_000,10_000,20_000,30_000].entries()) {
+      expect(server().getStatus().reconnecting).toBe(true);
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(launches).toHaveLength(i+2);
+      if (i === 3) state.online = true;
+      await vi.advanceTimersByTimeAsync(351);
+    }
+    expect(launches).toHaveLength(6);
+    expect((await rpc('/mcp',d,'ping')).status).toBe(200);
+    expect(readBridgeState()).toEqual(saved);
+    expect(leasePhase(t.mission_id)).toBe('pending');
+  });
+
+  it('cancels scheduled recovery when auto-start is turned off', async () => {
+    const {state,launches} = fakeProvider();
+    setStatic(true);
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+    state.online = false;
+    const attempt = server().startTunnel('ngrok');
+    await vi.advanceTimersByTimeAsync(350); expect((await attempt).ok).toBe(false);
+    expect(server().getStatus().reconnecting).toBe(true);
+    setStatic(false);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(launches).toHaveLength(1);
+    expect(server().getStatus()).toMatchObject({tunnelActive:false,reconnecting:false});
+  });
+
+  async function reserveNewPort() {
+    const h = http.createServer();
+    await new Promise<void>(r=>h.listen(0,'127.0.0.1',r));
+    const port = (h.address() as {port:number}).port;
+    await new Promise<void>(r=>h.close(()=>r()));
+    return port;
+  }
+
+  it.each(['active','starting','reconnecting'] as const)('moves the %s ngrok tunnel to the new listener without revoking static grants', async mode => {
+    const {launches,fetchAgent,entry,reply} = fakeProvider();
+    setStatic(true);
+    expect((await server().startTunnel('ngrok')).ok).toBe(true);
+    const {d,w,t} = await staticArtifacts();
+    const saved = readBridgeState();
+    const oldBase = base, oldTarget = new URL(base).host;
+    const port = await reserveNewPort();
+    let old:Promise<unknown> | undefined;
+    let releaseOld!: (response:ReturnType<typeof reply>)=>void;
+    let releaseNew!: (response:ReturnType<typeof reply>)=>void;
+    if (mode === 'starting') {
+      fetchAgent.mockImplementationOnce(async () => new Promise(resolve => {releaseOld=resolve;}));
+      old = server().startTunnel('ngrok');
+      fetchAgent.mockImplementationOnce(async () => new Promise(resolve => {releaseNew=resolve;}));
+    } else if (mode === 'reconnecting') {
+      launches[0].proc.exit();
+      expect(server().getStatus().reconnecting).toBe(true);
+    }
+    engine.updateSettings({dotsBridge:{...engine.getSnapshot().settings.dotsBridge,port}});
+    await vi.waitFor(() => expect(launches.at(-1)!.target).toBe('127.0.0.1:' + port));
+    base = server().getStatus().localUrl;
+    expect(base).toBe('http://127.0.0.1:' + port);
+    if (old) {
+      releaseOld(reply([entry(oldTarget)]));
+      expect(await old).toMatchObject({ok:false});
+      expect(await server().startTunnel('ngrok')).toMatchObject({ok:false,error:expect.stringContaining('already starting')});
+      releaseNew(reply([entry('127.0.0.1:' + port)]));
+    }
+    await vi.waitFor(() => expect(server().getStatus().tunnelActive).toBe(true));
+    expect(launches).toHaveLength(mode === 'starting' ? 3 : 2);
+    await expect(rpc('/mcp',d,'ping',{},oldBase)).rejects.toThrow();
+    expect((await rpc('/mcp',d,'ping')).status).toBe(200);
+    expect(readBridgeState()).toEqual(saved);
+    expect(leasePhase(t.mission_id)).toBe('pending');
+    expect((await wt(w,'get_pending_tasks')).count).toBe(1);
+  });
+
+  it('interrupts a failed new-port launch with recovery on the new listener', async () => {
+    const {state,launches} = fakeProvider();
+    setStatic(true);
+    expect((await server().startTunnel('ngrok')).ok).toBe(true);
+    const {d,t} = await staticArtifacts();
+    const saved = readBridgeState();
+    const port = await reserveNewPort();
+    state.online = false;
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+    await server().applySettings({...engine.getSnapshot().settings.dotsBridge,port});
+    base = server().getStatus().localUrl;
+    expect(base).toBe('http://127.0.0.1:' + port);
+    await vi.advanceTimersByTimeAsync(350);
+    expect(server().getStatus().reconnecting).toBe(true);
+    expect((await rpc('/mcp',d,'ping')).status).toBe(503);
+    state.online = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(launches.slice(1).map(p=>p.target)).toEqual(Array(2).fill('127.0.0.1:' + port));
+    expect((await rpc('/mcp',d,'ping')).status).toBe(200);
+    expect(readBridgeState()).toEqual(saved);
+    expect(leasePhase(t.mission_id)).toBe('pending');
+  });
+
+  it('continues an already scheduled manual retry chain after auto-start is enabled', async () => {
+    const {state,launches} = fakeProvider();
+    setStatic(false);
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+    state.online = false;
+    const first = server().startTunnel('ngrok');
+    await vi.advanceTimersByTimeAsync(350); expect((await first).ok).toBe(false);
+    for (const delay of [5_000,10_000]) await vi.advanceTimersByTimeAsync(delay + 350);
+    expect(launches).toHaveLength(3);
+    setStatic(true);
+    await vi.advanceTimersByTimeAsync(20_350);
+    expect(launches).toHaveLength(4);
+    expect(server().getStatus().reconnecting).toBe(true);
+    state.online = true;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(launches).toHaveLength(5);
+    expect(server().getStatus().tunnelActive).toBe(true);
+  });
+
+  it('limits manual recovery to three retries and retains grants and pending work until the next explicit start', async () => {
+    const {state,launches} = fakeProvider();
+    setStatic(false);
+    expect((await server().startTunnel('ngrok')).ok).toBe(true);
+    const {d,t} = await staticArtifacts();
+    const saved = readBridgeState();
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+    state.online = false;
+    const first = server().startTunnel('ngrok');
+    await vi.advanceTimersByTimeAsync(350); expect((await first).ok).toBe(false);
+    for (const [i,delay] of [5_000,10_000,20_000].entries()) {
+      expect(server().getStatus().reconnecting).toBe(true);
+      await vi.advanceTimersByTimeAsync(delay-1); expect(launches).toHaveLength(i+2);
+      await vi.advanceTimersByTimeAsync(351);
+    }
+    expect(server().getStatus()).toMatchObject({reconnecting:false,tunnelActive:false,tunnelError:expect.any(String)});
+    engine.onSystemResume();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(launches).toHaveLength(5);
+    expect(readBridgeState()).toEqual(saved);
+    expect(leasePhase(t.mission_id)).toBe('pending');
+    expect((await rpc('/mcp',d,'ping')).status).toBe(503);
+    state.online = true;
+    expect((await server().startTunnel('ngrok')).ok).toBe(true);
+    expect((await rpc('/mcp',d,'ping')).status).toBe(200);
   });
 
   it.each(['restart','resume','drop'])('retains static-bound grants, subscriptions and pending work across %s', async event => {
