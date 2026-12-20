@@ -1559,6 +1559,14 @@ describe('PR 4 consent and disclosure regressions', () => {
       expect((await searchProject(root, {glob:path, query:tail})).matches).toMatchObject([{path,line:secret.length+2}]);
     });
   });
+  it('applies the shared private-block filter even when a Python assignment masks its opener', async () => {
+    const path = 'config.py';
+    put(path, ['API_TOKEN = "-----BEGIN PRIVATE KEY-----"', 'fixture-private-record',
+      '-----END PRIVATE KEY-----', 'public_end = 42'].join('\r\n'));
+    expect((await readProjectFile(root,{path})).content).toBe('[REDACTED]\n\n\npublic_end = 42');
+    expect((await readProjectFile(root,{path,start_line:2,max_lines:1})).content).toBe('');
+    expect((await searchProject(root,{glob:path,query:'fixture-private-record'})).matches).toEqual([]);
+  });
   it('keeps an ambiguous or unclosed Python credential expression withheld to EOF', async () => {
     const path = 'config.py';
     for (const end of [']', '# no closing delimiter']) {

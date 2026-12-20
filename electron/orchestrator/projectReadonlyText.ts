@@ -416,6 +416,26 @@ export function classifyJson(text: string, clean: Clean): JsonMask {
   return maskJson(text, sensitiveKey, privateString);
 }
 export function* redactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {
+  const visible = baseRedactedLines(text, clean, file, partial, prepared);
+  if (!file || !/\.py[iw]?$/i.test(file)) { yield* visible; return; }
+
+  // Overlay Python masks on the shared privacy filter; that filter must see *every* raw
+  // line too, including openings/closings of PEM and private-stream blocks.
+  const source = rawLines(text), prefix = { quote: '' };
+  let value: PythonValue | undefined;
+  for (const safe of visible) {
+    const raw = source.next();
+    if (raw.done) { yield withheld; continue; }
+    const line = stripVTControlCharacters(raw.value);
+    const continuing = !!value;
+    const start = continuing ? 0 : pythonValueStart(line, prefix);
+    if (start === undefined) { yield safe; continue; }
+    value ??= { closers: [], quote: '', uncertain: false };
+    if (finishPythonValue(line, start, value)) value = undefined;
+    yield { ...safe, ...(continuing ? withheld : marker('[REDACTED]')) };
+  }
+}
+function* baseRedactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {
   const json = !!file && /\.json$/i.test(file);
   const toml = !!file && /\.toml$/i.test(file);
   if (json || (file && /\.ya?ml$/i.test(file))) {
@@ -444,22 +464,8 @@ export function* redactedLines(text: string, clean: Clean, file?: string, partia
       return;
     }
   }
-  const python = !!file && /\.py[iw]?$/i.test(file);
-  const pythonPrefix = { quote: '' };
-  let pythonValue: PythonValue | undefined;
   let block: Block | undefined;
   for (let raw of rawLines(text)) {
-    if (python) {
-      const line = stripVTControlCharacters(raw);
-      const continuing = !!pythonValue;
-      const start = continuing ? 0 : pythonValueStart(line, pythonPrefix);
-      if (start !== undefined) {
-        pythonValue ??= { closers: [], quote: '', uncertain: false };
-        if (finishPythonValue(line, start, pythonValue)) pythonValue = undefined;
-        yield continuing ? withheld : marker('[REDACTED]');
-        continue;
-      }
-    }
     if (block?.kind === 'quote' && block.end.length === 3) {
       const end = quoteEnd(raw, 0, block.end, block.literal);
       if (end === undefined) { yield withheld; continue; }
