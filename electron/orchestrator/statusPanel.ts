@@ -79,6 +79,7 @@ const labels: Record<string, string> = {
   waiting_approval: 'Ждёт решения',
   completed: 'Завершена',
   failed: 'Не выполнена',
+  blocked: 'Заблокирована',
   aborted: 'Остановлена',
   error: 'Ошибка',
   ready: 'Подготовка',

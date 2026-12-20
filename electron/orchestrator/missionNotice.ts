@@ -4,6 +4,7 @@ import { clipVisible, type CleanText } from './streamPrivacy';
 import { ACCEPTANCE_DETAILS_SEPARATOR } from './pipeline';
 
 export const STATE_EVENTS = new Set([
+  'mission_finished',
   'mission_completed',
   'mission_failed',
   'mission_aborted',
@@ -52,8 +53,22 @@ export function publicApprovalDescription(
   return shortPublic(verdict ? lead + '\nВердикт: ' + verdict : lead, 360, clean);
 }
 
+export function reportPreview(value: string, clean: CleanText): string {
+  const publicText = clean(value.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '[REDACTED]')
+    .replace(/<(thinking|analysis|system-reminder|developer_message|system_message)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ''));
+  return clipVisible(publicText.split(/\r\n?|\n/).map(s => s.trim()).filter(Boolean).slice(0, 3).join('\n'), 320);
+}
+
 export function missionNotice(m: Mission, event: string, fallback: string, clean: CleanText = redactSecrets) {
   const report = m.reports.at(-1);
+  // Only the report's public summary is eligible. Clean the whole field BEFORE
+  // selecting lines (multi-line keys and a token crossing the clip boundary).
+  if (event === 'mission_finished') {
+    return { mission_id: shortPublic(m.id, 140, clean), event, title: publicMissionTitle(m, s => reportPreview(s, clean)),
+      status: m.status, remote_source: m.remoteSource,
+      ...(report ? { report_title: shortPublic(reportPreview(report.title, clean), 140, clean) } : {}),
+      last_report_summary: reportPreview(report?.summary || report?.title || '', clean) };
+  }
   return {
     mission_id: shortPublic(m.id, 140, clean),
     event,

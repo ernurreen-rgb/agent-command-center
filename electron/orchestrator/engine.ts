@@ -30,6 +30,8 @@ import type {
 } from './types';
 import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
+import { availability, runSignals } from './agentAvailability';
+import { createPrStatusReader } from './prStatus';
 import { buildPanelData } from './statusPanel';
 import { RunLogger } from './runLogger';
 import { clipVisible, isPrivateStreamLine } from './streamPrivacy';
@@ -208,6 +210,7 @@ export class OrchestratorEngine {
           clean:s=>this.cleanPublicText(s) });
       },
       onWakeAttempt: (line) => { void this.driveSync?.logRemote(line); },
+      onGetPrStatus: createPrStatusReader(undefined, s => this.cleanPublicText(s)),
       onGetTeamStatus: async () => {
         const active = this.store.getMissions()[0];
         return this.handleGetTeamStatus(active?.id || '');
@@ -768,7 +771,7 @@ export class OrchestratorEngine {
         const res = await this.sendDirective({ text: prompt, chiefAgent, projectPath, source, missionMode: args.mission_mode });
         const created = res.ok ? this.store.getMission(res.missionId) : undefined;
         if (created && title) {
-          created.title = title.slice(0, 80);
+          created.title = shortPublic(title, 80, s => this.cleanPublicText(s));
           this.store.upsertMission(created);
           this.emitSnapshot();
         }
@@ -1514,7 +1517,7 @@ export class OrchestratorEngine {
       this.store.upsertMission(owner);
       this.store.flushSync();
       this.closeAcceptanceNotice(approvalId);
-      if (source !== 'duet') this.notifyTerminal(owner);
+      if (source !== 'duet' || owner.remoteSource === 'duet') this.notifyTerminal(owner);
       this.emitSnapshot();
       if (owner.status === 'completed') void this.drainMissionQueue(owner.id);
       return { ok: true };
@@ -1638,6 +1641,7 @@ export class OrchestratorEngine {
     const pipeline: MissionPipeline | undefined = mode === 'pipeline' ? {
       workerAgent: roles.workerAgent, reviewerAgent: roles.reviewerAgent, stage: 'worker', directiveId,
     } : undefined;
+    mission.remoteSource = params.source === 'duet' || params.source === 'dots' ? params.source : undefined;
     if (pipeline) {
       // Reserve synchronously, before worktree setup yields to another directive or Stop.
       mission.pipeline = pipeline;
@@ -1692,8 +1696,6 @@ export class OrchestratorEngine {
       source: params.source ?? 'user',
     };
 
-    mission.remoteSource =
-      params.source === 'duet' || params.source === 'dots' ? params.source : undefined;
     mission.directives.push(directive);
     mission.status = 'running';
     mission.updatedAt = new Date().toISOString();
@@ -2232,6 +2234,7 @@ ${directiveBody}`;
     const settings = this.store.getSettings();
     const chief = directive.chiefAgent;
     const cwd = this.getMissionCwd(mission);
+    const reportStart = mission.reports.length;
     const existingSession = mission.sessions[chief];
     const prompt = this.buildChiefPrompt(mission, directive, !existingSession);
     const displayLabel =
@@ -2387,7 +2390,11 @@ ${directiveBody}`;
       freshMission.reports.push(fallbackReport);
     }
 
-    freshMission.status = result.aborted ? 'aborted' : result.ok ? 'completed' : 'failed';
+    // A successful process can report a blocked mission. Only the chief's verdict
+    // in this directive counts, not a worker card or a previous directive.
+    const blocked = freshMission.remoteSource === 'duet' && freshMission.reports.slice(reportStart)
+      .reverse().find(r => r.author === chief)?.status === 'blocked';
+    freshMission.status = result.aborted ? 'aborted' : !result.ok ? 'failed' : blocked ? 'blocked' : 'completed';
     freshMission.updatedAt = new Date().toISOString();
     this.store.upsertMission(freshMission);
 
@@ -2744,7 +2751,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     const deferWakeUntilTurnEnds =
       mission.status === 'running' &&
       report.status !== 'needs_approval' &&
-      report.status !== 'blocked';
+      (report.status !== 'blocked' || mission.remoteSource === 'duet');
     this.notifyIfEnabled(
       `Отчёт от ${this.cliStatuses[report.author]?.name || report.author}`,
       report.title,
@@ -2824,6 +2831,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
   }
 
   private async handleGetTeamStatus(missionId: string): Promise<unknown> {
+    const history = runSignals(this.store.getMissions());
     const mission = this.store.getMission(missionId);
     const settings = this.store.getSettings();
     return {
@@ -2838,7 +2846,8 @@ Be thorough, verify your changes when possible, and return a clear technical sum
         enabled: settings.agents[id].enabled,
         role: settings.agents[id].role,
         liveState: this.liveAgents[id].state,
-        currentTask: this.liveAgents[id].currentTask ?? null,
+        currentTask: this.liveAgents[id].currentTask ? shortPublic(this.liveAgents[id].currentTask, 200, s => this.cleanPublicText(s)) : null,
+        availability: availability(settings.agents[id].enabled, this.cliStatuses[id].installed, this.liveAgents[id].state, this.authQuotas[id], history.get(id)),
       })),
     };
   }
@@ -2989,15 +2998,15 @@ Be thorough, verify your changes when possible, and return a clear technical sum
   }
 
   private notifyTerminal(m: Mission, body = ''): void {
-    if (!['completed', 'aborted', 'failed'].includes(m.status) || this.isShutdown) return;
+    if (!['completed', 'aborted', 'failed', 'blocked'].includes(m.status) || this.isShutdown) return;
     const key = (m.pipeline?.directiveId ?? m.directives.at(-1)?.id ?? '') + ':' + m.status;
     if (this.terminalNotices.get(m) === key) return;
     this.terminalNotices.set(m, key);
     this.scheduleDriveSync(true);
     const title = m.status === 'completed' ? 'Миссия завершена' :
-      m.status === 'aborted' ? 'Миссия остановлена' : 'Миссия завершилась ошибкой';
+      m.status === 'aborted' ? 'Миссия остановлена' : m.status === 'blocked' ? 'Миссия заблокирована' : 'Миссия завершилась ошибкой';
     this.wakeDuetIfEnabled(title, body, m.id, {
-      event: 'mission_' + m.status,
+      event: m.remoteSource === 'duet' ? 'mission_finished' : 'mission_' + m.status,
       transition: key,
     });
   }
