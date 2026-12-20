@@ -1,3 +1,5 @@
+import { literalKeyEvidence } from './readonlyPrivacyEvidence';
+
 // Extra masks for logical assignments in unstructured source. This is deliberately not a
 // language evaluator. Ambiguous delimiters, exhausted bounds and unfinished literals fail closed.
 type Value = {
@@ -72,6 +74,9 @@ function take(s: string, i: number, v: Value, toml:boolean, python=false): { end
       if (!v.literal && s[i] === '\\') { i+=2; continue; }
       if (!s.startsWith(v.quote,i)) { i++; continue; }
       i += v.quote.length;
+      if (toml && v.quote.length===3) {
+        for (let j=0;j<2 && s[i]===v.quote[0];j++) i++;
+      }
       if (v.verbatim && s.startsWith(v.quote,i)) { i += v.quote.length; continue; }
       v.quote = ''; v.need = false; continue;
     }
@@ -160,6 +165,15 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
       if (docker && /^\s*(?:ARG|ENV)\s/i.test(raw) &&
           (containsPrivateName(raw,sensitive) || /[\\\x60]/.test(raw))) return {spans:[], opaque:true};
     }
+    if (sectioned && !section && /^\s*\[/.test(raw)) {
+      // INI permits trailing header prose; TOML quoted components can contain
+      // brackets. Tightening remains safe on an ambiguous continuation.
+      const at=raw.indexOf('['), end=raw.lastIndexOf(']');
+      if (end>at && literalKeyEvidence(raw.slice(at+1,end),sensitive)) {
+        section=true; sectionIndent=indent; iniOption=undefined; active=undefined; possiblePlus=false;
+        return result;
+      }
+    }
     // INI continuation indentation belongs to the preceding option, even when the
     // continuation looks exactly like a section header or contains another '='.
     if (ini) {
@@ -179,15 +193,6 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
         const key = s.slice(indent,stop < 0 ? s.length : stop).trimEnd();
         iniOption = key && s[indent] !== '[' ?
           {indent, mask:section || containsPrivateName(key,sensitive)} : undefined;
-      }
-    }
-    // INI quotes and brackets in option text are data, not structural delimiters.
-    // A private header can only tighten policy, even in an ambiguously open value.
-    if (ini && !section) {
-      const header = sectionName.exec(s.slice(indent));
-      if (header && containsPrivateName(header[1] ?? header[2],sensitive)) {
-        section=true; sectionIndent=indent; iniOption=undefined; active=undefined; possiblePlus=false;
-        return result;
       }
     }
     // Python's prefix lexer recognizes a mapping separator only after the full key,

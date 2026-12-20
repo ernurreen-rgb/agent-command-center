@@ -2327,6 +2327,118 @@ describe('PR 4 logical boundaries and complete search reporting', () => {
     });
   });
 
+  describe('fail-closed disclosure policy (inert examples)', () => {
+    const fake='fixtureVioletUtterance', visible='public-indicator';
+    const json=(record:unknown)=>JSON.stringify({title:visible,data:record},null,2);
+    const notebook=(cell:unknown)=>JSON.stringify({metadata:{title:visible},cells:[cell]},null,2);
+    const text=(...lines:string[])=>['# '+visible,...lines].join('\n');
+    const begin=(kind='PRIVATE KEY')=>'-----BEGIN '+kind+'-----';
+    const end=(kind='PRIVATE KEY')=>'-----END '+kind+'-----';
+    const cases: [string,string,string][] = [
+      ['typed member','sample.ts',text('private readonly api_key: string = "'+fake+'";')],
+      ['typed parameter','sample.ts',text('function connect(api_key: string = "'+fake+'") {}')],
+      ['wrapped value','sample.ts',text('const config = { api_key: wrap("'+fake+'") };')],
+      ['private constructor','sample.ts',text('const config = new Secret("'+fake+'");')],
+      ['default value','sample.ts',text('const api_key = env.X || "'+fake+'";')],
+      ['null default','sample.ts',text('const config = { api_key: env.X ?? "'+fake+'" };')],
+      ...['app.password = "doc", ','app_password: "doc", ','app password = doc, '].map((entry,i):[string,string,string]=>
+        ['INI whole scalar '+i,'sample.ini',text(entry+fake)]),
+      ['notebook multiline field','sample.ipynb',notebook({outputs:[{output_type:'stream',text:['session_key:\n','  '+fake+'\n']}]})],
+      ['decoded JSON credential field','sample.json',json({text:'cred\\u0065ntials:\n  '+fake})],
+      ['decoded YAML credential field','sample.yaml',text('note: "cred\\x65ntials: ('+fake+')"')],
+      ['private YAML comment','sample.yaml',text('# credentials: ('+fake+')','title: public-title')],
+      ...['APP_PASSWORD="doc\\','APP_PASSWORD=doc"part\\'].map((entry,i):[string,string,string]=>
+        ['shell continued quote '+i,'sample.sh',text(entry,'continued',fake+'"')]),
+      ['shell continued subshell','sample.sh',text('APP_PASSWORD=$(printf a\\','b','printf '+fake+')')],
+      ['shell here-document','sample.sh',text("APP_PASSWORD=$(cat <<'DOCUMENT'",fake,'DOCUMENT',')')],
+      ['Docker continued quote','Dockerfile',text('ENV APP_PASSWORD="intro\\','continued',fake+'"')],
+      ['nested map assignment','sample.ts',text('cfg["credentials"]["value"] = "'+fake+'";')],
+      ['nested Python assignment','sample.py',text('cfg["api_key"][0] = "'+fake+'"')],
+      ['augmented key','sample.js',text('api_key += "'+fake+'";')],
+      ['augmented subscript','sample.py',text('entries["api_key"] += "'+fake+'"')],
+      ['operator on separate row','sample.ts',text('const api_key',' = "'+fake+'";')],
+      ['mapping operator on separate row','sample.py',text('entries = {','   API_KEY','   : "'+fake+'"','}')],
+      ['YAML key block','sample.yaml',text('parts:','  - "'+begin()+'\\n"','  - "'+fake+'\\n"','  - "'+end()+'"')],
+      ['YAML split key label','sample.yaml',text('parts: ["api_", "key: ", "'+fake+'"]')],
+      ['commented key block','sample.ts',text('// '+begin(),'// '+fake,'// '+end())],
+      ['back-to-back key blocks','sample.txt',text(begin(),'example',end()+begin(),fake,end())],
+      ['back-to-back private stream sections','sample.txt',text('<system-reminder>','example','</system-reminder><system-reminder>',fake,'</system-reminder>')],
+      ['template key block','sample.ts',text('const doc = \x60'+begin(),fake,end()+'\x60;')],
+      ...['PGP PRIVATE KEY BLOCK','OPENSSH PRIVATE KEY','ENCRYPTED PRIVATE KEY'].map((kind):[string,string,string]=>
+        [kind,'sample.txt',text(begin(kind),fake,end(kind))]),
+      ['unclosed private key block','sample.txt',text(begin(),fake)],
+      ['notebook source octal key','sample.ipynb',notebook({source:["cfg = {'\\141pi_\\153ey': '"+fake+"'}\n"]})],
+      ['notebook source compound key','sample.ipynb',notebook({source:["cfg = {'pass' 'word': '"+fake+"'}\n"]})],
+      ['TOML literal before section','sample.toml',text("app_password = '''note''''",'[credentials]','# '+fake)],
+      ['TOML decoded key','sample.toml',text('"api\\u005fkey" = "'+fake+'"')],
+      ['TOML dotted private key','sample.toml',text('app."credentials".value = "'+fake+'"')],
+      ['TOML quoted section','sample.toml',text('[credentials."prod]us"]','label = "'+fake+'"')],
+      ['Docker ONBUILD ENV','Dockerfile-prod',text('ONBUILD ENV SESSION_TOKEN '+fake)],
+      ['Docker ONBUILD ARG','Containerfile',text('ONBUILD ARG SESSION_TOKEN=a,'+fake)],
+      ['Docker instruction value','Containerfile.prod',text('LABEL SESSION_TOKEN=a,'+fake)],
+      ...['local APP_PASSWORD=a,','readonly APP_PASSWORD=a,','declare -x APP_PASSWORD=a,',
+          'export FOO=1 APP_PASSWORD=a,','env APP_PASSWORD=a,'].map((entry,i):[string,string,string]=>
+        ['shell secret assignment '+i,'sample.sh',text(entry+fake)]),
+      ['Java whitespace separator','sample.properties',text('app.password '+fake)],
+      ['Java decoded key','sample.properties',text('pass\\u0077ord = '+fake)],
+      ['Java escaped underscore','sample.properties',text('api\\_key = '+fake)],
+      ['raw unambiguous private field','sample.txt',text('private: <'+fake+'>')],
+      ['JSON field includes PGP text','sample.json',json([begin('PGP PRIVATE KEY BLOCK'),fake,end('PGP PRIVATE KEY BLOCK')])],
+      ['escaped PEM block','sample.txt',text(begin().replace('B','\\102'),fake,end())],
+      ['continued shell document with synthetic text','sample.sh',text("APP_PASSWORD=$(cat <<'DOCUMENT' \\",
+        ')',fake,'DOCUMENT')],
+      ['INI continued private line','sample.ini',text('[sample]','field_password = opaque','  note = '+fake)],
+      ['consecutive notebook outputs','sample.ipynb',notebook({outputs:[
+        {output_type:'stream',text:[begin()+'\n']},{output_type:'display_data',data:{'text/plain':[fake+'\n',end()]}}
+      ]})],
+      ['array fragments separated by null','sample.json',json([begin().slice(0,13),null,begin().slice(13)+'\n',fake+'\n',end()])],
+      ['credential continuation that resembles a field','sample.json',json(['connection_string=Server=db;\n','Database='+fake+'\n'])],
+      ['Python computed dict key','sample.py',text('cfg = {"pass" + "word": "'+fake+'"}')],
+      ['Python computed index','sample.py',text('cfg["pass" + "word"] = "'+fake+'"')],
+      ['Python tuple with computed component','sample.py',text('cfg[("api_key",) + tail] = "'+fake+'"')],
+      ['INI trailing section prose','sample.ini',text('[credentials] production','detail = '+fake)],
+      ['INI indented section','sample.ini',text('[catalog]','title = label','  [credentials]','entry = '+fake)],
+    ];
+    it.each(cases)('%s never enters full read, paged read, or search',async(_,file,sample)=>{
+      put(file,sample);
+      const whole=await readProjectFile(root,{path:file});
+      expect(whole.content.includes(fake)).toBe(false);
+      expect(whole.content.includes(visible)).toBe(true);
+      const line=sample.split('\n').findIndex(v=>v.includes(fake))+1;
+      expect(line).toBeGreaterThan(0);
+      const page=await readProjectFile(root,{path:file,start_line:line,max_lines:1});
+      expect(page.content.includes(fake)).toBe(false);
+      expect(page.content).toBe(whole.content.split('\n')[line-1]);
+      expect((await searchProject(root,{glob:file,query:fake})).matches).toEqual([]);
+      expect((await searchProject(root,{glob:file,query:visible})).matches).toHaveLength(1);
+    });
+    it.each([
+      ['raw block with public suffix','sample.txt',[begin(),fake,end()]],
+      ['shell continuation with public suffix','example.sh',['APP_PASSWORD="intro\\','continued',fake+'"']],
+      ['INI section with public suffix','example.ini',['[credentials]', 'value='+fake, '[public]']],
+      ['TOML triple literal with public suffix','example.toml',['password = '+ "'".repeat(3)+fake+"'".repeat(4)]],
+    ] as [string,string,string[]][])('%s resumes only after a positive boundary',async(_,file,rows)=>{
+      put(file,[...rows,'label = '+visible].join('\r\n'));
+      const all=(await readProjectFile(root,{path:file})).content;
+      expect(all.includes(fake)).toBe(false);
+      expect(all.split('\n').at(-1)).toBe('label = '+visible);
+      expect((await searchProject(root,{query:visible})).matches).toMatchObject([{path:file,line:rows.length+1}]);
+    });
+    it.each([
+      'nested/.ENV.local','nested/runtime.env','nested/prefixcredentialsdownload.txt',
+      'nested/PREFIXCREDENTIALINFO.txt','nested/cert.PEM','nested/signing.KEY','nested/id_ed25519',
+      'nested/.npmrc','nested/.pypirc','nested/.netrc','nested/_netrc','nested/kubeconfig',
+      'nested/context.KUBECONFIG','nested/.kube/config','nested/keyring.p12','nested/keyring.pfx',
+      'nested/keyring.jks','nested/.aws/credentials','nested/.docker/config.json',
+    ])('withholds known secret-kind path %s before content access',async file=>{
+      put(file,fake);
+      put('nested/ordinary-sample.ts',visible);
+      await expect(readProjectFile(root,{path:file})).rejects.toThrow('Path is not available for sharing.');
+      expect((await searchProject(root,{query:fake})).matches).toEqual([]);
+      expect((await searchProject(root,{query:visible})).matches).toHaveLength(1);
+    });
+  });
+
   it.each(['directory','long line','withheld record','partially public record'] as const)(
     'reports a %s only through aggregate incompleteness', async kind => {
       put('ordinary.txt','public-end');

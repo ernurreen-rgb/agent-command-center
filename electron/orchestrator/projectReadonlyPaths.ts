@@ -97,7 +97,7 @@ const deniedNames = new Set([
 ]);
 const publicDot =
   /^\.(?:github|gitignore|gitattributes|gitmodules|editorconfig|prettierignore|prettierrc(?:\.(?:json|yaml|yml|toml|js|cjs|mjs|ts))?|eslintignore|eslintrc(?:\.(?:json|yaml|yml|js|cjs))?|dockerignore|babelrc(?:\.(?:json|js|cjs))?|tool-versions|node-version|nvmrc)$/i;
-const keyType = /\.(?:env|pem|key|p12|pfx|jks|keystore|kdbx|ppk|ovpn|secrets?|tokens?|creds?|credentials)$/i;
+const keyType = /\.(?:env|pem|key|p12|pfx|jks|kubeconfig|keystore|kdbx|ppk|ovpn|secrets?|tokens?|creds?|credentials)$/i;
 const noisy = new Set([
   'node_modules',
   'dist',
@@ -151,6 +151,7 @@ export function isSensitivePath(rel: string) {
       deniedNames.has(s) ||
       s.startsWith('.env') ||
       s.startsWith('id_') ||
+      s.includes('credential') ||
       keyType.test(s) ||
       sensitiveFieldName(part)
     );

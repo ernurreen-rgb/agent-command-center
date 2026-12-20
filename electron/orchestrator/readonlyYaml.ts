@@ -1,5 +1,5 @@
-import { isAlias, isMap, isNode, isScalar, parseAllDocuments, visit, type Node } from 'yaml';
-import { type Clean, privateScalar, sensitiveKey } from './projectReadonlyText';
+import { isAlias, isMap, isNode, isScalar, isSeq, parseAllDocuments, visit, type Node } from 'yaml';
+import { type Clean, privateScalar, privateFileField } from './projectReadonlyText';
 
 /** Mask YAML values by source range, retaining physical line numbers for reads and searches. */
 export function maskYaml(text: string, clean: Clean): string | undefined {
@@ -27,17 +27,35 @@ export function maskYaml(text: string, clean: Clean): string | undefined {
             const v = node.value;
             if (privateScalar(v, clean)) pending.push(node);
           }
+          if (isSeq(node)) {
+            let parts:string[]=[], size=0;
+            const classify=()=> {
+              if(parts.length>1 && privateScalar(parts.join(''),clean)) pending.push(node);
+              parts=[]; size=0;
+            };
+            for(const item of node.items) {
+              // Do not try to expand aliases into textual chunks.
+              if (isAlias(item)) { pending.push(node); classify(); continue; }
+              if (!isScalar(item)) { classify(); continue; }
+              if (item.value===null) continue;
+              if (typeof item.value!=='string') { classify(); continue; }
+              size+=item.value.length;
+              if(size>64*1024 || parts.length>=4096) { pending.push(node); break; }
+              parts.push(item.value);
+            }
+            classify();
+          }
           if (isMap(node)) {
             // name/value env records and Kubernetes Secret payloads encode the sensitive field
             // outside its value. Suppress by semantic role, including collection/alias values.
             const pairs = node.items;
             const namedSecret = pairs.some(p => ['name','key'].includes(fieldValue(p.key)?.toLowerCase() ?? '') &&
-              (sensitiveKey(fieldValue(p.value) ?? '')));
+              (privateFileField(fieldValue(p.value) ?? '')));
             const secretDoc = pairs.some(p => fieldValue(p.key) === 'kind' && fieldValue(p.value)?.toLowerCase() === 'secret');
             for (const p of pairs) {
               const k = fieldValue(p.key)?.toLowerCase();
               if (k === '<<' || (!k && !isScalar(p.key))) throw new Error('ambiguous YAML mapping');
-              if (isNode(p.value) && ((k && sensitiveKey(k)) ||
+              if (isNode(p.value) && ((k && privateFileField(k)) ||
                   (namedSecret && k !== 'name' && k !== 'key') ||
                   (secretDoc && (k === 'data' || k === 'stringdata' || k === 'binarydata')))) pending.push(p.value);
             }
@@ -45,7 +63,7 @@ export function maskYaml(text: string, clean: Clean): string | undefined {
         },
         Pair(_, pair) {
           if (isScalar(pair.key) && typeof pair.key.value === 'string' &&
-              sensitiveKey(pair.key.value) && isNode(pair.value)) pending.push(pair.value);
+              privateFileField(pair.key.value) && isNode(pair.value)) pending.push(pair.value);
         },
       });
       const masked = new Set<Node>();

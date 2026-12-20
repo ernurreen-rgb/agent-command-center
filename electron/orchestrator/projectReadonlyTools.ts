@@ -139,7 +139,7 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
     bytes = 0,
     reason: 'max_lines' | 'max_bytes' | 'scan_limit' | 'invalid_json' | 'structured_withheld' | undefined;
   const view = await prepareJsonPage(text, rel, partial, clean, guard, jsonWorker);
-  for (const line of redactedLines(text, clean, rel, partial, view.mask)) {
+  for (const line of redactedLines(text, clean, rel, partial, view.mask, view.blocks)) {
     if ((view.cooperative || text.length >= 64 * KiB) && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); guard(); }
     if (line.withheldReason) {
       reason = line.withheldReason;
@@ -386,7 +386,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     const original = rawLines(text);
     let counted = false;
     if (!text.length) { searched++; counted = true; }
-    for (const line of redactedLines(text, clean, r, false, view.mask)) {
+    for (const line of redactedLines(text, clean, r, false, view.mask, view.blocks)) {
       // Whole-document classifiers signal refusal before emitting any public lines.
       if (line.withheldReason) { if (counted) searched--; state.truncated = true; break; }
       const raw = original.next();

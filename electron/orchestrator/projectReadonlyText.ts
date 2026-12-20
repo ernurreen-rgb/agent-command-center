@@ -1,4 +1,7 @@
 import { stripVTControlCharacters } from 'node:util';
+import {
+  assignmentGate, discoveryText, hasBlockEvidence, literalKeyEvidence, scalarAssignmentEvidence, type BlockRun,
+} from './readonlyPrivacyEvidence';
 import { containsPrivateName, statementGuard } from './projectReadonlyStatements';
 import { maskJson, type JsonMask } from './projectReadonlyJson';
 import { redactSecrets } from './driveSync';
@@ -68,6 +71,12 @@ export function sensitiveKey(name: string) {
     words.some((w) => /^(?:pwd|passphrase|auth|authorization|apikeys?|credential\w*)$/.test(w)) ||
     /(?:^|_)(?:client_secret|session_key|auth_token|connection_string)(?:_|$)/.test(words.join('_'))
   );
+}
+// Avoid changing the existing API role fields ('name' and 'key') in audit or
+// Git output. These additional aliases apply only to file content.
+export function privateFileField(s: string): boolean {
+  const decoded=discoveryText(s).trim();
+  return sensitiveKey(decoded) || /^(?:key|private|passphrases?|privatekeys?)$/i.test(decoded);
 }
 const isIdent = (c: number) =>
   (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 45 || c === 46;
@@ -445,13 +454,12 @@ function unescaped(s: string, needle: string) {
 }
 /** JSON and YAML expose decoded scalar values, not just their source spelling. */
 export function privateScalar(v: string, clean: Clean): boolean {
-  if (hasLongRun(v) || authHeader.test(v) || hasPrivateAssignment(v) || publicText(v, clean) !== v) return true;
+  if (hasLongRun(v) || hasBlockEvidence(v) || scalarAssignmentEvidence(v, privateFileField) ||
+      authHeader.test(v) || hasPrivateAssignment(v) || publicText(v, clean) !== v) return true;
   for (const line of rawLines(v))
-    if (isPrivateStreamLine(line) || roleStart.test(line.trimStart()) || pemBoundary.test(line)) return true;
+    if (isPrivateStreamLine(line) || roleStart.test(line.trimStart())) return true;
   return false;
 }
-// Embedded boundaries are meaningful in structured text, not just at column zero.
-const pemBoundary = /-----(?:BEGIN|END) [A-Z0-9 ]{0,80}PRIVATE KEY-----/i;
 export function classifyJson(text: string, clean: Clean, notebook = false): JsonMask {
   // Names and public strings can repeat thousands of times (e.g. lockfiles). Bound this
   // per-document cache; every distinct candidate is still classified before disclosure.
@@ -463,9 +471,47 @@ export function classifyJson(text: string, clean: Clean, notebook = false): Json
     if (v.length <= 128 && known.size < 1024) known.set(v, hide);
     return hide;
   };
-  return maskJson(text, sensitiveKey, privateString, notebook ? s => /\\(?:[uxN])/i.test(s) || containsPrivateName(s, privatePythonName) : undefined);
+  return maskJson(text, privateFileField, privateString, notebook
+    ? s => /\\(?:[uxN]|[0-7])/i.test(s) || literalKeyEvidence(s, privateFileField) || discoveryText(s)!==s
+    : undefined);
 }
-export function* redactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {
+/** Read and search call the same ordered projection. A later layer may withhold
+ * additional content, never restore a byte masked earlier. */
+export function* redactedLines(
+  text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask, blocks: readonly BlockRun[] = [],
+): Generator<VisibleLine> {
+  const base=formatRedactedLines(text,clean,file,partial,prepared);
+  const raw=rawLines(text);
+  const yaml=!!file && /\.ya?ml$/i.test(file);
+  const structured=!!file && /\.(?:json|ipynb|ya?ml)$/i.test(file);
+  const classify=!structured && file ? assignmentGate(file,privateFileField) : undefined;
+  let row=0, j=0;
+  for (const safe of base) {
+    const line=stripVTControlCharacters(raw.next().value ?? '');
+    while(blocks[j]?.to<=row) j++;
+    const privateBlock=blocks[j]?.from<=row ? blocks[j].mode : undefined;
+    const decision=classify?.(line);
+    row++;
+    if (safe.withheldReason) { yield safe; continue; }
+    if (privateBlock) {
+      if (!safe.searchable) { yield safe; continue; }
+      yield privateBlock==='key' ? marker('[REDACTED PRIVATE KEY]') :
+        privateBlock==='role' ? marker('[OMITTED]') : withheld;
+      continue;
+    }
+    if (yaml && /^\s*#/.test(line) && scalarAssignmentEvidence(line,privateFileField)) {
+      yield marker('[REDACTED]'); continue;
+    }
+    if (!decision?.private || !safe.searchable) { yield safe; continue; }
+    if (!decision.first) { yield withheld; continue; }
+    const prefix=decision.keep ? line.slice(0,decision.keep) : '';
+    // Retain a prefix only if it survived all independent filters.
+    yield prefix && safe.text.startsWith(prefix)
+      ? { text:prefix+' [REDACTED]', searchable:!!prefix.trim() }
+      : marker('[REDACTED]');
+  }
+}
+function* formatRedactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {
   const base = pythonRedactedLines(text, clean, file, partial, prepared);
   if (!file || /\.(?:json|ipynb|ya?ml)$/i.test(file)) { yield* base; return; }
   const source = rawLines(text), classify = statementGuard(file, /\.py[iw]?$/i.test(file) ? privatePythonName : sensitiveKey);

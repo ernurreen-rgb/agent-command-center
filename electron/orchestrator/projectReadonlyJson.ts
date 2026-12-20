@@ -1,8 +1,11 @@
+import { hasBlockEvidence } from './readonlyPrivacyEvidence';
+
 // JSON.parse is the grammar authority. The scanner only locates source spans in *validated*
 // JSON; it never reserializes JS objects (which would lose duplicate keys and source offsets).
 type Span = { start: number; end: number; hide: boolean; payload: boolean };
 type Fragment = { value: string; span: Span };
-type Frame = { array?: boolean; fragments?: Fragment[]; fragmentSize?: number; span?: Span; source?: Span; joined?:boolean; fields: Span[]; named: boolean; secret: boolean };
+type TextGroup = { owner: Span; parts: string[]; size: number };
+type Frame = { output?: TextGroup; outputText?: boolean; array?: boolean; fragments?: Fragment[]; fragmentSize?: number; span?: Span; source?: Span; joined?:boolean; fields: Span[]; named: boolean; secret: boolean };
 export type JsonMask = { text: string } | { reason: 'invalid_json' | 'structured_withheld' };
 export function maskJson(
   source: string, sensitive: (name: string) => boolean, privateText: (value: string) => boolean,
@@ -22,7 +25,7 @@ export function maskJson(
       for (let j=start;j<end;j++) parts[j].span.hide=true;
     };
     const full=parts.map(p=>p.value).join('');
-    if (/-----(?:BEGIN|END) [A-Z0-9 ]{0,80}PRIVATE KEY-----/i.test(full)) {
+    if (hasBlockEvidence(full)) {
       mask(0,parts.length); return;
     }
     // Independently labelled records keep their own boundaries; otherwise only
@@ -34,7 +37,7 @@ export function maskJson(
     };
     for (let j=1;j<parts.length;j++) {
       const next=parts[j];
-      if (/^[A-Za-z_][\w.-]*[ \t]*=[ \t]*[^ \t\r\n]/.test(next.value) &&
+      if (!/[\r\n]/.test(parts[j-1].value) && /^[A-Za-z_][\w.-]*[ \t]*=[ \t]*[^ \t\r\n]/.test(next.value) &&
           (next.span.hide || parts[j-1].span.hide && /^[A-Za-z_][\w.-]*[ \t]*=[ \t]*[^ \t\r\n]/.test(parts[j-1].value)))
         classify(j);
     }
@@ -48,6 +51,8 @@ export function maskJson(
       if (c === '}' || c === ']') {
         const frame = stack.pop()!;
         finishRun(frame);
+        if (frame.output?.owner===frame.span && frame.output &&
+            privateText(frame.output.parts.join(''))) frame.output.owner.hide=true;
         if (frame.span) frame.span.end = i;
         // Role markers may follow their data. Each member belongs to just one frame.
         if (frame.named || frame.secret)
@@ -77,7 +82,16 @@ export function maskJson(
         while (i < source.length && source[i] > ' ' && !',]}'.includes(source[i])) i++;
       }
       const frame = stack[stack.length - 1], lower = key?.toLowerCase();
-      if (frame?.array && value === undefined) finishRun(frame);
+      // Null is not a positive boundary between string chunks.
+      if (frame?.array && value === undefined && c!=='n') finishRun(frame);
+      const output=frame?.output;
+      const outputText=frame?.outputText || (!!output && !!lower && (lower==='text' || lower.startsWith('text/')));
+      if (output && outputText && value !== undefined && !output.owner.hide) {
+        output.size+=value.length;
+        if (output.size>64*1024 || output.parts.length>=4096) {
+          output.owner.hide=true; output.parts=[];
+        } else output.parts.push(value);
+      }
       // Notebook source arrays are one logical program, not independent JSON strings.
       // If any decoded fragment names a private field, withhold this source span as a unit.
       // Public sibling cells/metadata stay intact; no reserialization or recursive reparsing.
@@ -113,7 +127,9 @@ export function maskJson(
       key = undefined;
       if (container) {
         if (stack.length >= 512) return { reason:'structured_withheld' };
-        stack.push({span, array:c === '[', source:frame?.source ?? (privateSource && lower === 'source' ? span : undefined), fields:[], named:false, secret:false});
+        const outputRoot = privateSource && lower==='outputs' && span && !output
+          ? {owner:span,parts:[],size:0} as TextGroup : undefined;
+        stack.push({span, output:output??outputRoot, outputText, array:c === '[', source:frame?.source ?? (privateSource && lower === 'source' ? span : undefined), fields:[], named:false, secret:false});
       }
     }
     // Spans were reserved at opening tokens, hence already in source order, parents first.

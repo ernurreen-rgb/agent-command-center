@@ -3,6 +3,7 @@ import { Worker } from 'node:worker_threads';
 import { redactSecrets } from './driveSync';
 import type { JsonMask } from './projectReadonlyJson';
 import type { Clean } from './projectReadonlyText';
+import { rawBlockRuns, type BlockRun } from './readonlyPrivacyEvidence';
 import { samePrivacy, type JsonPrivacy } from './readonlyJsonPrivacy';
 
 export type JsonWorkerOptions = { file: string; privacy: () => JsonPrivacy };
@@ -61,19 +62,20 @@ async function classifyInWorker(file: string, text: string, rules: JsonPrivacy, 
   }
 }
 
-type Page = { mask?: JsonMask; cooperative: boolean; check: () => void };
+type Page = { blocks: BlockRun[]; mask?: JsonMask; cooperative: boolean; check: () => void };
 export async function prepareJsonPage(
   text: string, file: string, partial: boolean, clean: Clean, guard: () => void, options?: JsonWorkerOptions,
 ): Promise<Page> {
+  const blocks=await rawBlockRuns(text,guard);
   const yaml = /\.ya?ml$/i.test(file);
   if (!yaml && (!/\.(?:json|ipynb)$/i.test(file) || (text.length < LARGE / 4 && !partial)))
-    return { cooperative: false, check: guard };
+    return { blocks, cooperative: false, check: guard };
   const bytes = Buffer.byteLength(text);
-  if (!yaml && !partial && bytes < LARGE) return { cooperative: false, check: guard };
-  if (partial || bytes > LIMIT) return { cooperative: true, check: guard }; // Existing scan_limit, no worker.
+  if (!yaml && !partial && bytes < LARGE) return { blocks, cooperative: false, check: guard };
+  if (partial || bytes > LIMIT) return { blocks, cooperative: true, check: guard }; // Existing scan_limit, no worker.
   // An opaque caller-supplied closure cannot be structured-cloned. Never silently substitute a weaker cleaner.
   const runner = options ?? (clean === redactSecrets ? defaultWorker : undefined);
-  if (!runner) return { mask: withheld(), cooperative: true, check: guard };
+  if (!runner) return { blocks, mask: withheld(), cooperative: true, check: guard };
   const rules = runner.privacy();
   const check = () => {
     guard();
@@ -81,5 +83,5 @@ export async function prepareJsonPage(
   };
   const mask = await classifyInWorker(runner.file, text, rules, check, /\.ipynb$/i.test(file), yaml);
   check();
-  return { mask, cooperative: true, check };
+  return { blocks, mask, cooperative: true, check };
 }
