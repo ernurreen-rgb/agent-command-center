@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import {vi,it,expect,beforeEach,afterEach,describe} from 'vitest';
 import {OrchestratorEngine} from '../electron/orchestrator/engine';
 import {approvalPage} from '../electron/orchestrator/approvalReview';
-import {bridgeRequestBase, type DotsBridgeServer} from '../electron/orchestrator/dotsBridge';
+import {bridgeRequestBase, DotsBridgeServer} from '../electron/orchestrator/dotsBridge';
 import {StateStore} from '../electron/orchestrator/store';
 import {CLAIM_MS, WORK_MS, WORKER_TOOLS} from '../electron/orchestrator/standalone';
 import * as cli from '../electron/orchestrator/cliDetect';
@@ -165,6 +165,109 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     const fresh=await connect('/mcp/worker','https://new-bridge.invalid');
     const next=await submit('after-change');expect(next.queued).toBe(true);
     expect((await wt(fresh,'get_pending_tasks')).tasks.map((t:{task_id:string})=>t.task_id)).toEqual([next.task_id]);
+  });
+
+  // Only the tunnel provider boundary is simulated: real loopback HTTP, durable
+  // OAuth/subscription storage, mission recovery and the normal status projection.
+  const stable = 'https://stable.fixture.invalid';
+  const server = () => (engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+  const reportTunnel = (url:string) =>
+    (server() as unknown as {setTunnelUrl(value:string):void}).setTunnelUrl(url);
+  function configureStable() {
+    const cfg = engine.getSnapshot().settings.dotsBridge;
+    engine.updateSettings({dotsBridge:{...cfg,publicUrl:'',ngrokDomain:'stable.fixture.invalid',autoStartTunnel:true}});
+    reportTunnel(stable);
+  }
+  it.each(['restart','resume','drop'])('retains static-bound grants, subscriptions and pending work across %s', async event => {
+    const restartTunnel = vi.spyOn(DotsBridgeServer.prototype,'startTunnel').mockImplementation(async function(this:DotsBridgeServer) {
+      this.stopTunnel(false); return {ok:false,error:'synthetic offline provider'};
+    });
+    configureStable();
+    const d = await connect('/mcp',stable), u = await connect('/mcp/duet',stable), w = await connect('/mcp/worker',stable);
+    const hook = await endpoint();
+    for (const [route, token] of [['/mcp',d],['/mcp/duet',u]]) {
+      expect((await rpc(route,token,'events/subscribe',{name:'app.message.created',delivery:hook.delivery})).json.result.id).toBeTruthy();
+    }
+    const task = await submit('static-'+event,u);
+    expect(task.queued).toBe(true);
+    const saved = () => JSON.parse(fs.readFileSync(path.join(dir,'dots-bridge-state.json'),'utf8'));
+    const before = saved();
+    expect(before.bridgeAddress).toBe(stable);
+    if (event === 'restart') {
+      await engine.shutdown(); await start();
+      expect(restartTunnel).toHaveBeenCalled();
+    } else if (event === 'resume') {
+      vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+      try { engine.onSystemResume(); await vi.advanceTimersByTimeAsync(4000); }
+      finally { vi.useRealTimers(); }
+      expect(restartTunnel).toHaveBeenCalled();
+    } else {
+      reportTunnel('');
+    }
+    const queued = () => engine.getSnapshot().missions.find(m => m.id === task.mission_id)?.standalone;
+    const attempts = queued()?.wakeAttempts;
+    engine.updateSettings({remoteControl:{...engine.getSnapshot().settings.remoteControl}});
+    expect(queued()).toMatchObject({phase:'pending',wakeAttempts:attempts});
+    expect(saved()).toEqual(before);
+    expect(engine.getSnapshot().dotsStatus).toMatchObject({tunnelActive:false,activeTokensCount:0,dotsSubscriptions:[],duetSubscriptions:[]});
+    expect((await rpc('/mcp/worker',w,'ping')).status).toBe(503);
+    reportTunnel(stable);
+    expect(engine.getSnapshot().dotsStatus).toMatchObject({activeTokensCount:2,dotsTokensCount:1,duetTokensCount:1});
+    expect(engine.getSnapshot().dotsStatus.subscriptions).toHaveLength(2);
+    expect((await rpc('/mcp',d,'ping')).status).toBe(200);
+    expect((await submit('static-'+event,u)).mission_id).toBe(task.mission_id);
+    expect((await wt(w,'get_pending_tasks')).tasks[0].task_id).toBe(task.task_id);
+  });
+
+  it.each(['observed','configured','manual stop'])('permanently invalidates the old static audience on %s change', async mode => {
+    configureStable();
+    const d = await connect('/mcp',stable), w = await connect('/mcp/worker',stable);
+    const hook = await endpoint();
+    expect((await rpc('/mcp',d,'events/subscribe',{name:'app.message.created',delivery:hook.delivery})).json.result.id).toBeTruthy();
+    const t = await submit('different'); expect(t.queued).toBe(true);
+    const replacement = 'https://replacement.fixture.invalid';
+    if (mode === 'configured') {
+      engine.updateSettings({dotsBridge:{...engine.getSnapshot().settings.dotsBridge,ngrokDomain:'replacement.fixture.invalid'}});
+    } else if (mode === 'manual stop') {
+      server().stopTunnel(true);
+    } else {
+      reportTunnel(''); reportTunnel(replacement);
+    }
+    engine.updateSettings({remoteControl:{...engine.getSnapshot().settings.remoteControl}});
+    expect(engine.getSnapshot().missions.find(m => m.id === t.mission_id)?.standalone?.phase).toBe('aborted');
+    const stored = JSON.parse(fs.readFileSync(path.join(dir,'dots-bridge-state.json'),'utf8'));
+    expect(stored.tokens).toEqual([]); expect(stored.subscriptions).toEqual([]);
+    reportTunnel(stable);
+    expect((await rpc('/mcp',d,'ping')).status).toBe(401);
+    expect((await rpc('/mcp/worker',w,'ping')).status).toBe(401);
+  });
+
+  it('counts only usable grants per endpoint after loopback aliases narrow to one explicit address', async () => {
+    const localhost = base.replace('127.0.0.1','localhost');
+    const alias = await connect('/mcp',localhost,localhost); await connect('/mcp/duet',localhost,localhost);
+    const canonical = await connect('/mcp');
+    await engine.shutdown();
+    const file = path.join(dir,'dots-bridge-state.json');
+    const saved = JSON.parse(fs.readFileSync(file,'utf8'));
+    saved.tokens.find((t:{accessToken:string}) => t.accessToken === canonical).agent = 'any';
+    fs.writeFileSync(file,JSON.stringify(saved)); await start();
+    expect(engine.getSnapshot().dotsStatus).toMatchObject({activeTokensCount:3,dotsTokensCount:2,duetTokensCount:1});
+    engine.updateSettings({dotsBridge:{...engine.getSnapshot().settings.dotsBridge,publicUrl:base}});
+    expect((await rpc('/mcp',alias,'ping')).status).toBe(401);
+    expect((await rpc('/mcp',canonical,'ping')).status).toBe(200);
+    expect(engine.getSnapshot().dotsStatus).toMatchObject({activeTokensCount:1,dotsTokensCount:1,duetTokensCount:0});
+  });
+
+  it('does not include private standalone failures in general team availability', async () => {
+    const observer = await connect('/mcp'), w = await connect();
+    const status = async () => (await tool('/mcp',observer,'get_team_status')).agents.find((a:{id:string}) => a.id === 'dots').availability;
+    const before = await status();
+    const t = await submit('private-failure');
+    expect((await wt(w,'get_pending_tasks')).count).toBe(1);
+    expect((await claim(w,t.task_id)).claimed).toBe(true);
+    expect((await wt(w,'reply_to_task',{task_id:t.task_id,status:'failed',response:'fixture: usage limit reached'})).delivered).toBe(true);
+    expect(engine.getSnapshot().missions.find(m => m.id === t.mission_id)?.runs[0].status).toBe('failed');
+    expect(await status()).toEqual(before);
   });
 
   it('uses a localhost worker grant for consent, queue eligibility and authenticated worker RPC', async () => {

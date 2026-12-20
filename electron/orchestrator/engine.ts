@@ -3102,7 +3102,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
   }
 
   private async handleGetTeamStatus(missionId: string): Promise<unknown> {
-    const history = runSignals(this.store.getMissions());
+    const history = runSignals(this.store.getMissions().filter(m => !m.dotsWorkerOnly));
     const mission = this.store.getMission(missionId);
     const settings = this.store.getSettings();
     return {

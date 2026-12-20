@@ -680,6 +680,7 @@ export class DotsBridgeServer {
   private server: http.Server | null = null;
   private runningPort = 0;
   private addressEpoch = 0;
+  private tunnelConfigEpoch = 0;
   private settings: DotsBridgeSettings;
 
   private tunnelProc: ChildProcess | null = null;
@@ -832,7 +833,15 @@ export class DotsBridgeServer {
   async applySettings(next: DotsBridgeSettings): Promise<void> {
     const portChanged = next.port !== this.settings.port;
     const wasEnabled = this.settings.enabled;
+    const wasWaiting = this.waitingForStaticTunnel();
+    const routeChanged = next.publicUrl?.trim() !== this.settings.publicUrl?.trim() ||
+      normalizeNgrokDomain(next.ngrokDomain) !== normalizeNgrokDomain(this.settings.ngrokDomain);
     this.settings = { ...next };
+    if (wasWaiting !== this.waitingForStaticTunnel()) this.clearTransientGrants();
+    if (routeChanged || !next.enabled) {
+      this.tunnelConfigEpoch++;
+      if (this.tunnelProc || this.tunnelUrl) this.stopTunnel(false);
+    }
     this.recordBridgeAddress();
 
     if (!this.settings.enabled) {
@@ -1004,7 +1013,22 @@ export class DotsBridgeServer {
     ) || '';
   }
 
+  // An explicitly configured static tunnel has an identity even while its transport
+  // is down. Never infer this identity from a request, forwarding header, or old grant.
+  private pendingStaticBase(): string {
+    if (this.tunnelUrl || this.settings.publicUrl?.trim() || this.manualTunnelStop ||
+        !this.settings.enabled || !this.settings.autoStartTunnel) return '';
+    const domain = normalizeNgrokDomain(this.settings.ngrokDomain);
+    return domain && /^[a-z0-9.-]+$/.test(domain) ? 'https://' + domain : '';
+  }
+
+  waitingForStaticTunnel(): boolean {
+    return Boolean(this.pendingStaticBase());
+  }
+
   private resourceMatches(resource: string | undefined, endpoint: BridgeResource): boolean {
+    const pending = this.pendingStaticBase();
+    if (pending) return resource === pending + endpoint;
     const base = this.getEffectivePublicUrl();
     if (base && resource === base + endpoint) return true;
     // The two standard names are equivalent only on the actual local listener.
@@ -1022,16 +1046,13 @@ export class DotsBridgeServer {
 
   private recordBridgeAddress(): void {
     if (!this.runningPort || this.isShuttingDown) return;
-    const address = this.getEffectivePublicUrl();
+    const address = this.pendingStaticBase() || this.getEffectivePublicUrl();
     if (this.state.bridgeAddress === address) return;
     if (this.state.bridgeAddress) {
       // Persist revocation so reverting the URL won't restore previous grants.
-      this.addressEpoch++;
-      if (this.consentPending) this.consentPending.cancelled = true;
-      this.authCodes.clear();
+      this.clearTransientGrants();
       this.state.tokens = [];
       this.state.subscriptions = [];
-      this.panelSessions.clear();
     } else {
       // Older records without a verifiable resource must reconnect.
       this.state.tokens = this.state.tokens.filter(t => t.scope === WORKER_SCOPE
@@ -1041,8 +1062,17 @@ export class DotsBridgeServer {
     this.saveState();
   }
 
+  private clearTransientGrants(): void {
+    this.addressEpoch++;
+    if (this.consentPending) this.consentPending.cancelled = true;
+    this.authCodes.clear();
+    this.panelSessions.clear();
+  }
+
   private setTunnelUrl(url: string): void {
+    const wasWaiting = this.waitingForStaticTunnel();
     this.tunnelUrl = url.replace(/\/+$/, '');
+    if (wasWaiting !== this.waitingForStaticTunnel()) this.clearTransientGrants();
     this.recordBridgeAddress();
   }
 
@@ -1068,7 +1098,7 @@ export class DotsBridgeServer {
 
   getStatus(): DotsBridgeStatus {
     const localUrl = this.runningPort > 0 ? `http://127.0.0.1:${this.runningPort}` : '';
-    const pub = this.getEffectivePublicUrl();
+    const pub = this.pendingStaticBase() || this.getEffectivePublicUrl();
     let statusPanelUrl = '';
     try {
       const u = new URL(pub);
@@ -1097,13 +1127,10 @@ export class DotsBridgeServer {
     const dotsSubs = allSubs.filter((s) => s.agent === 'dots');
     const duetSubs = allSubs.filter((s) => s.agent === 'duet');
     const nowMs = Date.now();
-    const validTokens = this.state.tokens.filter((t) => t.scope !== WORKER_SCOPE && t.expiresAt > nowMs);
-    const dotsTokensCount = validTokens.filter(
-      (t) => (t.agent ?? 'dots') === 'dots' || t.agent === 'any'
-    ).length;
-    const duetTokensCount = validTokens.filter(
-      (t) => t.agent === 'duet' || t.agent === 'any'
-    ).length;
+    const validTokens = !this.runningPort || this.waitingForStaticTunnel() ? [] : this.state.tokens.filter(t =>
+      t.scope !== WORKER_SCOPE && t.expiresAt > nowMs && this.generalResource(t));
+    const dotsTokensCount = validTokens.filter(t => this.generalResource(t, 'dots')).length;
+    const duetTokensCount = validTokens.filter(t => this.generalResource(t, 'duet')).length;
     const allTasks = Array.from(this.tasks.values());
 
     return {
@@ -1180,9 +1207,13 @@ export class DotsBridgeServer {
   private async startTunnelInternal(
     preferred?: 'ngrok' | 'cloudflared' | 'ssh'
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
+    const epoch = this.tunnelConfigEpoch;
+    const cancelled = () => epoch !== this.tunnelConfigEpoch || this.isShuttingDown;
+    const stopped = {ok:false, error:'Tunnel configuration changed or stopped.'};
     if (!this.server || !this.runningPort) {
       await this.startServer(this.settings.port || 47821);
     }
+    if (cancelled()) return stopped;
     this.stopTunnel(false);
     this.tunnelError = undefined;
 
@@ -1263,6 +1294,7 @@ export class DotsBridgeServer {
 
       const deadline = Date.now() + 14_000;
       while (Date.now() < deadline) {
+        if (cancelled()) return stopped;
         if (proc.exitCode !== null) break;
         try {
           const resp = await fetch('http://127.0.0.1:4040/api/tunnels');
@@ -1272,7 +1304,8 @@ export class DotsBridgeServer {
             };
             const httpsTunnel =
               data.tunnels?.find((t) => t.public_url?.startsWith('https://')) ?? data.tunnels?.[0];
-            if (httpsTunnel?.public_url) {
+            if (cancelled()) return stopped;
+            if (httpsTunnel?.public_url && this.tunnelProc === proc) {
               this.setTunnelUrl(httpsTunnel.public_url);
               this.tunnelError = undefined;
               this.reconnectAttempts = 0;
@@ -1287,6 +1320,7 @@ export class DotsBridgeServer {
         await new Promise((r) => setTimeout(r, 350));
       }
 
+      if (cancelled()) return stopped;
       const hint = stderrBuf.includes('authtoken') || stderrBuf.includes('ERR_NGROK_4018')
         ? 'Нужен бесплатный authtoken ngrok (dashboard.ngrok.com) — вставь его ниже.'
         : stderrBuf.trim().slice(0, 220) || 'Не удалось поднять туннель ngrok.';
@@ -1326,10 +1360,11 @@ export class DotsBridgeServer {
       });
 
       const deadline = Date.now() + 22_000;
-      while (Date.now() < deadline && !foundUrl && proc.exitCode === null) {
+      while (!cancelled() && Date.now() < deadline && !foundUrl && proc.exitCode === null) {
         await new Promise((r) => setTimeout(r, 300));
       }
-      if (foundUrl) {
+      if (cancelled()) return stopped;
+      if (foundUrl && this.tunnelProc === proc) {
         this.setTunnelUrl(foundUrl);
         this.tunnelError = undefined;
         this.reconnectAttempts = 0;
@@ -1401,10 +1436,11 @@ export class DotsBridgeServer {
       });
 
       const deadline = Date.now() + 18_000;
-      while (Date.now() < deadline && !foundUrl && proc.exitCode === null) {
+      while (!cancelled() && Date.now() < deadline && !foundUrl && proc.exitCode === null) {
         await new Promise((r) => setTimeout(r, 250));
       }
-      if (foundUrl) {
+      if (cancelled()) return stopped;
+      if (foundUrl && this.tunnelProc === proc) {
         this.setTunnelUrl(foundUrl);
         this.tunnelError = undefined;
         this.reconnectAttempts = 0;
@@ -1427,6 +1463,7 @@ export class DotsBridgeServer {
   stopTunnel(byUser = false): void {
     this.clearReconnectTimer();
     if (byUser) {
+      this.tunnelConfigEpoch++;
       this.manualTunnelStop = true;
     }
     if (this.tunnelProc && this.tunnelProc.exitCode === null) {
@@ -1510,7 +1547,7 @@ export class DotsBridgeServer {
   }
 
   private deliverable(sub: StoredSubscription, agent: CloudBridgeAgent): boolean {
-    return !this.isShuttingDown && !sub.worker && this.state.subscriptions.includes(sub) &&
+    return !this.isShuttingDown && !this.waitingForStaticTunnel() && !sub.worker && this.state.subscriptions.includes(sub) &&
       (sub.agent ?? 'dots') === agent && Date.parse(sub.refreshBefore) > Date.now() &&
       this.liveCallback(sub.binding, agent);
   }
@@ -2090,6 +2127,12 @@ export class DotsBridgeServer {
     const origin = bridgeRequestBase(req.headers.host, this.runningPort, this.configuredBase());
     if (!origin) {
       this.sendJson(res, 403, { error: 'forbidden_host' });
+      return;
+    }
+    // Do not authorize either the suspended public grants or temporary loopback
+    // grants before the tunnel actually reports its address. Host checks stay live.
+    if (this.waitingForStaticTunnel()) {
+      this.sendJson(res, 503, {error:'tunnel_unavailable'});
       return;
     }
     if (['/status', '/status/', '/api/status', '/status/auth'].includes(reqUrl.pathname)) {

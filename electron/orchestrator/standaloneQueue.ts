@@ -50,7 +50,7 @@ export class StandaloneQueue {
       if (!s || !activeLease(s)) continue;
       if (!this.allowed(m)) {
         this.stop(m, Date.now() >= s.deadline ? 'Task deadline elapsed; not retried.' : 'Permission or project changed; not retried.');
-      } else if (s.phase === 'pending' && s.wakeAttempts <= WAKE_DELAYS.length && s.nextWake <= Date.now()) {
+      } else if (s.phase === 'pending' && !this.bridge.waitingForStaticTunnel() && s.wakeAttempts <= WAKE_DELAYS.length && s.nextWake <= Date.now()) {
         const n = structuredClone(m), lease = n.standalone!;
         lease.nextWake = Date.now() + (WAKE_DELAYS[lease.wakeAttempts] ?? CLAIM_MS);
         lease.wakeAttempts++;
