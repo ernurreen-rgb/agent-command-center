@@ -199,11 +199,20 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       expect(m.worktreePath).toBeUndefined();
       expect(m.runs.map(r => [r.agent,r.isChief])).toEqual([['dots',false]]);
       expect(desktopDecision).toHaveBeenCalledWith(expect.objectContaining({ sourceAgent:'duet', action:name }));
-      const [task] = (await tool('worker', dots, 'get_pending_tasks')).tasks;
+      const hints=()=>events.filter(e=>e.data?.channel==='default');
+      // A slow receiver may see the initial hint and up to two bounded retries before it first polls.
+      // Exercise the retry deliberately on one route; generic hints are not additional tasks.
+      const minimum=name==='delegate_to_local_agent'?2:1;
+      await vi.waitFor(()=>expect(hints().length).toBeGreaterThanOrEqual(minimum),stageWait);
+      const tasks=(await tool('worker',dots,'get_pending_tasks')).tasks;
+      expect(tasks).toHaveLength(1);
+      const [task]=tasks;
       expect(task).toMatchObject({ mission_id:id, from:'duet', title:'Fixture', prompt:'Summarize the sample' });
-      await vi.waitFor(() => expect(events).toHaveLength(1), eventWait);
-      expect(events[0].data).toMatchObject({channel:'default'});
-      expect(JSON.stringify(events[0])).not.toContain(task.prompt); expect(events[0].data.task_id).toBeUndefined();
+      const checkHints=()=>{
+        expect(hints().length).toBeGreaterThanOrEqual(minimum); expect(hints().length).toBeLessThanOrEqual(3);
+        for(const hint of hints()) {expect(JSON.stringify(hint)).not.toContain(task.prompt);expect(hint.data.task_id).toBeUndefined();}
+      };
+      checkHints();
       expect((await tool('worker', dots, 'claim_task',{task_id:task.task_id,attempt_id:'execution'})).claimed).toBe(true);
       expect((await tool('worker', dots, 'report_task_progress', { task_id:task.task_id, message:'Sample checked' })).ok).toBe(true);
       const feed = () => tool('duet', duetKey, 'get_mission_feed', { mission_id:id });
@@ -212,8 +221,11 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       await tool('worker', dots, 'reply_to_task', { task_id:task.task_id, response:'Synthetic result', status:failed?'failed':'completed' });
       await vi.waitFor(() => expect(mission(id).status).toBe(failed?'failed':'completed'), eventWait);
       expect((await feed()).entries.some((e: { text: string }) => e.text.includes('[dots → duet') && e.text.includes('Synthetic result'))).toBe(true);
-      await vi.waitFor(() => expect(events).toHaveLength(2),eventWait);
-      expect(events[1].data).toMatchObject({event:'mission_'+mission(id).status,mission_id:id,remote_source:'duet'});
+      const terminal=()=>events.filter(e=>e.data?.event==='mission_'+mission(id).status);
+      await vi.waitFor(()=>expect(terminal()).toHaveLength(1),eventWait);
+      checkHints();
+      expect(events).toHaveLength(hints().length+1);
+      expect(terminal()[0].data).toMatchObject({event:'mission_'+mission(id).status,mission_id:id,remote_source:'duet'});
       expect((await tool('worker',dots,'reply_to_task',{ task_id:task.task_id,response:'Second receipt' })).ok).toBe(false);
       expect(cliRun).not.toHaveBeenCalled();
     });
