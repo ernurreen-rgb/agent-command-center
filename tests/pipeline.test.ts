@@ -9,6 +9,7 @@ import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import { StateStore } from '../electron/orchestrator/store';
 import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
 import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
+import * as prSync from '../electron/orchestrator/prAutoSync';
 import * as cli from '../electron/orchestrator/cliDetect';
 import * as runners from '../electron/orchestrator/runners';
 import * as worktrees from '../electron/orchestrator/worktree';
@@ -333,6 +334,28 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(m.approvals[0]).toMatchObject({ status: 'resolved', decidedBy: 'duet', selectedOption: ACCEPT });
     expect(m.status).toBe('completed');
     expect([...new Set(stages)]).toEqual(['ready', 'worker', 'reviewer', 'duet_acceptance', 'completed']);
+  });
+
+  it('defaults sync off, ignores unowned worktrees and sends one conflict task and Duet wake per head pair',async()=>{
+    const dots=await connectDots();
+    const {url,events}=await receiver(), cfg=engine.getSnapshot().settings;
+    const m=engine.createMission();
+    m.worktreeBranch='cc/mission-'+m.id.replace(/[^a-zA-Z0-9]/g,'').slice(0,8).toLowerCase();
+    const head='1'.repeat(40),main='2'.repeat(40);
+    const origin=vi.spyOn(prSync,'isAccProject').mockResolvedValue(true);
+    vi.spyOn(prSync,'readOpenAccPr').mockResolvedValue({number:12,branch:m.worktreeBranch,head});
+    const merge=vi.spyOn(prSync,'syncOpenBranch').mockResolvedValue({kind:'conflict',main,head});
+    try {
+      expect(cfg.prAutoSync).toBe(false);await engine.checkMissionPullRequests();expect(origin).not.toHaveBeenCalled();
+      engine.updateSettings({prAutoSync:true,dotsBridge:{...cfg.dotsBridge,duetWebhookUrl:url}});
+      await engine.checkMissionPullRequests();expect(merge).not.toHaveBeenCalled();
+      m.worktreeOwned=true;await engine.checkMissionPullRequests();await engine.checkMissionPullRequests();
+      const pending=(await tool('dots',dots,'get_pending_tasks')).tasks;
+      expect(pending).toHaveLength(1);expect(pending[0].prompt).toContain('PR #12');
+      expect(m.reports.filter(r=>r.title.includes('PR #12'))).toHaveLength(1);
+      expect(m.prSyncConflict?.dispatched).toBe(true);
+      await vi.waitFor(()=>expect(events.filter(e=>e.event==='pr_sync_conflict')).toHaveLength(1),eventWait);
+    } finally {origin.mockRestore();vi.mocked(prSync.readOpenAccPr).mockRestore();merge.mockRestore();}
   });
 
   it('keeps configured roles for the mission, accepts without a live Duet even after restart, and does not drain on rejection', async () => {

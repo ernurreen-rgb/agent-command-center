@@ -1675,6 +1675,8 @@ export class DotsBridgeServer {
   }
 
   dispatchTask(params: {
+    /** Internal stable key for a saved conflict task; never taken from a cloud tool argument. */
+    conflictKey?: string;
     targetAgent?: CloudBridgeAgent;
     missionId: string;
     from: AgentId | 'user';
@@ -1700,7 +1702,9 @@ export class DotsBridgeServer {
       return {taskId: '', promise: Promise.resolve({ok:false, outputText:'', errorText:'Dots slot is reserved.'}), abort:()=>{}, dismiss:()=>{}};
     }
     const prefix = targetAgent === 'duet' ? 'duet' : 'dot';
-    const taskId = `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+    const taskId = params.conflictKey && targetAgent==='dots'
+      ? 'dot_sync_'+crypto.createHash('sha256').update(JSON.stringify([params.missionId,params.conflictKey])).digest('hex').slice(0,24)
+      : `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
     const record: DotsTaskRecord = {
       id: taskId,
       targetAgent,

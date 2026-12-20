@@ -185,6 +185,7 @@ export interface AppSettings {
   uiZoom: number;
   quotaWarningThreshold: number;
   autoQuotaFallback: boolean;
+  prAutoSync?: boolean;
   dotsBridge: DotsBridgeSettings;
   driveSync: DriveSyncSettings;
   remoteControl: RemoteControlSettings;
@@ -292,6 +293,8 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  /** Only written for a verified conflict on this mission's ACC-owned remote PR. */
+  prSyncConflict?: { key:string; notified:boolean; dispatched:boolean; finished?:boolean };
   /** Standalone Duet → Dots turn; never continue it through a local chief. */
   dotsWorkerOnly?: boolean;
   standalone?: import('./standalone').StandaloneLease;
