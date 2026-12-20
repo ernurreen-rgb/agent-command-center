@@ -5,6 +5,8 @@ import {
   effectivePresetForMission,
   getCloudControlToolDefs,
   isCloudControlTool,
+  READONLY_PROJECT_TOOLS,
+  PAUSE_GATED_READONLY_TOOLS,
   matchApprovalOption,
   summarizeMissions,
 } from '../electron/orchestrator/remoteControl';
@@ -72,6 +74,8 @@ describe('permission cap for cloud-originated runs', () => {
 describe('cloud control tools', () => {
   it('exposes every tool with a schema', () => {
     const defs = getCloudControlToolDefs('Claude Duet');
+    expect(defs).toHaveLength(13);
+    expect([...PAUSE_GATED_READONLY_TOOLS]).toEqual([...READONLY_PROJECT_TOOLS]);
     for (const d of defs) {
       expect(isCloudControlTool(d.name)).toBe(true);
       expect(d.inputSchema.type).toBe('object');

@@ -1,0 +1,1853 @@
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { beforeAll, afterAll, beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
+import {
+  key,
+  mountBetween,
+  parseMountPoints,
+  readPinnedDir,
+  resolveAllowedProjectRoot,
+  rootLabel,
+  setMountPointsForTests,
+  windowsShortNamePairs,
+  type ProjectRoot,
+} from '../electron/orchestrator/projectReadonlyPaths';
+import {
+  currentUserSid,
+  isOwnerOnlyAcl,
+  parseScratchAcl,
+  scratchBaseSpelling,
+} from '../electron/orchestrator/privateScratch';
+import {
+  ProjectCheckRunner,
+  readProjectFile,
+  listProjectFiles,
+  searchProject,
+  globFilter,
+  clipBytes,
+} from '../electron/orchestrator/projectReadonlyTools';
+import { RecordTail } from '../electron/orchestrator/projectReadonlyChecks';
+import { redactSecrets } from '../electron/orchestrator/driveSync';
+import { gitCandidates } from '../electron/orchestrator/systemGit';
+import { auditArgs } from '../electron/orchestrator/projectReadonlyAudit';
+import { isAbsoluteLocalSyntax, parseWindowsVolumes } from '../electron/orchestrator/localVolume';
+import {
+  hasLongRun,
+  publicText,
+  redactAssignments,
+  redactUriCredentials,
+  withPrivatePaths,
+} from '../electron/orchestrator/projectReadonlyText';
+import { missionWorktreeLocation } from '../electron/orchestrator/worktreeLocation';
+import { appendLocalAudit, isUnlinkedRegular } from '../electron/orchestrator/localAudit';
+import { OrchestratorEngine } from '../electron/orchestrator/engine';
+import { DotsBridgeServer, getMcpToolsForAgent, type DotsBridgeCallbacks } from '../electron/orchestrator/dotsBridge';
+import { DEFAULT_DUET_SYSTEM_PROMPT } from '../electron/orchestrator/cloudPrompts';
+import { isLegacyDefaultPrompt, LEGACY_DEFAULT_PROMPT_SHA256 } from '../electron/orchestrator/cloudMcp';
+import { READONLY_PROJECT_TOOLS, getCloudControlToolDefs } from '../electron/orchestrator/remoteControl';
+
+let temp: string, dir: string, root: ProjectRoot;
+// Only inert synthetic data. No credentials, real Drive or host worktrees.
+const synthetic = 'whsec_' + 'a'.repeat(32);
+const put = (rel: string, text: string | Buffer) => {
+  const p = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, text);
+};
+const git = (cwd: string, ...arg: string[]) =>
+  execFileSync('git', arg, {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: path.join(temp, 'empty-gitconfig'),
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  }).trim();
+function setupGit(cwd = dir) {
+  git(cwd, 'init', '-b', 'main');
+  git(cwd, 'config', 'user.name', 'Fixture');
+  git(cwd, 'config', 'user.email', 'fixture@example.invalid');
+  fs.writeFileSync(path.join(cwd, 'note.txt'), 'ordinary line\nsecond\n');
+  git(cwd, 'add', 'note.txt');
+  git(cwd, 'commit', '-m', 'fixture ' + synthetic);
+}
+const storedGrant = (p: string) => {
+  const s = fs.lstatSync(p, { bigint: true });
+  return { path: p, dev: String(s.dev), ino: String(s.ino), birth: String(s.birthtimeNs) };
+};
+const ctx = () => ({
+  projectPath: dir,
+  approvedRoots: [storedGrant(dir)],
+  missions: [{ id: 'm1', projectPath: dir, workspaceMode: 'direct' }],
+});
+// The root policy deliberately refuses AppData, which holds the default Windows %TEMP% (also on
+// CI runners). Place fixtures in the first base the real policy accepts instead of relying on
+// the developer's TEMP setting; the policy itself is never relaxed for tests.
+let fixtureBase = '',
+  createdBase: string | undefined;
+const removeIfEmpty = (p: string) => {
+  try {
+    fs.rmdirSync(p); // never recursive: a concurrent run may be using the same base
+  } catch {
+    /* not empty or already gone */
+  }
+};
+beforeAll(async () => {
+  const candidates = [
+    () => process.env.ACC_TEST_TMPDIR,
+    () => fs.realpathSync.native(os.tmpdir()),
+    () => path.join(os.homedir(), 'acc-test-fixtures'),
+  ];
+  for (const candidate of candidates) {
+    let base: string | undefined,
+      probe: string | undefined,
+      created = false;
+    try {
+      base = candidate();
+      if (!base) continue;
+      try {
+        fs.mkdirSync(base);
+        created = true;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; // may be another run's
+      }
+      // The accepted probe stays as this run's own suite directory, so a concurrent run sharing
+      // the base never sees it empty.
+      probe = fs.mkdtempSync(path.join(fs.realpathSync.native(base), 'acc-suite-'));
+      await resolveAllowedProjectRoot({ projectPath: probe, approvedRoots: [storedGrant(probe)], missions: [] }, {});
+      fixtureBase = probe;
+      if (created) createdBase = base;
+      return;
+    } catch {
+      /* try the next candidate */
+    } finally {
+      if (!fixtureBase) {
+        if (probe) fs.rmSync(probe, { recursive: true, force: true });
+        if (created && base) removeIfEmpty(base);
+      }
+    }
+  }
+  throw new Error('No fixture directory is accepted by the project root policy.');
+});
+afterAll(() => {
+  if (fixtureBase) fs.rmSync(fixtureBase, { recursive: true, force: true, maxRetries: 3 });
+  if (createdBase) removeIfEmpty(createdBase);
+});
+beforeEach(async () => {
+  temp = fs.mkdtempSync(path.join(fixtureBase, 'acc-readonly-'));
+  dir = path.join(temp, 'project');
+  fs.mkdirSync(dir);
+  root = await resolveAllowedProjectRoot(ctx(), {});
+});
+afterEach(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 }));
+
+describe('explicit root grants and paths', () => {
+  it('requires owner consent even for active, registered and remote-created missions', async () => {
+    await expect(resolveAllowedProjectRoot({ ...ctx(), approvedRoots: [] }, {})).rejects.toThrow('approved');
+    await expect(resolveAllowedProjectRoot(ctx(), { project_path: temp })).rejects.toThrow('approved');
+    await expect(
+      resolveAllowedProjectRoot({ ...ctx(), privateTrees: [path.join(dir, 'state')] }, {})
+    ).rejects.toThrow('approved');
+    await expect(resolveAllowedProjectRoot(ctx(), { mission_id: 'missing' })).rejects.toThrow(
+      'Mission not found.'
+    );
+    await expect(
+      resolveAllowedProjectRoot(
+        { ...ctx(), missions: [{ id: 'm2', projectPath: temp, workspaceMode: 'direct' }] },
+        { mission_id: 'm2' }
+      )
+    ).rejects.toThrow('approved');
+    expect((await resolveAllowedProjectRoot(ctx(), { project_path: root.label })).dir).toBe(dir);
+    expect((await resolveAllowedProjectRoot(ctx(), { project_path: dir, mission_id: 'm1' })).missionId).toBe(
+      'm1'
+    );
+    expect(root.label).toMatch(/^project:[a-f0-9]{24}$/);
+  });
+  it('selects a separately approved mission worktree and falls back if it disappears', async () => {
+    const wt = path.join(temp, 'linked');
+    fs.mkdirSync(wt);
+    const c = {
+      ...ctx(),
+      approvedRoots: [storedGrant(wt), storedGrant(dir)],
+      missions: [{ id: 'm2', projectPath: dir, worktreePath: wt, workspaceMode: 'worktree' }],
+    };
+    expect((await resolveAllowedProjectRoot(c, {})).dir).toBe(wt);
+    await expect(resolveAllowedProjectRoot(c, { mission_id: 'm2', project_path: temp })).rejects.toThrow();
+    fs.rmdirSync(wt);
+    expect((await resolveAllowedProjectRoot(c, {})).dir).toBe(dir);
+  });
+  it('inherits only a real managed worktree of a shared parent, and only with the assigned branch', async () => {
+    setupGit();
+    const home = path.join(temp, 'home');
+    fs.mkdirSync(home);
+    const id = 'm_a123456789ab',
+      { managed, branch } = missionWorktreeLocation(dir, id, home);
+    fs.mkdirSync(path.dirname(managed), { recursive: true });
+    git(dir, 'worktree', 'add', '-b', branch, managed);
+    const selected = {
+      id,
+      projectPath: dir,
+      worktreePath: managed,
+      worktreeBranch: branch,
+      workspaceMode: 'worktree',
+    };
+    const c = { ...ctx(), homeDir: home, missions: [selected] };
+    const resolved = await resolveAllowedProjectRoot(c, {});
+    expect(resolved).toMatchObject({ dir: managed, missionId: id, approved: [dir] });
+    expect(
+      (await resolveAllowedProjectRoot(c, { project_path: rootLabel(managed), mission_id: id })).dir
+    ).toBe(managed);
+    expect((await new ProjectCheckRunner().run(resolved, { check: 'git_status' })).ok).toBe(true);
+    await expect(
+      resolveAllowedProjectRoot({ ...c, approvedRoots: [] }, { project_path: managed })
+    ).rejects.toThrow('approved');
+    await expect(
+      resolveAllowedProjectRoot(
+        { ...c, missions: [{ ...selected, worktreeBranch: 'other' }] },
+        { project_path: managed }
+      )
+    ).rejects.toThrow('approved');
+    const other = path.join(temp, 'ordinary-unshared');
+    fs.mkdirSync(other);
+    await expect(
+      resolveAllowedProjectRoot(
+        { ...c, missions: [{ ...selected, worktreePath: other }] },
+        { project_path: other }
+      )
+    ).rejects.toThrow('approved');
+    await expect(
+      resolveAllowedProjectRoot(
+        { ...c, missions: [...c.missions, { id: 'different', projectPath: other }] },
+        { mission_id: 'different', project_path: managed }
+      )
+    ).rejects.toThrow('approved');
+  });
+  it.each([
+    '',
+    '..',
+    'a/../../ordinary.txt',
+    '\\\\fixture.invalid\\share\\file',
+    'file.txt:stream',
+    'CON',
+    'sub/prn.txt',
+    'LPT9',
+    'one\0two',
+  ])('denies a non-project path %j', async (p) => {
+    await expect(readProjectFile(root, { path: p })).rejects.toThrow();
+  });
+  it('ignores outside junctions and hardlinked files in all three file operations', async () => {
+    const outside = path.join(temp, 'other');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'note.txt'), 'ordinary needle');
+    fs.symlinkSync(outside, path.join(dir, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+    fs.linkSync(path.join(outside, 'note.txt'), path.join(dir, 'copy.txt'));
+    for (const file of [path.join(outside, 'note.txt'), 'link/note.txt', 'copy.txt'])
+      await expect(readProjectFile(root, { path: file })).rejects.toThrow();
+    expect((await listProjectFiles(root, {})).files).toEqual([]);
+    expect((await searchProject(root, { query: 'needle' })).count).toBe(0);
+  });
+  it('never follows a local link to a sensitive entry, including via directory links on Windows', async () => {
+    put('.env.local', 'ordinary');
+    if (process.platform === 'win32') {
+      fs.mkdirSync(path.join(dir, '.secret-dir'));
+      fs.symlinkSync(path.join(dir, '.secret-dir'), path.join(dir, 'alias'), 'junction');
+      put('.secret-dir/note.txt', 'ordinary');
+      await expect(readProjectFile(root, { path: 'alias/note.txt' })).rejects.toThrow();
+    } else {
+      fs.symlinkSync('.env.local', path.join(dir, 'alias'));
+      await expect(readProjectFile(root, { path: 'alias' })).rejects.toThrow();
+    }
+  });
+});
+
+describe('public source files, pagination, caps and search', () => {
+  const names = [
+    '.env',
+    '.env.local',
+    '.env.example',
+    'sub/prod.env',
+    'server.pem',
+    'private.key',
+    'cert.p12',
+    'id_rsa',
+    'id_ed25519',
+    'credentials.json',
+    'client_secret.json',
+    'clientSecret.json',
+    'service-account.json',
+    'secrets.yaml',
+    'api_token.txt',
+    '.npmrc',
+    '.git/config',
+    '.ssh/config',
+    'dots-bridge-state.json',
+    'active-bridge.json',
+    'oauth_tokens',
+    'sub/credentials/file.md',
+  ];
+  it('applies the same secret policy to reads, listings and matches without hiding ordinary project code', async () => {
+    for (const n of names) put(n, 'ordinary needle');
+    put('electron/engine.ts', 'ordinary needle');
+    put('src/view.tsx', 'ordinary needle');
+    put('tests/main.test.ts', 'ordinary needle');
+    for (const p of names) await expect(readProjectFile(root, { path: p })).rejects.toThrow();
+    expect((await listProjectFiles(root, {})).files).toEqual([
+      'electron/engine.ts',
+      'src/view.tsx',
+      'tests/main.test.ts',
+    ]);
+    expect((await searchProject(root, { query: 'NEEDLE' })).matches.map((m) => m.path)).toEqual([
+      'electron/engine.ts',
+      'src/view.tsx',
+      'tests/main.test.ts',
+    ]);
+  });
+  it('refuses binary, invalid UTF-8 and special files before returning content', async () => {
+    put('image.png', 'ordinary');
+    put('unnamed', Buffer.from([97, 0, 98]));
+    put('control.txt', Buffer.alloc(60, 1));
+    put('invalid.txt', Buffer.from([0xff]));
+    for (const p of ['image.png', 'unnamed', 'control.txt', 'invalid.txt'])
+      await expect(readProjectFile(root, { path: p })).rejects.toThrow();
+    expect((await searchProject(root, { query: 'ordinary' })).count).toBe(0);
+  });
+  it('redacts complete source lines before clipping or searching; does not use raw matches as a secret oracle', async () => {
+    put('note.txt', 'password = ' + synthetic + '\nsecond\n');
+    expect((await readProjectFile(root, { path: 'note.txt' })).content).toBe('password = [REDACTED]\nsecond');
+    expect((await searchProject(root, { query: 'password' })).matches[0]).toEqual({
+      path: 'note.txt',
+      line: 1,
+      text: 'password = [REDACTED]',
+    });
+    const hidden = await searchProject(root, { query: synthetic });
+    expect(hidden.count).toBe(0);
+    expect(hidden.query).toBe('[REDACTED]');
+  });
+  it('redacts physical multiline records without mangling source regex and API routes', async () => {
+    const rel = 'electron/drive-sync.ts';
+    put(
+      rel,
+      [
+        "const route = '/mcp/duet';",
+        "const other = ['/api/status','/v1/claude_code/routines'];",
+        'const example = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----/;',
+        'const markup = /<system-reminder\\b[^>]*>[\\s\\S]*?<\\/system-reminder\\s*>/;',
+        '-----BEGIN PRIVATE KEY-----',
+        'synthetic-key-block',
+        '-----END PRIVATE KEY-----',
+        '<system-reminder>',
+        'public narrative text',
+        '</system-reminder>',
+        'const label = 42;',
+        'const exampleIsPublic = true;',
+        'const horizon = true;',
+      ].join('\r\n')
+    );
+    const read = await readProjectFile(root, { path: rel });
+    expect(read).toMatchObject({ start_line: 1, end_line: 13, lines_returned: 13, truncated: false });
+    for (const term of [
+      '/mcp/duet',
+      '/api/status',
+      '/v1/claude_code/routines',
+      'const example =',
+      'const markup =',
+      '[REDACTED PRIVATE KEY]',
+      'public narrative text',
+      'const horizon',
+    ])
+      expect(read.content).toContain(term);
+    for (const term of ['synthetic-key-block']) {
+      expect(read.content).not.toContain(term);
+      expect((await searchProject(root, { query: term })).count).toBe(0);
+    }
+    expect((await readProjectFile(root, { path: rel, start_line: 6, max_lines: 1 })).content).toBe('');
+    expect((await searchProject(root, { query: '/mcp/duet' })).matches[0].line).toBe(1);
+    expect((await searchProject(root, { query: 'const horizon' })).matches[0].line).toBe(13);
+    put('location.txt', 'work ' + dir + '/example.txt');
+    expect(
+      (await readProjectFile(root, { path: 'location.txt' }, withPrivatePaths(redactSecrets, [dir]), undefined, withPrivatePaths(s=>s,[dir]))).content
+    ).toBe('work [LOCAL PATH]/example.txt');
+  });
+  it('shares common public source dotfiles and .github workflows, but not instruction or auth files', async () => {
+    for (const name of ['.gitignore', '.editorconfig', '.prettierrc.json', '.github/workflows/ci.yml'])
+      put(name, 'ordinary config\n');
+    for (const name of [
+      '.unknown.txt',
+      '.npmrc',
+      '.env.example',
+      '.github/.env',
+      'AGENTS.md',
+      'CLAUDE.md',
+      'MEMORY.md',
+      '.docker/config.json',
+    ])
+      put(name, 'ordinary private');
+    expect((await listProjectFiles(root, {})).files).toEqual([
+      '.editorconfig',
+      '.github/workflows/ci.yml',
+      '.gitignore',
+      '.prettierrc.json',
+    ]);
+    await expect(readProjectFile(root,{path:'.github/workflows/ci.yml'})).rejects.toThrow('File type is not shared.');
+    expect((await readProjectFile(root,{path:'.prettierrc.json'})).content).toBe('ordinary config');
+    expect((await searchProject(root,{query:'ordinary',glob:'**/*.yml'})).matches).toEqual([]);
+  });
+  it('paginates LF/CRLF with exact line numbers; returns no invented final line', async () => {
+    put('note.txt', Array.from({ length: 2002 }, (_, i) => 'line ' + (i + 1)).join('\r\n') + '\r\n');
+    expect(await readProjectFile(root, { path: 'note.txt', max_lines: 3000 })).toMatchObject({
+      lines_returned: 2000,
+      truncated: true,
+      truncation_reason: 'max_lines',
+    });
+    expect(await readProjectFile(root, { path: 'note.txt', start_line: 2002 })).toMatchObject({
+      content: 'line 2002',
+      end_line: 2002,
+      lines_returned: 1,
+      truncated: false,
+    });
+    expect(await readProjectFile(root, { path: 'note.txt', start_line: 2003 })).toMatchObject({
+      content: '',
+      lines_returned: 0,
+      end_line: 2002,
+      truncated: false,
+    });
+  });
+  it('enforces the UTF-8 byte limit without a split marker or broken codepoint', async () => {
+    put('big.txt', '界'.repeat(75_000));
+    const got = await readProjectFile(root, { path: 'big.txt' });
+    expect(got.truncation_reason).toBe('max_bytes');
+    expect(Buffer.byteLength(got.content)).toBeLessThanOrEqual(204800);
+    expect(got.content).not.toContain('\ufffd');
+    expect(clipBytes('safe [REDACTED]', 10)).toBe('safe ');
+  });
+  it('honors the scan limit without reading beyond it', async () => {
+    const fd = fs.openSync(path.join(dir, 'large.txt'), 'w');
+    try {
+      const line = Buffer.alloc(64 * 1024, 65);
+      line[line.length - 1] = 10;
+      for (let i = 0; i < 161; i++) fs.writeSync(fd, line);
+    } finally {
+      fs.closeSync(fd);
+    }
+    expect(await readProjectFile(root, { path: 'large.txt', start_line: 159 })).toMatchObject({
+      lines_returned: 2,
+      truncated: true,
+      truncation_reason: 'scan_limit',
+    });
+  });
+  it('supports bounded globstar, braces, ?, basename, scoped paths, and excludes generated trees', async () => {
+    for (const p of ['x.ts', 'src/a.ts', 'src/sub/b.js', 'src/sub/b.txt', 'node_modules/x.ts'])
+      put(p, 'ordinary');
+    expect((await listProjectFiles(root, { glob: '**/*.{ts,js}' })).files).toEqual([
+      'src/a.ts',
+      'src/sub/b.js',
+      'x.ts',
+    ]);
+    expect((await listProjectFiles(root, { path: 'src', glob: '?.ts' })).files).toEqual(['src/a.ts']);
+    expect(() => globFilter('{a,b,c,d,e}{a,b,c,d,e}')).toThrow();
+    expect(await listProjectFiles(root, { max_results: 2 })).toMatchObject({ count: 2, truncated: true });
+  });
+  it('searches literally (no regex VM), caps matches/lines and skips oversized files', async () => {
+    put('a.txt', 'one X.y\nTWO x.y\n' + 'q'.repeat(999) + 'x.y');
+    put('large.txt', 'z'.repeat(2 * 1024 * 1024 + 1));
+    expect(await searchProject(root, { query: 'x.y', max_results: 2 })).toMatchObject({
+      count: 2,
+      files_searched: 1,
+      truncated: true,
+    });
+    const caseExact = await searchProject(root, { query: 'x.y', case_sensitive: true });
+    expect(caseExact.count).toBe(2);
+    expect(caseExact.matches[1].text.length).toBeLessThanOrEqual(400);
+    await expect(searchProject(root, { query: 'ordinary', regex: true })).rejects.toThrow(
+      'Regex is disabled'
+    );
+  });
+});
+
+describe('read-only Git checks', () => {
+  it.each([
+    'install',
+    'npm install',
+    'ci',
+    'start',
+    'dev',
+    'git push',
+    'git commit',
+    'git reset',
+    'unknown',
+    '__proto__',
+    'toString',
+  ])('rejects a non-allowlisted name %s', async (check) => {
+    expect(await new ProjectCheckRunner().run(root, { check })).toMatchObject({
+      ok: false,
+      check: 'unknown',
+      exit_code: null,
+    });
+  });
+  it.each(['typecheck', 'test', 'build'])('never executes a project-controlled %s script', async (check) => {
+    put(
+      'package.json',
+      JSON.stringify({ scripts: { [check]: 'echo fixture', ['pre' + check]: 'echo setup' } })
+    );
+    expect(await new ProjectCheckRunner().run(root, { check })).toMatchObject({
+      ok: false,
+      exit_code: null,
+      error: expect.stringContaining('approved local run'),
+    });
+  });
+  it('verifies status/log/diff and merge-base with ordinary tracked/untracked changes; source index is unchanged', async () => {
+    setupGit();
+    put('note.txt', 'ordinary line\nupdated\n');
+    put('new.txt', 'new\n');
+    put('.env', 'not for sharing');
+    const idx = path.join(dir, '.git', 'index'),
+      before = fs.readFileSync(idx),
+      run = (check: string, base?: string) => new ProjectCheckRunner().run(root, { check, base });
+    const status = await run('git status'),
+      log = await run('git_log'),
+      diff = await run('git_diff_stat', 'main');
+    expect(status).toMatchObject({ ok: true, check: 'git_status', exit_code: 0 });
+    expect(status.output).toContain(' M note.txt');
+    expect(status.output).toContain('?? new.txt');
+    expect(status.output).not.toContain('.env');
+    expect(log).toMatchObject({ ok: true });
+    expect(log.output).toContain('fixture [REDACTED]');
+    expect(log.output).not.toContain(synthetic);
+    expect(diff).toMatchObject({ ok: true, base_ref: 'main', merge_base: git(dir, 'rev-parse', 'HEAD') });
+    expect(diff.output).toContain('note.txt | +1 -1');
+    expect(await run('git_diff_stat')).toMatchObject({ ok: true, base_ref: 'main' });
+    expect(fs.readFileSync(idx)).toEqual(before);
+    expect(await run('git_diff_stat', '--not-a-ref')).toMatchObject({ ok: false, exit_code: null });
+    expect(await run('git_diff_stat', 'absent-ref')).toMatchObject({ ok: false });
+  });
+  it('uses untracked names but not their data in status, and does not enumerate them for diff', async () => {
+    setupGit();
+    put('note.txt', 'new text\n');
+    put('untouched.bin', '');
+    fs.truncateSync(path.join(dir, 'untouched.bin'), 64 * 1024 * 1024 + 1);
+    put('.gitignore', 'ignored.dat\n');
+    put('ignored.dat', '');
+    fs.truncateSync(path.join(dir, 'ignored.dat'), 64 * 1024 * 1024 + 1);
+    const status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+    expect(status).toMatchObject({ ok: true, output: expect.stringContaining('?? untouched.bin') });
+    expect(status.output).not.toContain('ignored.dat');
+    const diff = await new ProjectCheckRunner().run(root, { check: 'git_diff_stat', base: 'main' });
+    expect(diff).toMatchObject({ ok: true, output: expect.stringContaining('note.txt') });
+    expect(diff.output).not.toContain('untouched.bin');
+  });
+  it('refuses absent or undeclared npm scripts without printing the manifest definition', async () => {
+    const r = new ProjectCheckRunner();
+    expect(await r.run(root, { check: 'test' })).toMatchObject({
+      ok: false,
+      exit_code: null,
+      error: expect.stringContaining('manifest'),
+    });
+    put('package.json', JSON.stringify({ scripts: { build: 'echo fixture' } }));
+    expect(await r.run(root, { check: 'test' })).toMatchObject({
+      ok: false,
+      exit_code: null,
+      error: expect.stringContaining('not declared'),
+    });
+    const preflight = await r.run(root, { check: 'build' });
+    expect(preflight).toMatchObject({
+      ok: false,
+      exit_code: null,
+      requires_local_approval: true,
+      output: '',
+    });
+    expect(JSON.stringify(preflight)).not.toContain('echo fixture');
+  });
+  it('accepts a standard linked worktree only when both roots were explicitly shared', async () => {
+    setupGit();
+    const wt = path.join(temp, 'worktree');
+    git(dir, 'worktree', 'add', '-b', 'topic', wt);
+    const selected = { dir: wt, label: rootLabel(wt), approved: [wt] };
+    expect(await new ProjectCheckRunner().run(selected, { check: 'git_log' })).toMatchObject({ ok: false });
+    expect(
+      await new ProjectCheckRunner().run({ ...selected, approved: [wt, dir], approvedRefs: [root] }, { check: 'git_status' })
+    ).toMatchObject({ ok: true, output: expect.stringContaining('topic') });
+  });
+  it('uses one job per project, permits another approved project and releases the lock', async () => {
+    setupGit();
+    const other = path.join(temp, 'other');
+    fs.mkdirSync(other);
+    setupGit(other);
+    const r = new ProjectCheckRunner();
+    const first = r.run(root, { check: 'git_status' }),
+      overlap = await r.run(root, { check: 'git_log' });
+    const second = r.run({ dir: other, label: rootLabel(other), approved: [other] }, { check: 'git_status' });
+    expect(overlap).toMatchObject({ ok: false, busy: true });
+    expect((await first).ok).toBe(true);
+    expect((await second).ok).toBe(true);
+    expect((await r.run(root, { check: 'git_log' })).ok).toBe(true);
+  });
+  it('times out without project code, cancels in-flight jobs, and never returns a success on cancellation', async () => {
+    setupGit();
+    const runner = new ProjectCheckRunner({ timeoutMs: 1 });
+    for (let i = 0; i < 10; i++) put('a' + i + '.txt', 'ordinary');
+    for (let i = 0; i < 2; i++)
+      expect(await runner.run(root, { check: 'git_status' })).toMatchObject({ ok: false, timed_out: true });
+    const normal = new ProjectCheckRunner();
+    const pending = normal.run(root, { check: 'git_log' });
+    normal.cancelAll();
+    expect(await pending).toMatchObject({ ok: false, error: 'Check cancelled.' });
+    expect((await normal.run(root, { check: 'git_log' })).ok).toBe(true);
+  });
+  it('terminates an actual spawned system Git on deadline, then releases its project lock', async () => {
+    setupGit();
+    let expire = () => {},
+      pid = 0;
+    const r = new ProjectCheckRunner({
+      armTimeout(cb) {
+        expire = cb;
+        return () => {};
+      },
+      onGitSpawn(id) {
+        pid = id;
+        expire();
+      },
+    });
+    const result = await r.run(root, { check: 'git_status' });
+    expect(pid).toBeGreaterThan(0);
+    expect(result).toMatchObject({ ok: false, timed_out: true });
+    // close was awaited, not just kill() requested.
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect((await r.run(root, { check: 'git_log' })).busy).toBeUndefined();
+  });
+  it.runIf(process.platform === 'win32')(
+    'runs Git checks when %TEMP% is spelled with 8.3 names, but never through a junction',
+    async (t) => {
+      setupGit();
+      const long = path.join(temp, 'AccLongNameTempDirectory'),
+        junction = path.join(temp, 'temp-junction');
+      fs.mkdirSync(long);
+      const short = execFileSync('cmd.exe', ['/d', '/s', '/c', `"for %I in ("${long}") do @echo %~sI"`], {
+        encoding: 'utf8',
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+      }).trim();
+      if (short.toLowerCase() === long.toLowerCase()) t.skip(); // 8.3 names disabled on this volume
+      fs.symlinkSync(long, junction, 'junction');
+      const withTemp = async (tempDir: string) => {
+        vi.stubEnv('TEMP', tempDir);
+        vi.stubEnv('TMP', tempDir);
+        try {
+          expect(os.tmpdir()).toBe(tempDir);
+          return await new ProjectCheckRunner().run(root, { check: 'git_status' });
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      };
+      expect(await withTemp(short)).toMatchObject({ ok: true, check: 'git_status', exit_code: 0 });
+      // The scratch view lives in the private per-user directory, not in %TEMP%: a junctioned
+      // %TEMP% neither blocks the check nor receives anything.
+      expect(await withTemp(junction)).toMatchObject({ ok: true, check: 'git_status', exit_code: 0 });
+      expect(fs.readdirSync(long)).toEqual([]);
+      // The expanded spelling still counts for root approval: no directory containing %TEMP%.
+      const approvesLong = { projectPath: long, approvedRoots: [storedGrant(long)], missions: [] };
+      fs.mkdirSync(path.join(long, 'tmp'));
+      vi.stubEnv('TEMP', path.join(short, 'tmp'));
+      vi.stubEnv('TMP', path.join(short, 'tmp'));
+      try {
+        await expect(resolveAllowedProjectRoot(approvesLong, {})).rejects.toThrow('approved');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect((await resolveAllowedProjectRoot(approvesLong, {})).dir).toBe(long);
+    }
+  );
+  it('caps output while streaming, drops old complete records and preserves the tail', async () => {
+    setupGit();
+    for (let i = 0; i < 25; i++) put('note-' + String(i).padStart(2, '0') + '.txt', 'x');
+    const r = await new ProjectCheckRunner({ tailBytes: 65 }).run(root, { check: 'git_status' });
+    expect(r.ok).toBe(true);
+    expect(r.truncated).toBe(true);
+    expect(r.output).not.toContain('note-00');
+    expect(r.output).toContain('note-24');
+    expect(Buffer.byteLength(r.output)).toBeLessThanOrEqual(65);
+    const t = new RecordTail(24);
+    t.add('old');
+    t.add('a'.repeat(40));
+    t.add('[REDACTED]');
+    expect(t.output).toBe('[REDACTED]');
+  });
+});
+
+describe('security hardening from the PR #4 review', () => {
+  const win = process.platform === 'win32';
+  const system32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  const linkType = win ? 'junction' : 'dir';
+  // Independent Windows oracle: ask for rules with full identities through the managed API,
+  // not the production raw ACE reader or a localized SDDL shorthand.
+  const aclOf = (p: string) => {
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      '$acl=[IO.Directory]::GetAccessControl($env:ACC_ACL_PATH)',
+      '[Console]::WriteLine([int]($acl.AreAccessRulesProtected))',
+      'foreach ($r in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {',
+      "  [Console]::WriteLine(('{0}|{1}|{2}|{3}' -f $r.IdentityReference.Value,$r.AccessControlType,[int]$r.FileSystemRights,[int]$r.InheritanceFlags))",
+      '}',
+    ].join('\n');
+    const env = {...process.env, ACC_ACL_PATH:p} as NodeJS.ProcessEnv;
+    delete env.PSModulePath;
+    const [protectedBit,...rules] = execFileSync(path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],
+      {env,encoding:'utf8',windowsHide:true}).trim().split(/\r?\n/);
+    return {protected:protectedBit==='1',rules:rules.map(row => {
+      const [sid,action,mask,flags]=row.split('|');
+      return {sid,allow:action==='Allow',mask:Number(mask),flags:Number(flags)};
+    })};
+  };
+  const expectWindowsRules = (acl: ReturnType<typeof aclOf>, user: string) => {
+    expect(acl.protected).toBe(true);
+    expect(acl.rules.length).toBeGreaterThan(0);
+    expect(acl.rules.every(r => r.sid === user)).toBe(true);
+    expect(acl.rules.some(r => r.allow && r.mask === 0x1f01ff && r.flags === 3)).toBe(true);
+  };
+  // Owner SID of a folder (the owner may always rewrite its DACL, whatever the DACL says). Plain
+  // .NET, no module autoload: CI runners may hand Windows PowerShell a PowerShell 7 PSModulePath.
+  const ownerOf = (p: string) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, ACC_ACL_PATH: p };
+    delete env.PSModulePath;
+    return execFileSync(
+      path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[System.IO.Directory]::GetAccessControl($env:ACC_ACL_PATH, [System.Security.AccessControl.AccessControlSections]::Owner).GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
+      ],
+      { encoding: 'utf8', windowsHide: true, env }
+    ).trim();
+  };
+  const within =(parent: string, child: string) => {
+    const r = path.relative(parent, child);
+    return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+  };
+  const missions = (approved: string, twin: string) => ({
+    projectPath: approved,
+    approvedRoots: [storedGrant(approved)],
+    missions: [
+      { id: 'm1', projectPath: approved, workspaceMode: 'direct' },
+      { id: 'm2', projectPath: twin, workspaceMode: 'direct' },
+    ],
+  });
+  async function expectOnlyApproved(approved: string, twin: string) {
+    fs.writeFileSync(path.join(approved, 'note.txt'), 'approved\n');
+    fs.writeFileSync(path.join(twin, 'note.txt'), 'twin-only-data\n');
+    const c = missions(approved, twin);
+    const ok = await resolveAllowedProjectRoot(c, { mission_id: 'm1' });
+    expect(ok.dir).toBe(approved);
+    expect((await readProjectFile(ok, { path: 'note.txt' })).content).toBe('approved');
+    // A remote-created mission on the twin, or the twin as the desktop project, is not the grant.
+    await expect(resolveAllowedProjectRoot(c, { mission_id: 'm2' })).rejects.toThrow('approved');
+    await expect(
+      resolveAllowedProjectRoot({ ...c, projectPath: twin, missions: [] }, {})
+    ).rejects.toThrow('approved');
+    const byPath = await resolveAllowedProjectRoot(c, { project_path: twin }).catch(() => undefined);
+    expect(byPath?.dir).not.toBe(twin);
+  }
+
+  it('1: grants a folder by real identity, never a twin whose name differs only by letter case', async (t) => {
+    // NTFS keeps "key" and "\u212Aey" (KELVIN SIGN) apart, yet JavaScript lowercases both to "key";
+    // elsewhere letter case alone distinguishes "Proj" and "proj".
+    const approved = path.join(temp, win ? 'key' : 'Proj'),
+      twin = path.join(temp, win ? '\u212Aey' : 'proj');
+    fs.mkdirSync(approved);
+    try {
+      fs.mkdirSync(twin);
+    } catch {
+      t.skip(); // a case-insensitive non-Windows volume cannot hold the twin
+    }
+    if (fs.statSync(twin, { bigint: true }).ino === fs.statSync(approved, { bigint: true }).ino) t.skip();
+    if (win) expect(key(twin)).toBe(key(approved)); // the collision the identity check must catch
+    await expectOnlyApproved(approved, twin);
+  });
+  it.runIf(process.platform === 'win32')(
+    '1: keeps "Proj" and "proj" apart in a case-sensitive Windows folder',
+    async (t) => {
+      const cs = path.join(temp, 'case-sensitive');
+      fs.mkdirSync(cs);
+      try {
+        execFileSync(path.join(system32, 'fsutil.exe'), ['file', 'setCaseSensitiveInfo', cs, 'enable'], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+      } catch {
+        t.skip(); // needs administrator rights on this host
+      }
+      fs.mkdirSync(path.join(cs, 'Proj'));
+      fs.mkdirSync(path.join(cs, 'proj'));
+      await expectOnlyApproved(path.join(cs, 'Proj'), path.join(cs, 'proj'));
+    }
+  );
+  it.runIf(process.platform === 'win32')(
+    '1: an inherited mission worktree must be the managed folder itself, not its case twin',
+    async () => {
+      setupGit();
+      const home = path.join(temp, 'key'),
+        twinHome = path.join(temp, '\u212Aey');
+      fs.mkdirSync(home);
+      fs.mkdirSync(twinHome);
+      const id = 'm_b123456789ab',
+        { managed, branch } = missionWorktreeLocation(dir, id, home);
+      const twin = path.join(twinHome, path.relative(home, managed));
+      expect(key(twin)).toBe(key(managed));
+      fs.mkdirSync(path.dirname(twin), { recursive: true });
+      git(dir, 'worktree', 'add', '-b', branch, twin); // a real, reciprocal worktree of the repo
+      const mission = { id, projectPath: dir, worktreePath: twin, worktreeBranch: branch, workspaceMode: 'worktree' };
+      const c = { ...ctx(), homeDir: home, missions: [mission] };
+      const chosen = await resolveAllowedProjectRoot(c, { mission_id: id }).catch(() => undefined);
+      expect(chosen?.dir).not.toBe(twin);
+      expect(chosen?.dir ?? dir).toBe(dir); // falls back to the approved parent only
+    }
+  );
+  it.runIf(process.platform === 'win32')('1: normalizes Windows path keys before comparing', () => {
+    expect(key('E:/Proj/./src/')).toBe(key('e:\\PROJ\\src'));
+    expect(key('E:\\caf\u00e9')).toBe(key('E:\\cafe\u0301'));
+    expect(key('E:\\')).toBe('e:\\');
+  });
+
+  it('2: reads the kernel mount table and refuses a path that crosses a mount point below the root', () => {
+    const info = [
+      '22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw',
+      '40 22 8:1 /home/u/.ssh /srv/proj/keys rw,relatime shared:1 - ext4 /dev/sda1 rw',
+      '41 22 0:5 / /srv/proj/with\\040space rw - tmpfs tmpfs rw',
+    ].join('\n');
+    expect(parseMountPoints(info)).toEqual(['/', '/srv/proj/keys', '/srv/proj/with space']);
+    const points = [path.dirname(dir), path.join(dir, 'keys'), path.join(dir, 'with space')];
+    expect(mountBetween(dir, path.join(dir, 'keys', 'id_rsa'), points)).toBe(true);
+    expect(mountBetween(dir, path.join(dir, 'with space', 'a.txt'), points)).toBe(true);
+    expect(mountBetween(dir, path.join(dir, 'src', 'a.ts'), points)).toBe(false);
+    expect(mountBetween(path.join(dir, 'keys'), path.join(dir, 'keys', 'x'), points)).toBe(false);
+  });
+  it('2: never reads, lists, searches or reports Git status through a bind-mounted folder or file', async () => {
+    setupGit();
+    put('mnt/inner.txt', 'mounted needle\n');
+    put('bound.txt', 'bound needle\n');
+    put('plain.txt', 'plain needle\n');
+    // The root itself may sit inside a mount; only mount points below it are refused.
+    setMountPointsForTests([path.join(dir, 'mnt'), path.join(dir, 'bound.txt'), path.dirname(dir)]);
+    try {
+      for (const p of ['mnt/inner.txt', 'bound.txt'])
+        await expect(readProjectFile(root, { path: p })).rejects.toThrow('Path is not available for sharing.');
+      expect((await readProjectFile(root, { path: 'plain.txt' })).content).toBe('plain needle');
+      expect((await listProjectFiles(root, {})).files).toEqual(['note.txt', 'plain.txt']);
+      expect((await searchProject(root, { query: 'needle' })).matches.map((m) => m.path)).toEqual([
+        'plain.txt',
+      ]);
+      const status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+      expect(status).toMatchObject({ ok: true });
+      expect(status.output).toContain('?? plain.txt');
+      expect(status.output).not.toMatch(/mnt|bound/);
+    } finally {
+      setMountPointsForTests(undefined);
+    }
+  });
+  it('2: refuses a folder below the root that is on another device', async () => {
+    put('other-device/inner.txt', 'ordinary needle\n');
+    put('plain.txt', 'ordinary needle\n');
+    const target = path.join(dir, 'other-device'),
+      lstat = fsp.lstat.bind(fsp);
+    const spy = vi.spyOn(fsp, 'lstat').mockImplementation((async (p: fs.PathLike, o?: fs.StatOptions) => {
+      const s = await lstat(p, o as never);
+      if (path.resolve(String(p)) !== target) return s;
+      const dev = typeof s.dev === 'bigint' ? s.dev + 1n : s.dev + 1;
+      return Object.assign(Object.create(Object.getPrototypeOf(s)), s, { dev });
+    }) as never);
+    try {
+      await expect(readProjectFile(root, { path: 'other-device/inner.txt' })).rejects.toThrow(
+        'Path is not available for sharing.'
+      );
+      expect((await listProjectFiles(root, {})).files).toEqual(['plain.txt']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('does not open linked worktree pointers across a mount boundary', async () => {
+    setupGit();
+    const home = path.join(temp, 'home');
+    const id = 'm_0123456789ab';
+    const { managed, branch } = missionWorktreeLocation(dir, id, home);
+    fs.mkdirSync(path.dirname(managed), { recursive: true });
+    git(dir, 'worktree', 'add', '-b', branch, managed);
+    const own = path.join(managed, '.git');
+    const admin = fs.readFileSync(own, 'utf8').trim().slice('gitdir: '.length);
+    const mission = { id, projectPath: dir, worktreePath: managed, worktreeBranch: branch, workspaceMode: 'worktree' };
+    const context = { ...ctx(), homeDir: home, missions: [mission] };
+    const args = { mission_id: id, project_path: rootLabel(managed) };
+    const worktree = await resolveAllowedProjectRoot(context, args);
+    for (const [mount, pointer] of [
+      [own, own],
+      [path.join(dir, '.git'), path.join(admin, 'gitdir')],
+      [path.dirname(admin), path.join(admin, 'gitdir')],
+      [path.join(admin, 'commondir'), path.join(admin, 'commondir')],
+      [path.join(admin, 'HEAD'), path.join(admin, 'HEAD')],
+    ]) {
+      const open = vi.spyOn(fsp, 'open');
+      setMountPointsForTests([path.normalize(mount)]);
+      try {
+        await expect(resolveAllowedProjectRoot(context, args)).rejects.toThrow('not approved');
+        if (pointer !== path.join(admin, 'HEAD')) {
+          expect(await new ProjectCheckRunner().run(worktree, { check: 'git_log' })).toMatchObject({ ok: false, output: '' });
+        }
+        expect(open.mock.calls.map(([p]) => path.resolve(String(p)))).not.toContain(path.normalize(pointer));
+      } finally {
+        setMountPointsForTests(undefined);
+        open.mockRestore();
+      }
+    }
+  });
+
+  it('3: builds the Git view in a per-user, owner-only directory, never in the shared %TEMP%', async () => {
+    setupGit();
+    const seen: Array<{ dir: string; acl?: ReturnType<typeof aclOf>; owner?: string; mode?: number }> = [];
+    const result = await new ProjectCheckRunner({
+      onScratch(d) {
+        seen.push(win ? { dir: d, acl: aclOf(d), owner: ownerOf(d) } : { dir: d, mode: fs.statSync(d).mode & 0o777 });
+      },
+    }).run(root, { check: 'git_status' });
+    expect(result, String(result.error)).toMatchObject({ ok: true });
+    expect(seen).toHaveLength(1);
+    const base = fs.realpathSync.native(scratchBaseSpelling());
+    expect(path.dirname(seen[0].dir)).toBe(base);
+    expect(within(fs.realpathSync.native(os.tmpdir()), seen[0].dir)).toBe(false);
+    expect(fs.existsSync(seen[0].dir)).toBe(false); // removed after the run
+    if (win) {
+      const user = await currentUserSid();
+      // Protected (nothing inherited from a shared parent), only this account, inherited below.
+      expectWindowsRules(aclOf(base), user);
+      expect(ownerOf(base)).toBe(user);
+      expect(seen[0].owner).toBe(user);
+      expectWindowsRules(seen[0].acl!, user);
+    } else {
+      expect(fs.statSync(base).mode & 0o777).toBe(0o700);
+      expect(seen[0].mode).toBe(0o700);
+    }
+  });
+  it('3: tightens a loosely shared scratch base and refuses one inside a shared root', async () => {
+    setupGit();
+    const local = path.join(temp, 'per-user');
+    fs.mkdirSync(local);
+    vi.stubEnv(win ? 'LOCALAPPDATA' : 'XDG_STATE_HOME', local);
+    try {
+      const base = scratchBaseSpelling();
+      expect(within(local, base)).toBe(true);
+      fs.mkdirSync(base, { recursive: true, mode: 0o755 });
+      if (win)
+        execFileSync(path.join(system32, 'icacls.exe'), [base, '/grant', '*S-1-1-0:(OI)(CI)R', '/q'], {
+          windowsHide: true,
+        });
+      else fs.chmodSync(base, 0o755);
+      const tightened = await new ProjectCheckRunner().run(root, { check: 'git_log' });
+      expect(tightened, String(tightened.error)).toMatchObject({ ok: true });
+      if (win) {
+        expectWindowsRules(aclOf(base), await currentUserSid());
+        expect(ownerOf(base)).toBe(await currentUserSid());
+      } else expect(fs.statSync(base).mode & 0o777).toBe(0o700);
+      const shares = { ...root, approved: [...root.approved, local] };
+      expect(await new ProjectCheckRunner().run(shares, { check: 'git_log' })).toMatchObject({
+        ok: false,
+        error: 'Project contains the temporary directory.',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+  it.runIf(process.platform === 'win32')(
+    '3: refuses a shared root that is another spelling (8.3 alias) of the scratch directory',
+    async (t) => {
+      setupGit();
+      const local = path.join(temp, 'PerUserLongNameDirectory');
+      fs.mkdirSync(local);
+      const short = execFileSync('cmd.exe', ['/d', '/s', '/c', `"for %I in ("${local}") do @echo %~sI"`], {
+        encoding: 'utf8',
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+      }).trim();
+      if (short.toLowerCase() === local.toLowerCase()) t.skip(); // 8.3 names disabled on this volume
+      vi.stubEnv('LOCALAPPDATA', local);
+      try {
+        // Lexically different, physically the same folder that holds the scratch view.
+        const aliased = { ...root, approved: [...root.approved, short] };
+        expect(await new ProjectCheckRunner().run(aliased, { check: 'git_log' })).toMatchObject({
+          ok: false,
+          error: 'Project contains the temporary directory.',
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+  );
+
+  it('retains metadata masking for paths, Git arguments and audit records', () => {
+    expect(redactAssignments('a == b; f = x => y; std::string; token === t')).toBe('a == b; f = x => y; std::string; token === t');
+    expect(redactAssignments('auth=fixture-a, pwd = "a b" ; "credentials":["k","v"] end')).toBe(
+      'auth=[REDACTED], pwd = [REDACTED] ; "credentials":[REDACTED] end');
+    expect(redactUriCredentials('redis://:fixture-a@cache:6379 git+https://u:fixture-a@host/x')).toBe(
+      'redis://[REDACTED]@cache:6379 git+https://[REDACTED]@host/x');
+  });
+  it('4: redacts credentials in Git log commit subjects and in Git status lines', async () => {
+    setupGit();
+    put('note.txt', 'changed\n');
+    git(dir, 'commit', '-q', '-am', 'rotate credentials=Pa55-subject pwd: Pa55-pwd via postgres://svc:Pa55-url@db');
+    put('pwd=Pa55-name.txt', 'x');
+    put('untracked.txt', 'x');
+    const log = await new ProjectCheckRunner().run(root, { check: 'git_log' }),
+      status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+    expect(log, String(log.error)).toMatchObject({ ok: true });
+    expect(status, String(status.error)).toMatchObject({ ok: true });
+    for (const out of [log.output, status.output]) expect(out).not.toContain('Pa55');
+    expect(log.output).toContain('[OMITTED]');
+    expect(log.output).toContain('fixture [REDACTED]');
+    expect(status.output).not.toContain('pwd=');
+    expect(status.output).toContain('?? untracked.txt');
+  });
+  it('4: never shares a file whose name needs redaction (no glob, inclusion or read oracle)', async () => {
+    put('pwd=Pa55-name.txt', 'ordinary needle\n');
+    put('dir-token=Pa55-dir/inner.txt', 'ordinary needle\n');
+    put('plain.txt', 'ordinary needle\n');
+    for (const glob of [undefined, 'pwd=P*', 'pwd=Q*', '**/inner.txt']) {
+      const args = glob === undefined ? {} : { glob };
+      expect((await listProjectFiles(root, args)).files).toEqual(glob === undefined ? ['plain.txt'] : []);
+      expect((await searchProject(root, { ...args, query: 'needle' })).matches.map((m) => m.path)).toEqual(
+        glob === undefined ? ['plain.txt'] : []
+      );
+    }
+    await expect(readProjectFile(root, { path: 'pwd=Pa55-name.txt' })).rejects.toThrow('not available');
+    await expect(readProjectFile(root, { path: 'pwd=Wrong-guess.txt' })).rejects.toThrow('not available');
+  });
+  it('gives the same scoped list and search error for unavailable and missing directories', async () => {
+    put('pwd=sample-present/inner.txt', 'ordinary needle\n');
+    put('secrets/inner.txt', 'ordinary needle\n');
+    put('public/inside.txt', 'ordinary needle\n');
+    const lstat = vi.spyOn(fsp, 'lstat');
+    try {
+      for (const scope of ['pwd=sample-present', 'pwd=sample-absent', 'secrets', 'missing']) {
+        await expect(listProjectFiles(root, { path: scope })).rejects.toThrow('Path is not available for sharing.');
+        await expect(searchProject(root, { path: scope, query: 'needle' })).rejects.toThrow('Path is not available for sharing.');
+      }
+      expect(lstat.mock.calls.map(([p]) => path.resolve(String(p)))).not.toContain(path.join(dir, 'pwd=sample-present'));
+      expect((await listProjectFiles(root, { path: 'public' })).files).toEqual(['public/inside.txt']);
+      expect((await searchProject(root, { path: 'public', query: 'needle' })).count).toBe(1);
+    } finally {
+      lstat.mockRestore();
+    }
+  });
+  it('4: omits blob-like runs that would stall the shared redaction patterns', () => {
+    const started = Date.now();
+    expect(publicText('token'.repeat(20_000))).toBe('[OMITTED]');
+    expect(publicText('const id = "' + 'a'.repeat(1000) + '";')).toContain('a'.repeat(1000));
+    expect(hasLongRun('x'.repeat(1025))).toBe(true);
+    expect(hasLongRun(('x'.repeat(1000) + ' ').repeat(100))).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  describe('5: no swap between check and use', () => {
+    let outside: string,
+      parked: string,
+      sub: string,
+      swapped = false;
+    beforeEach(() => {
+      swapped = false;
+      outside = path.join(temp, 'outside');
+      parked = path.join(temp, 'parked');
+      sub = path.join(dir, 'sub');
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, 'outside-only-name.txt'), 'outside needle\n');
+      fs.writeFileSync(path.join(outside, 'note.txt'), 'outside data\n');
+      put('sub/inside.txt', 'inside needle\n');
+      put('sub/note.txt', 'inside data\n');
+    });
+    const swapIn = () => {
+      fs.renameSync(sub, parked);
+      fs.symlinkSync(outside, sub, linkType);
+      swapped = true;
+    };
+    const swapBack = () => {
+      if (!swapped) return;
+      fs.unlinkSync(sub);
+      fs.renameSync(parked, sub);
+      swapped = false;
+    };
+    // Runs `swap` once, right before the first fs.<method> call on `target`.
+    function before(method: 'open' | 'opendir', target: string, swap: 'in' | 'in-and-back') {
+      const real = (fsp[method] as (...a: unknown[]) => Promise<unknown>).bind(fsp);
+      let done = false;
+      return vi.spyOn(fsp, method).mockImplementation((async (...a: unknown[]) => {
+        if (done || path.resolve(String(a[0])) !== target) return real(...a);
+        done = true;
+        swapIn();
+        try {
+          return await real(...a);
+        } finally {
+          if (swap === 'in-and-back') swapBack();
+        }
+      }) as never);
+    }
+    it('refuses a folder swapped for a link right before its handle is opened', async () => {
+      setupGit();
+      let spy = before('open', sub, 'in');
+      try {
+        const status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+        expect(status).toMatchObject({ ok: false, output: '' });
+      } finally {
+        spy.mockRestore();
+        swapBack();
+      }
+      spy = before('open', sub, 'in');
+      try {
+        expect(JSON.stringify(await listProjectFiles(root, {}))).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+        swapBack();
+      }
+    });
+    it.runIf(win)('rechecks the directory identity before consuming a Windows listing', async () => {
+      const openDir = fsp.opendir.bind(fsp);
+      const read = vi.fn();
+      const open = vi.spyOn(fsp, 'opendir').mockImplementation(async (p, options) => {
+        if (path.resolve(String(p)) !== sub) return openDir(p, options);
+        swapIn();
+        const listing = await openDir(p, options);
+        const readEntry = listing.read.bind(listing);
+        vi.spyOn(listing, 'read').mockImplementation((() => {
+          read();
+          return readEntry();
+        }) as typeof listing.read);
+        return listing;
+      });
+      try {
+        await expect(readPinnedDir(root, 'sub', () => true)).rejects.toThrow('Links are not shared.');
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        open.mockRestore();
+        swapBack();
+      }
+    });
+    it('never reports outside names in Git status when the folder is swapped after its check', async () => {
+      setupGit();
+      let spy = before('opendir', sub, 'in');
+      try {
+        const status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+        expect(status).toMatchObject({ ok: true });
+        expect(status.output).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+        swapBack();
+      }
+      spy = before('opendir', sub, 'in');
+      try {
+        const listed = await listProjectFiles(root, {});
+        expect(JSON.stringify(listed)).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+        swapBack();
+      }
+    });
+    it('lists no outside names when the folder is swapped during the listing and swapped back', async () => {
+      setupGit();
+      let spy = before('opendir', sub, 'in-and-back');
+      try {
+        const status = await new ProjectCheckRunner().run(root, { check: 'git_status' });
+        expect(status).toMatchObject({ ok: true });
+        expect(status.output).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+      }
+      spy = before('opendir', sub, 'in-and-back');
+      try {
+        expect(JSON.stringify(await listProjectFiles(root, {}))).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+      }
+      spy = before('opendir', sub, 'in-and-back');
+      try {
+        expect(JSON.stringify(await searchProject(root, { query: 'needle' }))).not.toContain('outside');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+    it('reads only the very file that was checked', async () => {
+      const spy = before('open', path.join(sub, 'note.txt'), 'in-and-back');
+      try {
+        await expect(readProjectFile(root, { path: 'sub/note.txt' })).rejects.toThrow(
+          'Path is not available for sharing.'
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      expect((await readProjectFile(root, { path: 'sub/note.txt' })).content).toBe('inside data');
+    });
+    it('keeps the approved root pinned for the whole request', async () => {
+      setupGit();
+      fs.renameSync(dir, dir + '-old');
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'note.txt'), 'replacement\n');
+      await expect(readProjectFile(root, { path: 'note.txt' })).rejects.toThrow(
+        'Path is not available for sharing.'
+      );
+      await expect(listProjectFiles(root, {})).rejects.toThrow('Path changed during verification.');
+      expect(await new ProjectCheckRunner().run(root, { check: 'git_status' })).toMatchObject({ ok: false });
+    });
+  });
+});
+
+describe('authenticated Duet bridge, actual engine and synthetic local audit destinations', () => {
+  it('advertises 22 unique Duet tools and migrates only exact defaults from either parent', () => {
+    const withoutReadonly = (prompt: string) => prompt.split('\n')
+      .filter((l) => !READONLY_PROJECT_TOOLS.some((n) => l.startsWith('- \x60' + n + '\x60')))
+      .join('\n');
+    const beforeStandalone = DEFAULT_DUET_SYSTEM_PROMPT.split('\n')
+      .filter(l=>!l.startsWith('- Для отдельного задания OpenAI Dots')).join('\n');
+    const readonlyParent = beforeStandalone.split('\n')
+      .filter((l) => !l.startsWith('   - \x60get_pr_status('))
+      .map((l) => l.startsWith('   - \x60get_team_status()')
+        ? '   - \x60get_team_status()\x60 — проверить локальную команду' : l)
+      .join('\n');
+    const previous = [
+      [withoutReadonly(readonlyParent), 'b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590'],
+      [readonlyParent, 'bfca3069bda10a6341f72f85c606ed3f60cbf9270472d82f55e5212af61af3ea'],
+      [withoutReadonly(beforeStandalone), '23cff8f106f232ec33edd53019a8bb7b580858a40f5ad98666dbbcc51be50aaf'],
+      [beforeStandalone, 'a29552732e2c98c25a714df8d6accf3d5d568e01ada44e936d6b82983e2b1a33'],
+      [withoutReadonly(DEFAULT_DUET_SYSTEM_PROMPT), '02be94f85a144ec66f8cf75f7b0a24df573c9f9c84960e30a6fd87516a9fb141'],
+    ];
+    for (const [old, digest] of previous) {
+      expect(createHash('sha256').update(old.trim()).digest('hex')).toBe(digest);
+      expect(isLegacyDefaultPrompt('duet', old)).toBe(true);
+      expect(isLegacyDefaultPrompt('duet', old + '\ncustom')).toBe(false);
+    }
+    expect(LEGACY_DEFAULT_PROMPT_SHA256.duet).toContain(
+      '3c924851f168a08bf46a8290dced25e937ab8965d1e768cef936a415f74ff2fe'
+    );
+    expect(getCloudControlToolDefs('Duet')).toHaveLength(13);
+    const duetNames = new Set(getMcpToolsForAgent('duet').map(t => t.name));
+    expect(duetNames.size).toBe(22);
+    const dotsNames=new Set(getMcpToolsForAgent('dots').map(t=>t.name));
+    expect(dotsNames.size).toBe(21);
+    expect(dotsNames.has('get_pr_status')).toBe(false);
+    expect(dotsNames.has('claim_task')).toBe(false);
+    expect(duetNames.has('claim_task')).toBe(false);
+    expect(duetNames.has('get_pr_status')).toBe(true);
+    for (const name of READONLY_PROJECT_TOOLS) expect(duetNames.has(name)).toBe(true);
+  });
+  it('audits all paused and successful RPCs, input refusals and denied npm execution, without raw arguments or result content', async () => {
+    setupGit();
+    const app = path.join(temp, 'acc'),
+      drive = path.join(temp, 'synthetic-drive');
+    fs.mkdirSync(app);
+    const engine = new OrchestratorEngine(app, process.cwd(), {
+      onNotify() {},
+      onSnapshotChanged() {},
+      onStreamEvent() {},
+    });
+    const bridge = (engine as unknown as { dotsBridge: DotsBridgeServer }).dotsBridge;
+    try {
+      const cfg = engine.getSnapshot().settings;
+      engine.updateSettings({
+        projectPath: dir,
+        driveSync: { ...cfg.driveSync, enabled: true, rootPath: drive },
+        remoteControl: {
+          ...cfg.remoteControl,
+          readonlyProjectRoots: [dir],
+          paused: true,
+          wakeDuetOnEvents: false,
+        },
+      });
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ ok: true });
+      const m = engine.createMission({ projectPath: dir, workspaceMode: 'direct' });
+      const port = await bridge.startServer(0),
+        key = bridge.generateDuetApiKey();
+      const call = async (name: string, arguments_: Record<string, unknown>) => {
+        const res = await fetch('http://127.0.0.1:' + port + '/mcp/duet', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + key,
+            Connection: 'close',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name, arguments: { ...arguments_, mission_id: m.id } },
+          }),
+        });
+        expect(res.status).toBe(200);
+        return JSON.parse((await res.json()).result.content[0].text);
+      };
+      const a = [{ path: 'note.txt' }, {}, { query: 'ordinary' }, { check: 'git_log' }];
+      const outcomes: Record<string, unknown>[] = [];
+      for (const [i, n] of READONLY_PROJECT_TOOLS.entries()) {
+        const r = await call(n, a[i]);
+        expect(r).toMatchObject({ ok: false, paused: true });
+        outcomes.push(r);
+      }
+      engine.updateSettings({
+        remoteControl: { ...engine.getSnapshot().settings.remoteControl, paused: false },
+      });
+      for (const [i, n] of READONLY_PROJECT_TOOLS.entries()) {
+        const r = await call(n, a[i]);
+        expect(r).toMatchObject({ ok: true, project_path: root.label });
+        outcomes.push(r);
+      }
+      outcomes.push(
+        await call('read_project_file', { path: '.env' }),
+        await call('search_project', { query: synthetic }),
+        await call('run_project_check', { check: 'test' })
+      );
+      expect(outcomes.at(-1)?.ok).toBe(false);
+      const checks = engine as unknown as { projectChecks: ProjectCheckRunner };
+      for (let i = 0; i < 80; i++) put('p/' + i + '.txt', 'ordinary');
+      const held = checks.projectChecks.run(root, { check: 'git_status' });
+      const busy = await call('run_project_check', { check: 'git_log' });
+      expect(busy.busy).toBe(true);
+      outcomes.push(busy);
+      await held;
+      checks.projectChecks = new ProjectCheckRunner({ timeoutMs: 1 });
+      const expired = await call('run_project_check', { check: 'git_status' });
+      expect(expired.timed_out).toBe(true);
+      outcomes.push(expired);
+      const md = fs.readFileSync(
+        path.join(drive, 'remote-log', new Date().toISOString().slice(0, 7) + '.md'),
+        'utf8'
+      );
+      const file = fs.readFileSync(path.join(drive, 'logs', m.id, 'duet-audit.jsonl'), 'utf8'),
+        rows = file
+          .trim()
+          .split('\n')
+          .map((s) => JSON.parse(s));
+      expect(rows.length).toBe(outcomes.length);
+      rows.forEach((row, i) => {
+        expect(row).toMatchObject({
+          mission_id: m.id,
+          source: 'duet',
+          ok: outcomes[i].ok,
+          result_bytes: Buffer.byteLength(JSON.stringify(outcomes[i])),
+          duration_ms: expect.any(Number),
+        });
+        expect(md).toContain(row.tool);
+      });
+      expect(rows[5].args.mission_id).toBe(m.id);
+      expect(rows[6].args.query).toBe('ordinary');
+      expect(rows[9].args.query).toBe('[REDACTED]');
+      for (const t of [key, synthetic, dir, 'ordinary line', '.env']) {
+        expect(file).not.toContain(t);
+        expect(md).not.toContain(t);
+      }
+      engine.updateSettings({
+        remoteControl: { ...engine.getSnapshot().settings.remoteControl, readonlyProjectRoots: [] },
+      });
+      expect(await call('list_project_files', {})).toMatchObject({ ok: false });
+      // Simulate a missing writable sink using a plain file in place of its configured directory.
+      engine.updateSettings({
+        remoteControl: { ...engine.getSnapshot().settings.remoteControl, readonlyProjectRoots: [dir] },
+      });
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ ok: true });
+      const badLogs = path.join(temp, 'not-a-directory');
+      fs.writeFileSync(badLogs, 'unchanged');
+      engine.updateSettings({
+        driveSync: { ...engine.getSnapshot().settings.driveSync, agentLogsPath: badLogs },
+      });
+      const denied = await call('read_project_file', { path: 'note.txt' });
+      expect(denied).toMatchObject({ ok: false, audit_failed: true });
+      expect(denied.content).toBeUndefined();
+      const correction = JSON.parse(
+        fs
+          .readFileSync(path.join(app, 'readonly-audit', 'duet-audit.jsonl'), 'utf8')
+          .trim()
+          .split('\n')
+          .at(-1)!
+      );
+      expect(correction).toMatchObject({
+        outcome: 'audit_failed',
+        ok: false,
+        result_bytes: Buffer.byteLength(JSON.stringify(denied)),
+      });
+      expect(fs.readFileSync(badLogs, 'utf8')).toBe('unchanged');
+    } finally {
+      await engine.shutdown();
+    }
+  }, 20_000);
+  it('never appends through a linked audit directory', async () => {
+    const d = path.join(temp, 'audit'),
+      other = path.join(temp, 'other');
+    fs.mkdirSync(other);
+    fs.symlinkSync(other, d, process.platform === 'win32' ? 'junction' : 'dir');
+    await expect(appendLocalAudit(d, 'events.jsonl', 'ordinary')).rejects.toThrow();
+    expect(fs.readdirSync(other)).toEqual([]);
+  });
+});
+
+describe('PR 4 consent and disclosure regressions', () => {
+  it('yields between the first and last classified lines of a large source read and search',async()=>{
+    const path='sample.js', rows=['public_first=1',...Array(6000).fill('const entry = "public-row";'),'public_last=1'];
+    put(path,rows.join('\n'));
+    let beats=0, first=-1, last=-1;
+    let tick:NodeJS.Immediate;
+    const pulse=()=>{beats++;tick=setImmediate(pulse);};
+    const clean=(s:string)=>{if(s===rows[0])first=beats;if(s===rows.at(-1))last=beats;return s;};
+    pulse();
+    try {
+      expect((await readProjectFile(root,{path,start_line:rows.length,max_lines:1},clean,undefined,clean)).content).toBe(rows.at(-1));
+      expect(first).toBeGreaterThanOrEqual(0); expect(last).toBeGreaterThan(first);
+      first=last=-1;
+      expect((await searchProject(root,{glob:path,query:'public_last'},clean,undefined,clean)).count).toBe(1);
+      expect(first).toBeGreaterThanOrEqual(0); expect(last).toBeGreaterThan(first);
+    } finally {clearImmediate(tick!);}
+  });
+  it('delivers a masked JSON page and refuses TOML content via /mcp/duet', async () => {
+    put('catalog.json', '{\r\n "password": "fixture-private",\r\n "label":"visible-item"\r\n}');
+    put('catalog.toml', "api_key = '''fixture-private\nfixture-private\n'''\nlabel = 'visible-item'");
+    const engine = new OrchestratorEngine(path.join(temp, 'local'), process.cwd(),
+      {onNotify(){}, onSnapshotChanged(){}, onStreamEvent(){}});
+    const bridge = (engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+    try {
+      engine.updateSettings({projectPath:dir});
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
+      const port = await bridge.startServer(0), key = bridge.generateDuetApiKey();
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const res = await fetch('http://127.0.0.1:' + port + '/mcp/duet', {method:'POST',
+          headers:{Authorization:'Bearer ' + key, 'Content-Type':'application/json', Connection:'close'},
+          body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+        expect(res.status).toBe(200);
+        return JSON.parse((await res.json()).result.content[0].text);
+      };
+      expect(await call('read_project_file',{path:'catalog.json',start_line:2,max_lines:1}))
+        .toMatchObject({ok:true,content:' "password": [REDACTED]',end_line:2});
+      expect(await call('search_project',{query:'fixture-private'})).toMatchObject({ok:true,count:0});
+      expect(await call('search_project',{glob:'*.toml',query:'visible-item'}))
+        .toMatchObject({ok:true,matches:[],files_searched:0});
+      expect(await call('read_project_file',{path:'catalog.toml',start_line:4,max_lines:1}))
+        .toMatchObject({ok:false,error:expect.stringContaining('File type is not shared')});
+    } finally { await engine.shutdown(); }
+  });
+  it('records the final HTTP 401 separately from a successful tool result at /mcp/duet', async () => {
+    const app = path.join(temp, 'local'), drive = path.join(temp, 'synthetic-drive');
+    const engine = new OrchestratorEngine(app, process.cwd(), {onNotify(){}, onSnapshotChanged(){}, onStreamEvent(){}});
+    const bridge = (engine as unknown as {dotsBridge: DotsBridgeServer}).dotsBridge;
+    try {
+      engine.updateSettings({projectPath:dir, driveSync:{...engine.getSnapshot().settings.driveSync, enabled:true, rootPath:drive}});
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
+      const mission = engine.createMission({projectPath:dir,workspaceMode:'direct'});
+      const port = await bridge.startServer(0), fixtureKey = bridge.generateDuetApiKey();
+      const callbacks = (bridge as unknown as {callbacks:DotsBridgeCallbacks}).callbacks;
+      const original = callbacks.onCloudControl!;
+      // Rotate only after the genuine engine completed and journaled its read. The real
+      // HTTP handler (not a mock response) must now reject the otherwise successful result.
+      vi.spyOn(callbacks,'onCloudControl').mockImplementationOnce(async request => {
+        const result = await original(request);
+        expect(result).toMatchObject({ok:true, content:'synthetic-withheld-content'});
+        engine.revokeDuetApiKey();
+        return result;
+      });
+      put('note.txt','synthetic-withheld-content');
+      const res = await fetch('http://127.0.0.1:'+port+'/mcp/duet', {method:'POST',
+        headers:{'Content-Type':'application/json', Authorization:'Bearer '+fixtureKey, Connection:'close'},
+        body:JSON.stringify({jsonrpc:'2.0',id:'synthetic-caller-id',method:'tools/call',
+          params:{name:'read_project_file',arguments:{path:'note.txt',mission_id:mission.id}}})});
+      const body = await res.text();
+      expect(res.status).toBe(401);
+      expect(JSON.parse(body)).toEqual({error:'unauthorized'});
+      const shared = fs.readFileSync(path.join(drive,'remote-log',new Date().toISOString().slice(0,7)+'.md'),'utf8');
+      const log = fs.readFileSync(path.join(drive,'logs',mission.id,'duet-audit.jsonl'),'utf8');
+      const rows = log.trim().split('\n').map(line=>JSON.parse(line));
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatchObject({phase:'tool',ok:true,outcome:'ok',request_id:expect.any(String)});
+      expect(rows[1]).toEqual({phase:'delivery',ok:false,outcome:'unauthorized',http_status:401,
+        at:expect.any(String),mission_id:mission.id,request_id:rows[0].request_id,result_bytes:Buffer.byteLength(body)});
+      expect(shared).toContain(JSON.stringify(rows[1]));
+      for (const hidden of [fixtureKey,dir,'synthetic-caller-id','synthetic-withheld-content']) {
+        expect(log).not.toContain(hidden);
+        expect(shared).not.toContain(hidden);
+      }
+    } finally { await engine.shutdown(); }
+  });
+  it('2: masks the complete authorization value before assignment redaction and suppresses ambiguous Git prose', async () => {
+    for (const line of ['note Authorization: Basic synthetic words', 'Proxy-Authorization=Bearer synthetic words']) {
+      expect(publicText(line)).toContain('[REDACTED]');
+      expect(publicText(line)).not.toContain('synthetic');
+    }
+    setupGit();
+    for (const subject of ['Authorization: Bearer sample-private words', 'rotate token=sample-private extra-words', 'ordinary release note'])
+      git(dir, 'commit','--allow-empty','-m',subject);
+    const log = await new ProjectCheckRunner().run(root,{check:'git_log'});
+    expect(log.ok).toBe(true);
+    expect(log.output).toContain('ordinary release note');
+    expect(log.output).toContain('[OMITTED]');
+    expect(log.output).not.toMatch(/sample-private|extra-words/);
+  });
+  it('4: denies path-only grants and replacement directories across reload until explicit desktop approval',async () => {
+    const app = path.join(temp,'local-state');
+    const open = () => new OrchestratorEngine(app,process.cwd(),{onNotify(){},onSnapshotChanged(){},onStreamEvent(){}});
+    let e = open();
+    const access = () => resolveAllowedProjectRoot({projectPath:dir,missions:[],
+      approvedRoots:e.getSnapshot().settings.remoteControl.readonlyProjectGrants ?? []},{});
+    try {
+      e.updateSettings({projectPath:dir,remoteControl:{...e.getSnapshot().settings.remoteControl,
+        readonlyProjectRoots:[dir],readonlyProjectGrants:[storedGrant(dir)]}});
+      await expect(access()).rejects.toThrow('not approved');
+      expect(await e.approveReadonlyProject(dir)).toEqual({ok:true});
+      expect((await access()).dir).toBe(dir);
+      await e.shutdown();
+      fs.renameSync(dir,dir+'-previous'); fs.mkdirSync(dir);
+      e = open();
+      await expect(access()).rejects.toThrow('not approved');
+      expect(await e.approveReadonlyProject(dir)).toEqual({ok:true});
+      expect((await access()).id?.ino).toBe(fs.statSync(dir,{bigint:true}).ino);
+    } finally {await e.shutdown();}
+  });
+  it('5: gives identical public read refusals while keeping diagnostic categories only in the local journal',async () => {
+    const app=path.join(temp,'desktop'),drive=path.join(temp,'synthetic-log');
+    const engine=new OrchestratorEngine(app,process.cwd(),{onNotify(){},onSnapshotChanged(){},onStreamEvent(){}});
+    const bridge=(engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+    try {
+      const settings=engine.getSnapshot().settings;
+      engine.updateSettings({projectPath:dir,driveSync:{...settings.driveSync,enabled:true,rootPath:drive}});
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
+      put('opaque.txt',Buffer.from([0,1,0])); put('bad-text.txt',Buffer.from([255,254,255]));
+      put('secrets/private.txt','ordinary');
+      const port=await bridge.startServer(0), fixtureKey=bridge.generateDuetApiKey();
+      for(const p of ['absent.txt','opaque.txt','bad-text.txt','secrets/private.txt','secrets/absent.txt']){
+        const res=await fetch('http://127.0.0.1:'+port+'/mcp/duet',{method:'POST',
+          headers:{'Content-Type':'application/json',Authorization:'Bearer '+fixtureKey,Connection:'close'},
+          body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_project_file',arguments:{path:p}}})});
+        expect(res.status).toBe(200);
+        expect(JSON.parse((await res.json()).result.content[0].text)).toEqual({ok:false,error:'Path is not available for sharing.'});
+      }
+      const local=fs.readFileSync(path.join(app,'readonly-audit','duet-audit.jsonl'),'utf8');
+      const shared=fs.readFileSync(path.join(drive,'remote-log',new Date().toISOString().slice(0,7)+'.md'),'utf8');
+      for(const code of ['ENOENT','Binary files are not shared.','Only UTF-8 text is shared.']) {
+        expect(local).toContain(code);expect(shared).not.toContain(code);
+      }
+    } finally {await engine.shutdown();}
+  });
+  it.each(['pause','revoke','pause/resume','credential'] as const)('3: withholds in-flight failure metadata at /mcp/duet after %s',async change=>{
+    const app=path.join(temp,'desktop');
+    const engine=new OrchestratorEngine(app,process.cwd(),{onNotify(){},onSnapshotChanged(){},onStreamEvent(){}});
+    const {dotsBridge:bridge,projectChecks}=engine as unknown as {dotsBridge:DotsBridgeServer;projectChecks:ProjectCheckRunner};
+    let release!:()=>void, started!:()=>void;
+    const entered=new Promise<void>(r=>started=r), hold=new Promise<void>(r=>release=r);
+    const run=vi.spyOn(projectChecks,'run').mockImplementationOnce(async()=>{
+      started();await hold;
+      return {ok:false,check:'git_log',project_path:root.label,exit_code:1,duration_ms:1,truncated:false,output:'sample-private metadata',error:'fixture diagnostic'};
+    });
+    try {
+      engine.updateSettings({projectPath:dir});
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
+      const port=await bridge.startServer(0),fixtureKey=bridge.generateDuetApiKey();
+      const request=fetch('http://127.0.0.1:'+port+'/mcp/duet',{method:'POST',
+        headers:{'Content-Type':'application/json',Authorization:'Bearer '+fixtureKey,Connection:'close'},
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'run_project_check',arguments:{check:'git_log'}}})});
+      await entered;
+      const rc=engine.getSnapshot().settings.remoteControl;
+      if(change==='credential') engine.revokeDuetApiKey();
+      else if(change==='revoke') engine.updateSettings({remoteControl:{...rc,readonlyProjectRoots:[]}});
+      else {
+        engine.updateSettings({remoteControl:{...rc,paused:true}});
+        if(change==='pause/resume') engine.updateSettings({remoteControl:{...rc,paused:false}});
+      }
+      release();const res=await request;
+      if(change==='credential'){expect(res.status).toBe(401);expect(await res.json()).toEqual({error:'unauthorized'});}
+      else {
+        const data=JSON.parse((await res.json()).result.content[0].text);
+        expect(data).toEqual(change==='pause' ? {ok:false,paused:true,error:expect.stringContaining('paused')} :
+          {ok:false,error:'Project sharing changed before delivery.'});
+      }
+    } finally {release();run.mockRestore();await engine.shutdown();}
+  });
+  it('parses the module-free Windows ACL record format and rejects ambiguous or malformed trustees',()=>{
+    const sid = 'S-1-5-21-10-20-30-500', row = sid+'|0|3|2032127';
+    expect(isOwnerOnlyAcl(parseScratchAcl([sid,'1',row].join('\r\n')),sid)).toBe(true);
+    expect(isOwnerOnlyAcl(parseScratchAcl([sid,'0',row].join('\n')),sid)).toBe(false);
+    for(const bad of ['LA|0|3|2032127',sid+'|invalid|3|2032127'])
+      expect(()=>parseScratchAcl([sid,'1',bad].join('\n'))).toThrow();
+  });
+  it('6: requires the full SID of the account; matching local or foreign RIDs and aliases are not identities',()=>{
+    for(const rid of [500,501]){
+      const user='S-1-5-21-10-20-30-'+rid;
+      const ace={sid:user,type:0,mask:0x1f01ff,flags:3};
+      const acl={owner:user,protected:true,aces:[ace]};
+      expect(isOwnerOnlyAcl(acl,user)).toBe(true);
+      for(const sid of ['S-1-5-21-40-50-60-'+rid,rid===500?'LA':'LG'])
+        expect(isOwnerOnlyAcl({...acl,aces:[ace,{...ace,sid}]},user)).toBe(false);
+    }
+  });
+});
+
+describe('Windows compatibility without accessing a real Windows host', () => {
+  it('accepts only same-drive, same-depth 8.3 expansions as temp-directory aliases', () => {
+    const a = 'C:\\Users\\SAMPLE~1',
+      b = 'C:\\Users\\SampleUser';
+    expect(windowsShortNamePairs(a + '\\AppData\\Local\\Temp', b + '\\AppData\\Local\\Temp')).toEqual([
+      [a, b],
+    ]);
+    expect(windowsShortNamePairs('C:\\PROGRA~1\\LONGNA~2', 'c:\\Program Files\\LongName')).toEqual([
+      ['C:\\PROGRA~1', 'c:\\Program Files'],
+      ['C:\\PROGRA~1\\LONGNA~2', 'c:\\Program Files\\LongName'],
+    ]);
+    expect(windowsShortNamePairs(b + '\\Temp', b.toLowerCase() + '\\temp')).toEqual([]);
+    for (const [short, long] of [
+      [a + '\\Temp', 'D:\\Users\\SampleUser\\Temp'], // other drive
+      [a + '\\Temp', b + '\\AppData\\Temp'], // other depth
+      [b + '\\Temp', b + '\\Other'], // a changed segment that is not an 8.3 name
+      [a + '\\Temp', b + '\\Roaming'], // a changed segment after the 8.3 one
+      ['C:\\Users\\LONGERNAME~1', b], // too long for an 8.3 name
+      [a, '\\\\fixture.invalid\\share\\SampleUser'], // network target
+      ['\\\\fixture.invalid\\SAMPLE~1', b],
+      [a + '\\..\\Temp', b + '\\x\\Temp'],
+      ['C:\\Users\\SAMPLE~1:stream', b],
+    ])
+      expect(windowsShortNamePairs(short, long)).toBe(null);
+  });
+  it('filters mapped/network/relative/target paths before looking for custom Windows Git', () => {
+    const candidates = gitCandidates(
+      'win32',
+      {
+        Path: 'E:\\SampleRepo;E:\\Git\\cmd;relative\\cmd;\\\\fixture.invalid\\share;C:relative;"F:\\Git Portable\\cmd"',
+        ProgramFiles: 'D:\\Applications',
+      },
+      ['E:\\SampleRepo']
+    );
+    expect(candidates).toContain('E:\\Git\\cmd\\git.exe');
+    expect(candidates).toContain('F:\\Git Portable\\cmd\\git.exe');
+    expect(candidates).toContain('D:\\Applications\\Git\\cmd\\git.exe');
+    expect(
+      candidates.every(
+        (s) => s.endsWith('\\git.exe') && !s.includes('SampleRepo') && !s.includes('fixture.invalid')
+      )
+    ).toBe(true);
+    expect(isAbsoluteLocalSyntax('C:relative', 'win32')).toBe(false);
+    expect(isAbsoluteLocalSyntax('C:\\folder\\file.txt:stream', 'win32')).toBe(false);
+  });
+  it('classifies fixed, removable and actually redirected drive types separately', () => {
+    expect(parseWindowsVolumes('C:\\|Fixed\r\nE:\\|Network\r\nG:\\|Removable\r\nbad\r\n')).toEqual([
+      { at: 'c:\\', kind: 'local' },
+      { at: 'e:\\', kind: 'other' },
+      { at: 'g:\\', kind: 'removable' },
+    ]);
+  });
+  it('can append to a regular zero-link-count virtual file while preventing ordinary hardlink writes', async () => {
+    const sink = path.join(temp, 'logs');
+    fs.mkdirSync(sink);
+    const target = path.join(sink, 'events.jsonl');
+    fs.writeFileSync(target, 'initial\n');
+    const realLstat = fsp.lstat.bind(fsp),
+      realOpen = fsp.open.bind(fsp);
+    const zero = (st: fs.Stats) => Object.assign(st, { nlink: 0 });
+    const lstat = vi.spyOn(fsp, 'lstat').mockImplementation((async (p: fs.PathLike) => {
+      const st = await realLstat(p);
+      return p === target ? zero(st) : st;
+    }) as typeof fsp.lstat);
+    const open = vi.spyOn(fsp, 'open').mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (args[0] === target) {
+        const stat = handle.stat.bind(handle);
+        handle.stat = (async () => zero(await stat())) as typeof handle.stat;
+      }
+      return handle;
+    });
+    try {
+      await appendLocalAudit(sink, 'events.jsonl', 'virtual fixture');
+    } finally {
+      lstat.mockRestore();
+      open.mockRestore();
+    }
+    expect(fs.readFileSync(target, 'utf8')).toBe('initial\nvirtual fixture\n');
+    expect(isUnlinkedRegular({ isFile: () => true, nlink: 0 })).toBe(true);
+    fs.linkSync(target, path.join(sink, 'hard.jsonl'));
+    await expect(appendLocalAudit(sink, 'events.jsonl', 'should not append')).rejects.toThrow();
+    expect(fs.readFileSync(target, 'utf8')).not.toContain('should not append');
+  });
+  it('records sanitized ordinary args without copying host paths or raw credential-shaped data', () => {
+    const got = auditArgs(
+      {
+        project_path: 'E:\\Private\\project',
+        mission_id: 'm_abcdef012345',
+        glob: '**/*.ts',
+        base: 'origin/main',
+        path: 'src/file.ts',
+        query: 'ordinary code',
+      },
+      redactSecrets,
+      'm_abcdef012345',
+      root.label
+    );
+    expect(got).toEqual({
+      project_path: root.label,
+      mission_id: 'm_abcdef012345',
+      glob: '**/*.ts',
+      base: 'origin/main',
+      path: 'src/file.ts',
+      query: 'ordinary code',
+    });
+    expect(auditArgs({ query: synthetic }, redactSecrets)).toEqual({ query: '[REDACTED]' });
+    expect(
+      auditArgs(
+        { query: 'E:\\Private\\records', path: '.env', project_path: 'E:\\Private\\project' },
+        redactSecrets
+      )
+    ).toEqual({ query: '[withheld]', path: '[withheld]', project_path: '[withheld]' });
+  });
+});
+
+describe('approved code and documentation content', () => {
+  const fake='fixtureVioletCanary', visible='public-indicator';
+  const begin=(kind:string)=>'-----BEGIN '+kind+'-----';
+  const end=(kind:string)=>'-----END '+kind+'-----';
+  it.each([
+    ['password','=','"a" || '],['PASSWD',':',''],['secret',':=','f('],['token','+=',''],
+    ['api_key','=','nothing ?? '],['ApIkEy','=','resolve('],['access_key',':',''],['private_key','=',''],
+    ['client_secret',':=',''],['auth','=','setup('],['app_password','=',''],['session_token','+=',''],
+    ['db_passwd',':',''],['github_token','=',''],['my_api_key','=',''],['auth_token','=',''],
+  ])('masks the assigned value of %s on all content surfaces',async(name,op,wrapper)=>{
+    const file='sample.txt', prefix=name+' '+op+' ';
+    put(file,[visible,prefix+wrapper+'"'+fake+'"; public-same-line','public-next-line'].join('\r\n'));
+    expect((await readProjectFile(root,{path:file})).content).toBe([visible,prefix+'[REDACTED]','public-next-line'].join('\n'));
+    expect((await readProjectFile(root,{path:file,start_line:2,max_lines:1})).content).toBe(prefix+'[REDACTED]');
+    for(const query of [fake,'public-same-line']) expect((await searchProject(root,{query})).matches).toEqual([]);
+    expect((await searchProject(root,{query:visible})).matches).toMatchObject([{path:file,line:1}]);
+  });
+  it('preserves ordinary syntax and matches literal keys rather than prose or string contents',async()=>{
+    const file='sample.tsx', ordinary=[
+      'const view = <Item key={item.id} className="plain" />;',
+      'const m = {"private": true};','const less = a < b;','// <analysis> is just text',
+      'const label = "<system-reminder>ordinary text</system-reminder>";',
+      'private readonly count = 1;','const tokenCount = 10;','console.log("token = documentation");',
+      'type Option = { api_key: string };','const pattern = /password=[a-z]+/i;',
+    ];
+    put(file,[...ordinary,'const config = {"api_key": "'+fake+'", label: "not-shared"};',
+      'settings["client_secret"] = "'+fake+'";'].join('\n'));
+    const safe=(await readProjectFile(root,{path:file})).content.split('\n');
+    expect(safe.slice(0,ordinary.length)).toEqual(ordinary);
+    expect(safe.slice(ordinary.length)).toEqual(['const config = {"api_key": [REDACTED]','settings["client_secret"] = [REDACTED]']);
+    expect((await searchProject(root,{query:fake})).matches).toEqual([]);
+    expect((await searchProject(root,{query:'className="plain"'})).matches).toHaveLength(1);
+  });
+  it.each(['PRIVATE KEY','RSA PRIVATE KEY','EC PRIVATE KEY','ENCRYPTED PRIVATE KEY','PGP PRIVATE KEY BLOCK','OPENSSH PRIVATE KEY'])(
+    'masks %s blocks and retains line alignment',async kind=>{
+      const file='sample.md';
+      put(file,[visible,begin(kind),fake,end(kind),'after'].join('\n'));
+      expect((await readProjectFile(root,{path:file})).content).toBe(visible+'\n[REDACTED PRIVATE KEY]\n\n\nafter');
+      expect((await readProjectFile(root,{path:file,start_line:3,max_lines:1})).content).toBe('');
+      expect((await searchProject(root,{query:fake})).matches).toEqual([]);
+      expect((await searchProject(root,{query:'after'})).matches).toMatchObject([{path:file,line:5}]);
+    }
+  );
+  it('keeps back-to-back and unclosed key records withheld',async()=>{
+    const file='sample.txt',kind='OPENSSH PRIVATE KEY';
+    put(file,[visible,begin(kind),fake,end(kind)+begin(kind),fake,'no-publishable-suffix'].join('\n'));
+    expect((await readProjectFile(root,{path:file})).content).toBe(visible+'\n[REDACTED PRIVATE KEY]\n\n\n\n');
+    expect((await readProjectFile(root,{path:file,start_line:5,max_lines:1})).content).toBe('');
+    for(const query of [fake,'no-publishable-suffix']) expect((await searchProject(root,{query})).matches).toEqual([]);
+  });
+  it.each(['ts','tsx','js','jsx','mjs','cjs','py','md','txt','css','html','json','TSX'])('reads and searches normal .%s files',async ext=>{
+    const file='example.'+ext;put(file,visible);
+    for(const args of [{path:file},{path:file,start_line:1,max_lines:1}])
+      expect((await readProjectFile(root,args)).content).toBe(visible);
+    expect((await searchProject(root,{query:visible})).matches).toMatchObject([{path:file,line:1}]);
+  });
+  it.each([
+    '.env','.env.production','ordinary.env','app.env.local','environment.env.example.txt',
+    'sample.yaml','sample.yml','sample.ini','sample.toml','sample.properties','sample.cfg','sample.conf','sample.sh',
+    'Dockerfile','Dockerfile-prod','Dockerfile.txt','demo.dockerfile','Containerfile','Containerfile.example.md',
+    'demo.containerfile','sample.ipynb','server.pem','server.pem.old.txt','server.key','server.key.old',
+    'tls.p12','tls.pfx','tls.jks','id_rsa','id_ed25519.pub','ssh_host_ed25519_key.txt','kubeconfig',
+    'kubeconfig.yaml','prod-kubeconfig.json','.kube/config','.npmrc','.pypirc','.netrc','_netrc',
+    'secrets-report.md','has_CREDENTIAL_label.ts','authTokens.py','examples/private/demo.txt',
+    'no-extension','report.csv','bundle.bin','.gitignore',
+  ])('refuses %s for full read, a page and search',async name=>{
+    const file='deep/'+name;
+    put(file,fake);put('deep/sample.ts',visible);
+    for(const args of [{path:file},{path:file,start_line:1,max_lines:1}])
+      await expect(readProjectFile(root,args)).rejects.toThrow(/File type is not shared|Path is not available for sharing/);
+    expect((await searchProject(root,{glob:file,query:fake})).matches).toEqual([]);
+    expect((await searchProject(root,{query:fake})).matches).toEqual([]);
+    expect((await searchProject(root,{query:visible})).matches).toHaveLength(1);
+  });
+  it('reports incomplete search without listing rejected paths',async()=>{
+    put('ordinary.txt',visible);put('settings.yaml',visible);put('other.txt','APP_PASSWORD = '+fake);
+    expect(await searchProject(root,{query:visible})).toMatchObject({count:1,files_searched:2,truncated:true,
+      matches:[{path:'ordinary.txt',line:1}]});
+  });
+});
+
+describe('readability on the real public repository', () => {
+  it('measures allowed non-test source without outputting contents',async()=>{
+    const cwd=fs.realpathSync(process.cwd());
+    const repoRoot=await resolveAllowedProjectRoot({projectPath:cwd,approvedRoots:[storedGrant(cwd)],missions:[]},{});
+    const tracked=execFileSync('git',['ls-files','-z'],{cwd,encoding:'utf8'}).split('\0');
+    const {isAllowedContent}=await import('../electron/orchestrator/projectReadonlyPaths');
+    const files=tracked.filter(name=>name && !name.startsWith('tests/') &&
+      !/\.(?:test|spec)\.[^.]+$/i.test(name) && isAllowedContent(name) && fs.existsSync(path.join(cwd,name)));
+    const named=new Set([
+      'package.json','tsconfig.json','src/components/SettingsModal.tsx','src/components/MissionsSidebar.tsx',
+      'src/components/RunViewerModal.tsx','electron/orchestrator/streamPrivacy.ts','electron/orchestrator/projectReadonlyText.ts',
+      'electron/orchestrator/projectReadonlyTools.ts','electron/orchestrator/projectReadonlyPaths.ts',
+      'electron/orchestrator/driveSync.ts','docs/duet-readonly-tools.md','docs/AUDIT_AND_ROADMAP.md',
+    ]);
+    type FileReview={file:string;rows:number;changed:number;blanked:number;marked:number; reasons:Record<string,number>};
+    const stats={files:files.length,changedFiles:0,rows:0,changed:0,blanked:0,marked:0,
+      named:[] as FileReview[],maskedFiles:[] as FileReview[]};
+    // Report only known classes, not source prefixes, literals, rhs text or arbitrary identifiers.
+    const reasonFor = (row:string):string => {
+      if (row.includes('[REDACTED PRIVATE KEY]')) return 'private-key block';
+      if (row.includes('[OMITTED]')) return 'bounded long line';
+      const at=row.lastIndexOf('[REDACTED]');
+      if (at<0) return 'control cleanup';
+      const match=/([A-Za-z_][\w.-]{0,120})["']?\]?[ \t]*(?:\+=|:=|=|:|-=|\*=|\/=|%=|\?=|&=|\|=|\^=)[ \t]*$/.exec(row.slice(0,at));
+      const word=(match?.[1]??'').replace(/([a-z0-9])([A-Z])/g,'$1_$2')
+        .replace(/([A-Z])([A-Z][a-z])/g,'$1_$2').toLowerCase().replace(/[^a-z0-9]+/g,'_');
+      const raw=(match?.[1]??'').toLowerCase().replace(/[^a-z0-9]+/g,'_');
+      const known=/(?:^|_)(password|passwd|passphrase|pwd|secret|token|credentials?|api_key|apikey|access_key|private_key|client_key_data|auth)$/;
+      return known.exec(word)?.[1] ?? known.exec(raw)?.[1] ?? 'known masked value';
+    };
+    expect(files.length).toBeGreaterThan(70);
+    for(const file of files) {
+      const text=fs.readFileSync(path.join(cwd,file),'utf8').replace(/^\uFEFF/,'');
+      const source=text.match(/[^\n]*\n|[^\n]+$/g)?.map(line=>line.replace(/\r?\n$/,''))??[];
+      let cursor=1, changed=0, blanked=0, marked=0;
+      const reasons:Record<string,number>=Object.create(null);
+      while(cursor<=source.length) {
+        const out=await readProjectFile(repoRoot,{path:file,start_line:cursor,max_lines:200});
+        const lines=out.content.split('\n');
+        expect(out.lines_returned).toBeGreaterThan(0);
+        expect(out.truncation_reason).not.toBe('max_bytes');
+        expect(lines.length).toBe(out.lines_returned);
+        for(const [i,row] of lines.entries()) {
+          const raw=source[cursor+i-1];
+          if(row!==raw) {
+            changed++;
+            if(raw.trim()&&!row.trim()) blanked++;
+            if(row.includes('[REDACTED]')||row.includes('[REDACTED PRIVATE KEY]')) marked++;
+            const reason=reasonFor(row);
+            reasons[reason]=(reasons[reason]??0)+1;
+          }
+        }
+        cursor+=out.lines_returned;
+      }
+      stats.rows+=source.length; stats.changed+=changed; stats.blanked+=blanked; stats.marked+=marked;
+      const review={file,rows:source.length,changed,blanked,marked,reasons};
+      if(changed) { stats.changedFiles++; stats.maskedFiles.push(review); }
+      if(named.has(file)) stats.named.push(review);
+      if(file==='package.json'||file==='tsconfig.json') expect(changed).toBe(0);
+    }
+    expect(JSON.parse((await readProjectFile(repoRoot,{path:'package.json'})).content).private).toBe(true);
+    if (process.env.ACC_READABILITY_REPORT) {
+      fs.writeFileSync(process.env.ACC_READABILITY_REPORT,JSON.stringify(stats,null,2)+'\n');
+    }
+    console.info('public-source readability aggregate',JSON.stringify(stats));
+    expect(stats.blanked).toBe(0);
+    expect(stats.changed).toBeLessThan(stats.rows*0.02);
+    expect(stats.named.length).toBeGreaterThanOrEqual(10);
+  },30_000);
+});
