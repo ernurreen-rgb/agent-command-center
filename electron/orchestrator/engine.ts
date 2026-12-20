@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   AgentAuthQuota,
@@ -33,6 +34,12 @@ import { missionNotice, publicApprovalDescription, shortPublic } from './mission
 import { availability, runSignals } from './agentAvailability';
 import { createPrStatusReader } from './prStatus';
 import { buildPanelData } from './statusPanel';
+import {
+  FileUnavailable, ProjectCheckRunner, publicText, validReadonlyArgs, readProjectFile, listProjectFiles, searchProject, safeError
+} from './projectReadonlyTools';
+import { captureRootGrant, resolveAllowedProjectRoot, sameRoot, type ProjectRoot } from './projectReadonlyPaths';
+import { auditArgs, writeReadonlyAudit } from './projectReadonlyAudit';
+import { withPrivatePaths } from './projectReadonlyText';
 import { RunLogger } from './runLogger';
 import { clipVisible, isPrivateStreamLine } from './streamPrivacy';
 import { StandaloneQueue } from './standaloneQueue';
@@ -48,7 +55,7 @@ import {
 } from './cliDetect';
 import { LocalBridgeServer } from './bridgeServer';
 import { inspectMissionContext } from './contextInspector';
-import { DotsBridgeServer, projectNameFromPath, type CloudBridgeAgent } from './dotsBridge';
+import { DotsBridgeServer, projectNameFromPath, type CloudBridgeAgent, type ReadonlyHttpRequest } from './dotsBridge';
 import { runCliAgent, type RunAgentResult } from './runners';
 import {
   createMissionWorktree,
@@ -61,6 +68,7 @@ import { decideLocalOpen, isNetworkPath } from './safeOpen';
 import { DriveSync, redactSecrets } from './driveSync';
 import {
   RUN_STARTING_TOOLS,
+  PAUSE_GATED_READONLY_TOOLS,
   buildFeedEntries,
   effectivePresetForMission,
   matchApprovalOption,
@@ -140,6 +148,11 @@ export class OrchestratorEngine {
   private readonly acceptanceNotices = new Map<string, () => void>();
   private reportSubmittedInTurn = new Set<string>();
   private readonly runLogger: RunLogger;
+  private readonly projectChecks = new ProjectCheckRunner();
+  private readonly readonlyAuditDir: string;
+  private activeFileReads = 0;
+  private readonly pendingProjectReads = new Set<Promise<unknown>>();
+  private readonlyPolicyVersion = 0;
   private driveSync: DriveSync | null = null;
   private driveSyncKey = '';
   private driveSyncTimer: NodeJS.Timeout | null = null;
@@ -155,6 +168,7 @@ export class OrchestratorEngine {
     bridgeResourcesDir?: string
   ) {
     this.store = new StateStore(dataDir);
+    this.readonlyAuditDir = path.join(dataDir, 'readonly-audit');
     this.runLogger = new RunLogger(value => this.cleanPublicText(value), () => {
       if (!this.isShutdown) this.emitSnapshot();
     });
@@ -269,8 +283,8 @@ export class OrchestratorEngine {
           reuseSession: true, fixedRecipient: true,
         });
       },
-      onCloudControl: ({ sourceAgent, duetCredential, owner, name, args, current }) =>
-        this.handleCloudControl(sourceAgent, name, args, duetCredential, owner, current),
+      onCloudControl: ({ sourceAgent, duetCredential, owner, name, args, current, readonlyHttp }) =>
+        this.handleCloudControl(sourceAgent, name, args, duetCredential, owner, current, readonlyHttp),
       onSendReport: async ({ sourceAgent, ...payload }) => {
         const cloudAuthor: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
         let mission = this.store.getMissions().find((m) => !m.archived && !m.dotsWorkerOnly);
@@ -424,6 +438,7 @@ export class OrchestratorEngine {
 
   shutdown(): Promise<void> {
     this.isShutdown = true;
+    const checksClosed = this.projectChecks.cancelAll();
     clearInterval(this.standaloneTimer);
     if (this.driveSyncTimer) clearTimeout(this.driveSyncTimer);
     if (this.inboxTimer) clearInterval(this.inboxTimer);
@@ -443,11 +458,11 @@ export class OrchestratorEngine {
     this.bridge.stop();
     this.store.flushSync();
     const logs = this.runLogger.shutdown();
-    if (!this.preparing.size) return logs;
-    return Promise.allSettled([...this.preparing.values()]).then(() => {
-      this.store.flushSync();
-      return logs;
+    const preparing = [...this.preparing.values()];
+    const settledPrep = Promise.allSettled(preparing).then(() => {
+      if (preparing.length) this.store.flushSync();
     });
+    return Promise.allSettled([checksClosed, logs, settledPrep, ...this.pendingProjectReads]).then(() => undefined);
   }
 
   private syncDotsStatusIntoAgentMaps(): void {
@@ -703,6 +718,176 @@ export class OrchestratorEngine {
     );
   }
 
+  private async handleProjectReadonly(
+    source: CloudBridgeAgent,
+    name: string,
+    raw: Record<string, unknown>,
+    credential: boolean,
+    readonlyHttp?: ReadonlyHttpRequest,
+    owner?: string
+  ) {
+    const at = Date.now();
+    const visibleMissions = () => this.store.getMissions().filter(m => this.standalone.visible(m, owner));
+    const missions = visibleMissions(), policy = this.readonlyPolicyVersion;
+    const args = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    let mission =
+      args.mission_id !== undefined
+        ? missions.find((m) => m.id === args.mission_id)
+        : args.project_path === undefined
+          ? missions.find((m) => !m.archived)
+          : missions.find((m) => m.projectPath === args.project_path || m.worktreePath === args.project_path);
+    let root: ProjectRoot | undefined, result: Record<string, unknown>;
+    const paused = () => Boolean(this.store.getSettings().remoteControl?.paused);
+    const pauseResult = {
+      ok: false,
+      paused: true,
+      error: 'Remote tasks are paused in Agent Command Center (kill switch is on).',
+    };
+    const staleResult = () => paused() ? pauseResult : this.isShutdown || policy !== this.readonlyPolicyVersion || (credential && readonlyHttp && !readonlyHttp.credentialValid())
+      ? { ok: false, error: 'Project sharing changed before delivery.' } : undefined;
+    const guard = () => { if (staleResult()) throw new Error('Sharing changed.'); };
+    let localReason: string | undefined;
+    const context = () => {
+      const settings = this.store.getSettings();
+      return {
+        projectPath: settings.projectPath,
+        missions: visibleMissions(),
+        approvedRoots: settings.remoteControl?.readonlyProjectGrants ?? [],
+        privateTrees: [
+          path.dirname(this.readonlyAuditDir),
+          settings.driveSync?.rootPath || '',
+          settings.driveSync?.agentLogsPath || '',
+        ],
+      };
+    };
+    const privateRoots = context().privateTrees;
+    const cleanBase = (text: string) => this.cleanPublicText(text);
+    let clean = withPrivatePaths(cleanBase, [os.homedir(), ...privateRoots]);
+    const auditLogs = () =>
+      this.store.getSettings().driveSync?.agentLogsEnabled === false
+        ? null
+        : (this.runLogger.dir ?? (this.driveSync ? path.join(this.driveSync.rootPath, 'logs') : null));
+    try {
+      if (paused()) result = pauseResult;
+      else if (source !== 'duet' || !credential)
+        result = { ok: false, error: 'A Duet-specific credential is required.' };
+      else if (this.isShutdown) result = { ok: false, error: 'Agent Command Center is shutting down.' };
+      else if (args !== raw) result = { ok: false, error: 'Expected an argument object.' };
+      else if (!validReadonlyArgs(name, args)) result = { ok: false, error: 'Unknown tool argument.' };
+      else if (this.pendingProjectReads.size >= 6) result={ok:false,busy:true,error:'Read-only verification capacity reached.'};
+      else {
+        root = await resolveAllowedProjectRoot(context(), args);
+        guard();
+        clean = withPrivatePaths(cleanBase, [os.homedir(), ...privateRoots, root.dir]);
+        mission = missions.find((m) => m.id === root?.missionId);
+        if (name === 'run_project_check') result = { ...(await this.projectChecks.run(root, args, clean, guard)) };
+        else if (this.activeFileReads >= 2)
+          result = { ok: false, busy: true, error: 'File check capacity reached.' };
+        else {
+          // Refuse content prepared before a sharing policy rotation.
+          const privacy = () => JSON.stringify([
+            this.bridge.token, this.dotsBridge.readonlyRedactionValues(), context().privateTrees,
+          ]);
+          const policyAtStart=privacy();
+          const fileGuard=()=> {
+            guard();
+            if (privacy()!==policyAtStart) throw new Error('Sharing changed.');
+          };
+          const cleanContent=withPrivatePaths(
+            value=>this.dotsBridge.redactOpaqueForSharing(value.split(this.bridge.token).join('[REDACTED]')),
+            [os.homedir(), ...privateRoots, root.dir],
+          );
+          this.activeFileReads++;
+          try {
+            result =
+              name === 'read_project_file'
+                ? await readProjectFile(root, args, clean, fileGuard, cleanContent)
+                : name === 'list_project_files'
+                  ? await listProjectFiles(root, args, clean, guard)
+                  : await searchProject(root, args, clean, fileGuard, cleanContent);
+          } finally {
+            this.activeFileReads--;
+          }
+        }
+        if (paused()) result = pauseResult;
+        else if (this.isShutdown || !sameRoot(await resolveAllowedProjectRoot(context(), args), root))
+          result = { ok: false, error: 'Project selection changed.' };
+      }
+    } catch (e) {
+      if (e instanceof FileUnavailable) localReason = e.localReason;
+      result = { ok: false, error: safeError(e) };
+    }
+    result = staleResult() ?? result;
+    const base = {
+      request_id: crypto.randomUUID(),
+      at: new Date(at).toISOString(),
+      source,
+      tool: name,
+      mission_id: mission?.id,
+      args: auditArgs(args, clean, mission?.id, root?.label),
+      duration_ms: Date.now() - at,
+    };
+    if (readonlyHttp) {
+      // The server-issued ID correlates a terminal transport denial without copying arguments,
+      // the client RPC ID, the candidate body, or tool diagnostic metadata.
+      const { request_id, mission_id } = base;
+      readonlyHttp.auditUnauthorized = async result_bytes => {
+        const record = { phase: 'delivery', at: new Date().toISOString(), request_id, mission_id,
+          ok: false, outcome: 'unauthorized', http_status: 401, result_bytes } as const;
+        try { await writeReadonlyAudit(record, this.driveSync, auditLogs(), this.readonlyAuditDir); }
+        catch { await writeReadonlyAudit(record, null, null, this.readonlyAuditDir); }
+      };
+    }
+    const rec = (r: Record<string, unknown>) => ({
+      ...base,
+      phase: 'tool' as const,
+      ok: r.ok === true,
+      outcome: r.audit_failed
+        ? 'audit_failed'
+        : r.paused
+          ? 'paused'
+          : r.busy
+            ? 'busy'
+            : r.timed_out
+              ? 'timed_out'
+              : r.ok
+                ? 'ok'
+                : 'refused',
+      result_bytes: Buffer.byteLength(JSON.stringify(r)),
+      ...(typeof r.error === 'string' ? { error: publicText(r.error, clean) } : {}),
+    });
+    try {
+      await writeReadonlyAudit(rec(result), this.driveSync, auditLogs(), this.readonlyAuditDir, localReason);
+      const stale = staleResult();
+      if (stale && result.error !== stale.error) {
+        result = stale;
+        await writeReadonlyAudit(rec(result), this.driveSync, auditLogs(), this.readonlyAuditDir);
+      }
+      if (!this.isShutdown && this.driveSync) this.scheduleDriveSync();
+    } catch {
+      // Withhold repository data if a configured audit destination cannot confirm its append.
+      result = {
+        ok: false,
+        audit_failed: true,
+        error: 'Audit unavailable; project data withheld.',
+        ...(result.paused ? { paused: true } : {}),
+      };
+      // Sinks are not transactional. Publish the terminal correction with the same request ID to
+      // every remaining sink, including the private local journal; never send the candidate data.
+      try {
+        await writeReadonlyAudit(rec(result), this.driveSync, auditLogs(), this.readonlyAuditDir);
+      } catch {
+        /* at least one unavailable */
+      }
+      try {
+        await writeReadonlyAudit(rec(result), null, null, this.readonlyAuditDir);
+      } catch {
+        /* no data released */
+      }
+    }
+    return staleResult() ?? result;
+  }
+
   private missionRoute(m?: Mission): string {
     return JSON.stringify(m && [m.id, m.chiefAgent, m.projectPath, m.workspaceMode, m.worktreePath,
       m.missionMode, m.archived, m.dotsWorkerOnly, m.standalone?.owner, m.pipeline?.workerAgent, m.pipeline?.reviewerAgent]) ?? '';
@@ -714,9 +899,16 @@ export class OrchestratorEngine {
     args: Record<string, unknown>,
     duetCredential: boolean,
     owner?: string,
-    current: () => boolean = () => false
+    current: () => boolean = () => false,
+    readonlyHttp?: ReadonlyHttpRequest
   ): Promise<unknown> {
     const source: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
+    // Keep read-only authorization, request audit, and transport denial in one path.
+    if (PAUSE_GATED_READONLY_TOOLS.has(name)) {
+      const read = this.handleProjectReadonly(sourceAgent, name, args, duetCredential, readonlyHttp, owner);
+      this.pendingProjectReads.add(read);
+      try { return await read; } finally { this.pendingProjectReads.delete(read); }
+    }
     const str = (v: unknown) => typeof v === 'string' ? v : '';
     const missing = {ok:false,error:'Mission not found.'};
     const keys: Record<string,string[]> = {
@@ -1040,8 +1232,39 @@ export class OrchestratorEngine {
     return res;
   }
 
+  private invalidateReadonlyPolicy() {
+    this.readonlyPolicyVersion++;
+    void this.projectChecks.cancelAll();
+  }
+
+  async approveReadonlyProject(selected: string): Promise<{ ok: boolean }> {
+    const before = this.readonlyPolicyVersion;
+    if (!selected || selected !== this.store.getSettings().projectPath) return { ok: false };
+    try {
+      const grant = await captureRootGrant(selected);
+      const settings = this.store.getSettings(), rc = settings.remoteControl;
+      if (this.isShutdown || before !== this.readonlyPolicyVersion || selected !== settings.projectPath)
+        return { ok: false };
+      this.store.updateSettings({ remoteControl: { ...rc,
+        readonlyProjectRoots: [...new Set([...(rc.readonlyProjectRoots ?? []), selected])],
+        readonlyProjectGrants: [...(rc.readonlyProjectGrants ?? []).filter(g => g.path !== grant.path), grant]
+      } });
+      this.invalidateReadonlyPolicy();
+      this.emitSnapshot();
+      return { ok: true };
+    } catch { return { ok: false }; }
+  }
+
   updateSettings(patch: Partial<AppSettings>): AppSettings {
+    if (patch.remoteControl) {
+      // Snapshots sent back by a renderer never mint or restore identities.
+      const old = this.store.getSettings().remoteControl;
+      const keep = patch.remoteControl.readonlyProjectRoots ?? old.readonlyProjectRoots ?? [];
+      patch = { ...patch, remoteControl: { ...patch.remoteControl,
+        readonlyProjectGrants: (old.readonlyProjectGrants ?? []).filter(g => keep.some(p => path.resolve(p) === g.path)) } };
+    }
     const updated = this.store.updateSettings(patch);
+    if (patch.remoteControl || patch.driveSync || patch.dotsBridge || patch.projectPath !== undefined) this.invalidateReadonlyPolicy();
     if (patch.dotsBridge) {
       void this.dotsBridge.applySettings(updated.dotsBridge);
     }
@@ -1090,6 +1313,7 @@ export class OrchestratorEngine {
   }
 
   revokeDotsConnections(scope: 'all' | 'dots' | 'duet' = 'all'): { ok: boolean } {
+    if (scope !== 'dots') this.invalidateReadonlyPolicy();
     this.dotsBridge.revokeAllConnections(scope);
     this.syncDotsStatusIntoAgentMaps();
     this.emitSnapshot();
@@ -1097,6 +1321,7 @@ export class OrchestratorEngine {
   }
 
   generateDuetApiKey(): { ok: boolean; apiKey: string } {
+    this.invalidateReadonlyPolicy();
     const apiKey = this.dotsBridge.generateDuetApiKey();
     this.syncDotsStatusIntoAgentMaps();
     this.emitSnapshot();
@@ -1104,6 +1329,7 @@ export class OrchestratorEngine {
   }
 
   revokeDuetApiKey(): { ok: boolean } {
+    this.invalidateReadonlyPolicy();
     this.dotsBridge.revokeDuetApiKey();
     this.syncDotsStatusIntoAgentMaps();
     this.emitSnapshot();

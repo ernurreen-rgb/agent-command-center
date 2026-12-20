@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { appendLocalAudit } from './localAudit';
 import crypto from 'node:crypto';
 import type {
   AgentId,
@@ -517,16 +518,17 @@ export class DriveSync {
     }
   }
 
-  async logRemote(line: string): Promise<void> {
+  async logRemote(line: string): Promise<boolean> {
     const now = new Date();
     const stamp = `- ${now.toISOString()} ${redactSecrets(line).replace(/\n+/g, ' ')}`;
-    this.recentRemote = [stamp, ...this.recentRemote].slice(0, 20);
     const file = path.join(this.root, 'remote-log', `${now.toISOString().slice(0, 7)}.md`);
     try {
-      await fs.promises.mkdir(path.dirname(file), { recursive: true });
-      await fs.promises.appendFile(file, `${stamp}\n`, 'utf8');
-    } catch (err) {
-      this.lastError = err instanceof Error ? err.message : String(err);
+      await appendLocalAudit(path.dirname(file), path.basename(file), stamp);
+      this.recentRemote = [stamp, ...this.recentRemote].slice(0, 20);
+      return true;
+    } catch {
+      this.lastError = 'Не удалось записать локальный журнал облачных действий.';
+      return false;
     }
   }
 

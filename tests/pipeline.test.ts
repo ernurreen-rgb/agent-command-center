@@ -364,6 +364,45 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     await vi.waitFor(()=>expect(events.filter(e=>e.event==='mission_finished')).toHaveLength(1),eventWait);
   });
 
+  it('reloads two open acceptance cards, advances once below the saved budget, then stops and notifies at the saved cap',async()=>{
+    const {url,events}=await receiver();
+    engine.updateSettings({pipeline:localRoles,dotsBridge:{...engine.getSnapshot().settings.dotsBridge,duetWebhookUrl:url}});
+    const criteria='Fixture: preserve the approved budget on restart.';
+    const request=await tool('duet',duetKey,'start_mission',{prompt:'Review fixture',mission_mode:'pipeline',maxReviewRounds:2,acceptanceCriteria:criteria});
+    expect(request.ok).toBe(true);const id=request.mission_id;
+    for(const round of [1,2]){
+      const open=await finishAt(id,'duet_acceptance'),card=open.pipeline!.approvalId!;
+      expect(open.approvals.at(-1)).toMatchObject({id:card,kind:'pipeline_acceptance',status:'pending'});
+      await engine.shutdown();engine=newEngine();await engine.init();base=engine.getSnapshot().dotsStatus.localUrl;
+      const restored=mission(id);
+      expect(restored).toMatchObject({acceptanceCriteria:criteria,maxReviewRounds:2,status:'waiting_approval',pipeline:{approvalId:card,reviewRound:round,stage:'duet_acceptance'}});
+      expect(restored.approvals.filter(a=>a.status==='pending').map(a=>a.id)).toEqual([card]);
+      expect(cliRun).toHaveBeenCalledTimes(round*2);
+      const decided=await tool('duet',duetKey,'answer_approval',{approval_id:card,option:REQUEST_FIXES});
+      expect(decided.ok).toBe(true);
+      expect((await tool('duet',duetKey,'answer_approval',{approval_id:card,option:REQUEST_FIXES})).ok).toBe(false);
+    }
+    expect(mission(id)).toMatchObject({status:'failed',maxReviewRounds:2,pipeline:{stage:'failed',reviewRound:2}});
+    expect(mission(id).pipeline!.detail).toContain('Лимит раундов');
+    expect(mission(id).approvals.filter(a=>a.status==='pending')).toHaveLength(0);
+    await vi.waitFor(()=>expect(events.filter(e=>e.event==='mission_finished'&&e.mission_id===id)).toHaveLength(1),stageWait);
+    expect(cliRun.mock.calls.map(([r])=>r.agent)).toEqual(['codex','claude','codex','claude']);
+  });
+  it.each([REQUEST_FIXES,ACCEPT])('refuses %s from Dots and non-dedicated credentials without mutating an open card',async option=>{
+    const dots=await connectDots(),generic='acc_at_'+crypto.randomBytes(16).toString('hex');
+    // Existing general/legacy grants can authenticate to a route, but are not a dedicated Duet decision grant.
+    (engine as any).dotsBridge.state.tokens.push({agent:'any',role:'general',resource:base+'/mcp/duet',accessToken:generic,refreshToken:'fixture-only',expiresAt:Date.now()+120_000});
+    engine.updateSettings({pipeline:localRoles});
+    const {missionId}=await engine.sendDirective({text:'local acceptance fixture'}),m=await finishAt(missionId,'duet_acceptance');
+    const id=m.pipeline!.approvalId!,before=structuredClone({card:m.approvals.at(-1),pipeline:m.pipeline,runs:m.runs.length,status:m.status});
+    const args={approval_id:id,option,comment:'test'};
+    for(const attempt of [()=>tool('dots',dots,'answer_approval',args),()=>tool('duet',generic,'answer_approval',args),
+      ()=>engine.resolveApproval(id,option,'fixture','dots')]){
+      expect(await attempt()).toMatchObject({ok:false});
+      expect({card:m.approvals.at(-1),pipeline:m.pipeline,runs:m.runs.length,status:m.status}).toEqual(before);
+      expect(cliRun).toHaveBeenCalledTimes(2);
+    }
+  });
   it('defaults to three reviews and accepts on the final allowed round without scheduling a fix', async () => {
     engine.updateSettings({pipeline:localRoles});
     const m=engine.createMission({acceptanceCriteria:'Fixture'});

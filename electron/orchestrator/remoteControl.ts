@@ -21,6 +21,85 @@ export function effectivePresetForMission(
   return mission?.remoteSource ? capPreset(userPreset, remoteCap) : userPreset;
 }
 
+export const READONLY_PROJECT_TOOLS = [
+  'read_project_file',
+  'list_project_files',
+  'search_project',
+  'run_project_check',
+] as const;
+export const PAUSE_GATED_READONLY_TOOLS: ReadonlySet<string> = new Set(READONLY_PROJECT_TOOLS);
+
+const selection = {
+  mission_id: { type: 'string', description: 'Registered mission; does not grant access.' },
+  project_path: {
+    type: 'string',
+    description: 'Registered project with desktop approval or validated managed worktree of an approved project. Use its path or the returned project handle; omitted selects the authorized active workspace/current project.',
+  },
+};
+function readonlyDefs() {
+  const p = { type: 'string', description: 'Project-relative path, no links or sensitive files.' };
+  const g = { type: 'string', description: 'Optional bounded glob; *, **, ?, {a,b}.' };
+  const max = (def: number, cap: number) => ({
+    type: 'integer',
+    minimum: 1,
+    default: def,
+    description: 'Hard cap: ' + cap,
+  });
+  const def = (
+    name: string,
+    description: string,
+    props: Record<string, unknown>,
+    required: string[] = []
+  ) => ({
+    name,
+    description,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { ...selection, ...props },
+      required,
+    },
+  });
+  return [
+    def(
+      'read_project_file',
+      'Read allowed code and documentation as masked UTF-8 lines from an explicitly shared local project (Duet credential required).',
+      { path: p, start_line: max(1, Number.MAX_SAFE_INTEGER), max_lines: max(2000, 2000) },
+      ['path']
+    ),
+    def(
+      'list_project_files',
+      'List sorted project-relative files, excluding hidden, sensitive, generated and linked entries.',
+      { path: p, glob: g, max_results: max(500, 1000) }
+    ),
+    def(
+      'search_project',
+      'Find literal text in allowed code and documentation after masking. Regex is disabled.',
+      {
+        query: { type: 'string', minLength: 1, maxLength: 500 },
+        path: p,
+        glob: g,
+        case_sensitive: { type: 'boolean', default: false },
+        regex: { type: 'boolean', enum: [false], default: false },
+        max_results: max(100, 200),
+      },
+      ['query']
+    ),
+    def(
+      'run_project_check',
+      'Verify local Git status, log or diff statistics in a bounded detached snapshot. For typecheck, test and build, checks package metadata only and returns requires_local_approval when declared. No remote package code is executed.',
+      {
+        check: {
+          type: 'string',
+          enum: ['git_status', 'git_log', 'git_diff_stat', 'typecheck', 'test', 'build'],
+        },
+        base: { type: 'string', description: 'Optional local base ref for git_diff_stat.' },
+      },
+      ['check']
+    ),
+  ];
+}
+
 /** New tools exposed on /mcp/duet and /mcp beyond the original eight. */
 export const CLOUD_CONTROL_TOOLS = [
   'list_missions',
@@ -32,6 +111,7 @@ export const CLOUD_CONTROL_TOOLS = [
   'stop_mission',
   'read_memory',
   'remember',
+  ...READONLY_PROJECT_TOOLS,
 ] as const;
 
 export type CloudControlTool = (typeof CLOUD_CONTROL_TOOLS)[number];
@@ -162,6 +242,7 @@ export function getCloudControlToolDefs(agentLabel: string) {
         required: ['text'],
       },
     },
+    ...readonlyDefs(),
   ];
 }
 
