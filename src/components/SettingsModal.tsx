@@ -62,7 +62,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshClis,
   onToggleAgyMcp,
 }) => {
-  const [boardRepo,setBoardRepo]=useState(settings.prBoard?.sandbox||'');
   const [boardViewer,setBoardViewer]=useState('');
   const [boardNote,setBoardNote]=useState('');
   const [grantNote, setGrantNote] = useState("");
@@ -1362,20 +1361,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
 
               <div className="text-xs space-y-2">
-                <label><input type="checkbox" checked={settings.prBoard?.enabled===true}
+                <label><input type="checkbox" checked={settings.prBoard?.enabled!==false}
                   onChange={e=>{onUpdateSettings({prBoard:{enabled:e.target.checked}});setBoardViewer('');setBoardNote('');}} />
                   Показывать открытые PR публичного ACC в авторизованной панели телефона</label>
-                {settings.prBoard?.enabled && <div className="space-y-2">
-                  <p>Личный sandbox не показывается без отдельного разрешения. Введите репозиторий и метку именно той сессии, которой доверяете.</p>
-                  <input aria-label="Личный sandbox" placeholder="Владелец/название sandbox" value={boardRepo} onChange={e=>setBoardRepo(e.target.value)} />
+                {settings.prBoard?.enabled!==false && <div className="space-y-2">
+                  <p>Для личной доски введите метку из панели на своём телефоне. Другие сессии видят только публичную доску ACC.</p>
                   <input aria-label="Метка сессии телефона" placeholder="Метка с телефона" value={boardViewer} onChange={e=>setBoardViewer(e.target.value)} />
                   <button type="button" onClick={()=>{
-                    const sandbox=boardRepo.trim().toLowerCase(),viewer=boardViewer.trim().toUpperCase();
-                    if(!/^ernurreen-rgb\/[a-z0-9][a-z0-9-]{0,65}-astra-sandbox$/.test(sandbox)||!/^[A-F0-9]{16}$/.test(viewer)){
-                      setBoardNote('Нужны разрешённый личный sandbox и полная метка сессии.');return;}
-                    onUpdateSettings({prBoard:{enabled:true,sandbox,viewer}});setBoardNote('Разрешено только указанной сессии.');setBoardViewer('');
-                  }}>Разрешить просмотр этой сессии</button>
-                  {settings.prBoard.viewer && <button type="button" onClick={()=>{onUpdateSettings({prBoard:{enabled:true}});setBoardNote('Доступ отозван.');}}>Отозвать личный доступ</button>}
+                    const ownerSession=boardViewer.trim().toUpperCase();
+                    if(!/^[A-F0-9]{16}$/.test(ownerSession)){setBoardNote('Введите полную метку сессии телефона.');return;}
+                    onUpdateSettings({prBoard:{enabled:true,ownerSession}});setBoardNote('Привязана только указанная сессия.');setBoardViewer('');
+                  }}>Привязать мой телефон</button>
+                  {settings.prBoard?.ownerSession && <button type="button" onClick={()=>{onUpdateSettings({prBoard:{enabled:true}});setBoardNote('Доступ отозван.');}}>Отозвать личный доступ</button>}
                   {boardNote && <p>{boardNote}</p>}
                 </div>}
               </div>

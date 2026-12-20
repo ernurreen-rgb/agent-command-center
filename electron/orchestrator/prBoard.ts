@@ -6,10 +6,10 @@ import {readWithGh} from './prStatus';
 import type {Mission} from './types';
 
 export const PUBLIC_REPO='ernurreen-rgb/agent-command-center';
-export const sandboxRepo=(s:unknown):s is string=>typeof s==='string' && /^ernurreen-rgb\/[a-z0-9][a-z0-9-]{0,65}-astra-sandbox$/.test(s);
+export const PRIVATE_BOARD_REPO='ernurreen-rgb/qarqyn';
 const oid=(v:unknown):v is string=>typeof v==='string' && /^[0-9a-f]{40}$/.test(v);
 const label=(v:unknown):v is string=>typeof v==='string' && /^[A-F0-9]{16}$/.test(v);
-export interface BoardConfig {enabled:boolean; sandbox?:string; viewer?:string}
+export interface BoardConfig {enabled:boolean; ownerSession?:string}
 export interface Viewer {tag?:string; current:()=>boolean}
 export type Verdict='approved'|'changes_requested'|'inconclusive';
 export interface ReviewedSource {repo:string;branch:string;head:string;base?:string}
@@ -19,8 +19,8 @@ export interface BoardRow {repo:string;number:number;head:string;ci:string;verdi
 export interface Board {rows:BoardRow[];unavailable:string[];viewer?:string}
 const empty=():Board=>({rows:[],unavailable:[]});
 export function allowed(repo:string,cfg:BoardConfig|undefined,v:Viewer|undefined) {
-  if(cfg?.enabled!==true || !v?.current())return false;
-  return repo===PUBLIC_REPO || (sandboxRepo(repo) && cfg.sandbox===repo && label(v.tag) && cfg.viewer===v.tag);
+  if(cfg?.enabled===false || !v?.current())return false;
+  return repo===PUBLIC_REPO || (repo===PRIVATE_BOARD_REPO && label(v.tag) && cfg?.ownerSession===v.tag);
 }
 const QUERY=`query Board($name:String!,$after:String){repository(owner:"ernurreen-rgb",name:$name){
 nameWithOwner isPrivate pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
@@ -50,7 +50,7 @@ export function parseReview(output:string) {
 export const reviewFormat='В последней строке укажи только ACC_REVIEW: {"verdict":"approved","openFindings":0} либо changes_requested / inconclusive с числом открытых замечаний. Это отметка ревью, а не приёмка или разрешение на действия.';
 const exec=promisify(execFile);
 export async function reviewedSource(path:string,base:string|undefined,config:BoardConfig|undefined):Promise<ReviewedSource|undefined>{
-  if(config?.enabled!==true || !path)return;
+  if(config?.enabled===false || !path)return;
   // Query only the already selected local mission checkout. Never fetch a remote to establish review identity.
   const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>!/^GIT_/i.test(key)));
   const git=async(...argv:string[])=>(await exec('git',['-C',path,'-c','core.fsmonitor=false','-c','core.untrackedCache=false',...argv],
@@ -58,7 +58,7 @@ export async function reviewedSource(path:string,base:string|undefined,config:Bo
   try {
     const remote=await git('remote','get-url','origin');
     const repo=/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w-]+\/[\w-]+)(?:\.git)?$/.exec(remote)?.[1]?.toLowerCase();
-    if(!repo || !(repo===PUBLIC_REPO || (sandboxRepo(repo)&&repo===config.sandbox)))return;
+    if(!repo || !(repo===PUBLIC_REPO || repo===PRIVATE_BOARD_REPO))return;
     const branch=await git('symbolic-ref','--quiet','--short','HEAD'),head=await git('rev-parse','HEAD');
     if(!text(branch)||!oid(head)||await git('status','--porcelain','--untracked-files=normal'))return;
     return {repo,branch,head,...(text(base)&&branch!==base?{base}:{})};
@@ -90,7 +90,7 @@ export function createBoardReader(read:typeof readWithGh=readWithGh,now=Date.now
   }
   return async (getConfig:()=>BoardConfig|undefined,viewer:Viewer|undefined,missions:()=>Mission[]):Promise<Board>=>{
     const out=empty(),cfg=getConfig();if(!allowed(PUBLIC_REPO,cfg,viewer))return out;
-    const repos=[PUBLIC_REPO,...(cfg?.sandbox && allowed(cfg.sandbox,cfg,viewer)?[cfg.sandbox]:[])];
+    const repos=[PUBLIC_REPO,...(allowed(PRIVATE_BOARD_REPO,cfg,viewer)?[PRIVATE_BOARD_REPO]:[])];
     if(label(viewer?.tag))out.viewer=viewer.tag;
     for(const repo of repos){
       const guard=()=>allowed(repo,getConfig(),viewer);

@@ -42,7 +42,7 @@ export function getDefaultSettings(): AppSettings {
   const defaultProject = os.homedir();
 
   return {
-    prBoard: {enabled:false},
+    prBoard: {enabled:true},
     projectPath: defaultProject,
     missionMode: 'chief',
     pipeline: { workerAgent: 'dots', reviewerAgent: 'antigravity' },

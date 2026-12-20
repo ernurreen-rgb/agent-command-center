@@ -3,10 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {describe,it,expect,vi} from 'vitest';
-import {createBoardReader,parseReview,reviewedSource,PUBLIC_REPO,sandboxRepo, type BoardConfig} from '../electron/orchestrator/prBoard';
+import {createBoardReader,parseReview,reviewedSource,PUBLIC_REPO,PRIVATE_BOARD_REPO, type BoardConfig} from '../electron/orchestrator/prBoard';
 import type {Mission} from '../electron/orchestrator/types';
-const extra='ernurreen-rgb/fixture-astra-sandbox',sha='1'.repeat(40), old='2'.repeat(40),tag='ABCDEF0123456789';
-const cfg:BoardConfig={enabled:true,sandbox:extra,viewer:tag},owner={tag,current:()=>true},guest={...owner,tag:'1111111111111111'};
+const extra=PRIVATE_BOARD_REPO,sha='1'.repeat(40), old='2'.repeat(40),tag='ABCDEF0123456789';
+const cfg:BoardConfig={enabled:true,ownerSession:tag},owner={tag,current:()=>true},guest={...owner,tag:'1111111111111111'};
 const number=(n:number,repo=PUBLIC_REPO)=>({number:n,headRefOid:sha,headRefName:'feature',baseRefName:'main',headRepository:{nameWithOwner:repo},
   commits:{nodes:[{commit:{oid:sha,statusCheckRollup:{state:'SUCCESS'}}}]},title:'example-private-text',body:'FAKE-CREDENTIAL-NOT-FOR-DISPLAY'});
 const page=(repo:string,nodes:any[],next:string|null=null)=>({data:{repository:{nameWithOwner:repo,isPrivate:repo!==PUBLIC_REPO,
@@ -36,14 +36,15 @@ describe('read-only phone PR board',()=>{
       evidence(PUBLIC_REPO,sha,'2025-02-02','changes_requested',3,'main')));
     expect(b.rows.map(r=>[r.number,r.ci,r.openFindings])).toEqual([[4,'UNKNOWN',null],[3,'SUCCESS',null],[2,'SUCCESS',3],[1,'SUCCESS',null]]);
   });
-  it('uses no gh access without auth/opt-in and no private query for a different session even after warm cache',async()=>{
+  it('uses no gh access while disabled or unsigned in and no private query for a different session even after warm cache',async()=>{
     const read=vi.fn(async(a:string[])=>{const r=a.includes('name=agent-command-center')?PUBLIC_REPO:extra;return page(r,[number(1,r)]);});
-    const b=createBoardReader(read);expect((await b(()=>undefined,owner,()=>[])).rows).toEqual([]);
+    const b=createBoardReader(read);expect((await b(()=>({enabled:false}),owner,()=>[])).rows).toEqual([]);
     expect((await b(()=>cfg,undefined,()=>[])).rows).toEqual([]);expect(read).not.toHaveBeenCalled();
     expect((await b(()=>cfg,guest,()=>[])).rows.map(r=>r.repo)).toEqual([PUBLIC_REPO]);expect(read).toHaveBeenCalledTimes(1);
     expect((await b(()=>cfg,owner,()=>[])).rows).toHaveLength(2);
     const guestView=await b(()=>cfg,guest,()=>[]);expect(JSON.stringify(guestView)).not.toContain(extra);expect(read).toHaveBeenCalledTimes(2);
-    for(const s of ['another-owner/fixture-astra-sandbox','ernurreen-rgb/production','https://invalid/','--other'])expect(sandboxRepo(s)).toBe(false);
+    const unsupported=await b(()=>({enabled:true,sandbox:'another-owner/fixture-astra-sandbox',viewer:tag}),owner,()=>[]);
+    expect(unsupported.rows.map(r=>r.repo)).toEqual([PUBLIC_REPO]);
   });
   it('loses private rows on revoke while preparing /api/status and does not read a next page',async()=>{
     let config=cfg;const read=vi.fn(async(a:string[])=>{
