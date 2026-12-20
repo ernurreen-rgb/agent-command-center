@@ -56,6 +56,7 @@ export function getDefaultSettings(): AppSettings {
     uiZoom: 100,
     quotaWarningThreshold: 90,
     autoQuotaFallback: true,
+    prAutoSync: false,
     dotsBridge: {
       enabled: false,
       port: 47821,
