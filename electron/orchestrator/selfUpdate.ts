@@ -2,6 +2,7 @@
 // It has no ACC imports and never runs npm in the running installation.
 import fs from 'node:fs';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {execFile, fork, spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 const exec=promisify(execFile), f=fs.promises;
@@ -41,10 +42,11 @@ export interface UpdateInputs {
   // Test seams for a local bare repository and fake builder; not reachable through IPC/settings.
   eligible?:(url:string)=>boolean;
   build?:(candidate:string)=>Promise<void>;
+  fixtureError?:(phase:string,error:unknown)=>void;
 }
 export async function prepareIdleUpdate(input:UpdateInputs):Promise<'skipped'|'staged'|'failed'> {
   if(!input.idle()) return 'skipped';
-  let stage='',retain=false,target='';
+  let stage='',retain=false,target='',phase='preflight';
   try {
     const root=await f.realpath(input.root);
     if(!await regularDir(path.join(root,'.git')) || handoffActive(root))return 'skipped';
@@ -54,6 +56,7 @@ export async function prepareIdleUpdate(input:UpdateInputs):Promise<'skipped'|'s
     if(!(input.eligible??canonical)(await g('remote','get-url','origin')) ||
        await g('symbolic-ref','--quiet','HEAD')!=='refs/heads/main' ||
        await g('status','--porcelain') || await g('ls-files','--','dist','dist-electron','node_modules')) return 'skipped';
+    phase='pin target';
     const base=await g('rev-parse','HEAD');
     await g('fetch','--no-tags','--no-recurse-submodules','origin','refs/heads/main:refs/remotes/origin/main');
     target=await g('rev-parse','refs/remotes/origin/main');
@@ -62,11 +65,17 @@ export async function prepareIdleUpdate(input:UpdateInputs):Promise<'skipped'|'s
     for(const dir of ['dist','dist-electron','node_modules']) if(!await regularDir(path.join(root,dir)))return 'skipped';
     const dependencies=(await g('rev-parse',base+':package-lock.json'))!==(await g('rev-parse',target+':package-lock.json'));
     const candidate=path.join(stage,'candidate');
-    await git(stage,['clone','--quiet','--no-checkout','--no-hardlinks','--no-recurse-submodules',root,candidate],hooks);
+    phase='clone candidate';
+    // Unambiguous file transport for Windows drive letters, UNC names and spaces.
+    const source=pathToFileURL(root).href;
+    await git(stage,['clone','--quiet','--no-checkout','--no-hardlinks','--no-recurse-submodules',source,candidate],hooks);
     // A clone of local main need not contain an object reachable only from its remote-tracking ref.
-    await git(candidate,['fetch','--quiet','--no-tags',root,'refs/remotes/origin/main'],hooks);
+    phase='fetch candidate';
+    await git(candidate,['fetch','--quiet','--no-tags',source,'refs/remotes/origin/main'],hooks);
+    phase='check out target';
     await git(candidate,['checkout','--quiet','--detach',target],hooks);
     if(await git(candidate,['rev-parse','HEAD'],hooks)!==target || !input.idle()) return 'skipped';
+    phase='build candidate';
     if(input.build) await input.build(candidate);
     else {
       if(!path.isAbsolute(input.node) || !await regularFile(input.node)) throw Error('Standalone Node is unavailable.');
@@ -77,16 +86,18 @@ export async function prepareIdleUpdate(input:UpdateInputs):Promise<'skipped'|'s
         await exec(input.node,[npm,...argv],{cwd:candidate,windowsHide:true,timeout:15*60_000,maxBuffer:8*1024*1024});
       }
     }
+    phase='verify staged files';
     for(const file of ['dist/index.html','dist-electron/main.js','dist-electron/preload.js','node_modules/electron/dist/electron.exe'])
       if(!await regularFile(path.join(candidate,file))) throw Error('Missing staged runtime.');
     if(!input.idle())return 'skipped';
     await g('fetch','--no-tags','--no-recurse-submodules','origin','refs/heads/main:refs/remotes/origin/main');
     if(!input.idle() || await g('rev-parse','HEAD')!==base || await g('status','--porcelain') ||
       await g('rev-parse','refs/remotes/origin/main')!==target) return 'skipped';
+    phase='handoff';
     const plan={root,stage,base,target,dependencies,parentPid:process.pid};
     retain=await input.handoff(plan);
     return retain?'staged':'skipped';
-  } catch {input.failed('Не удалось подготовить обновление. Текущая версия продолжает работать.',target);return 'failed';}
+  } catch(error) {input.fixtureError?.(phase,error);input.failed('Не удалось подготовить обновление. Текущая версия продолжает работать.',target);return 'failed';}
   finally {if(stage&&!retain) await f.rm(stage,{recursive:true,force:true}).catch(()=>{});}
 }
 
