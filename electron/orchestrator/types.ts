@@ -286,10 +286,13 @@ export interface AgentRunLog {
   errorText?: string;
   streamLines: string[];
   streamTotalCount?: number;
+  publicProgress?: { at: string; text: string }[];
   usage?: UsageMetrics;
 }
 
 export interface Mission {
+  /** Standalone Duet → Dots turn; never continue it through a local chief. */
+  dotsWorkerOnly?: boolean;
   /** Absent only on records written before mission modes were introduced. */
   missionMode?: MissionMode;
   pipeline?: MissionPipeline;

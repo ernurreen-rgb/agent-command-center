@@ -68,6 +68,8 @@ interface StoredToken {
 interface StoredSubscription {
   id: string;
   agent?: CloudBridgeAgent;
+  /** Was this subscription registered with a credential dedicated to its endpoint? */
+  scoped?: boolean;
   eventName: string;
   channel: string;
   url: string;
@@ -96,6 +98,7 @@ export interface DotsTaskRecord {
   workspacePath: string;
   createdAt: string;
   status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'aborted';
+  workerOnly?: boolean;
   progressLines: string[];
   response?: string;
 }
@@ -515,14 +518,15 @@ export function getMcpToolsForAgent(agent: CloudBridgeAgent) {
     },
     {
       name: 'delegate_to_local_agent',
-      description:
-        'Delegate a local repository coding, review, or testing task directly to a local AI harness running on the user desktop (claude, codex, or antigravity) via Agent Command Center.',
+      description: agent === 'duet'
+        ? 'Delegate to a local ACC agent, or use dots to enqueue a standalone cloud worker. For dots, returns mission_id immediately; follow get_mission_feed. Model selection is not supported.'
+        : 'Delegate a local repository coding, review, or testing task directly to a local AI harness running on the user desktop (claude, codex, or antigravity) via Agent Command Center.',
       inputSchema: {
         type: 'object',
         properties: {
-          target_agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
+          target_agent: { type: 'string', enum: agent === 'duet' ? ['claude', 'codex', 'antigravity', 'dots'] : ['claude', 'codex', 'antigravity'] },
           task_title: { type: 'string', description: 'Short 3-8 word task title' },
-          prompt: { type: 'string', description: 'Detailed instructions for the local agent' },
+          prompt: { type: 'string', description: 'Detailed instructions for the selected agent' },
         },
         required: ['target_agent', 'task_title', 'prompt'],
       },
@@ -1360,6 +1364,14 @@ export class DotsBridgeServer {
     this.callbacks.onStatusChanged();
   }
 
+  hasReverseDelegation(): boolean {
+    return Array.from(this.tasks.values()).some(t => t.targetAgent === 'duet' && t.from === 'dots' && this.waiters.has(t.id));
+  }
+
+  hasScopedDotsConnection(): boolean {
+    return this.state.tokens.some(t => (t.agent ?? 'dots') === 'dots' && t.expiresAt > Date.now());
+  }
+
   dispatchTask(params: {
     targetAgent?: CloudBridgeAgent;
     missionId: string;
@@ -1370,6 +1382,7 @@ export class DotsBridgeServer {
     projectPath: string;
     /** Where the local agents work for this mission (its worktree); defaults to projectPath. */
     workspacePath?: string;
+    workerOnly?: boolean;
     receiptOnly?: boolean;
     onProgress?: (line: string) => void;
   }): {
@@ -1393,6 +1406,7 @@ export class DotsBridgeServer {
       workspacePath: params.workspacePath || params.projectPath,
       createdAt: new Date().toISOString(),
       status: 'pending',
+      workerOnly: params.workerOnly,
       progressLines: [],
     };
     this.tasks.set(taskId, record);
@@ -1436,7 +1450,7 @@ export class DotsBridgeServer {
   ): Promise<void> {
     const tag = task.targetAgent === 'duet' ? '[duet]' : '[dots]';
     const subs = this.state.subscriptions.filter(
-      (s) => s.eventName === 'app.message.created' && (s.agent ?? 'dots') === task.targetAgent
+      (s) => s.eventName === 'app.message.created' && (s.agent ?? 'dots') === task.targetAgent && (!task.workerOnly || s.scoped)
     );
     if (subs.length === 0) {
       // Optional outbound wake-up webhook for Claude Duet (e.g. Claude Code Routine /fire trigger)
@@ -2418,7 +2432,7 @@ export class DotsBridgeServer {
             }
           }
 
-          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential);
+          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential, Boolean(oauth && cloudAgent === 'dots' && (oauth.agent ?? 'dots') === 'dots'));
           if (rpcRes === null) {
             res.writeHead(202);
             res.end();
@@ -2454,7 +2468,8 @@ export class DotsBridgeServer {
       params?: Record<string, unknown>;
     },
     cloudAgent: CloudBridgeAgent,
-    duetCredential: boolean
+    duetCredential: boolean,
+    dotsCredential: boolean
   ): Promise<unknown | null> {
     const { id, method, params = {} } = msg;
 
@@ -2508,7 +2523,7 @@ export class DotsBridgeServer {
     if (method === 'tools/call') {
       const toolName = String(params.name || '');
       const args = (params.arguments ?? {}) as Record<string, unknown>;
-      const result = await this.executeTool(toolName, args, cloudAgent, duetCredential);
+      const result = await this.executeTool(toolName, args, cloudAgent, duetCredential, dotsCredential);
       return {
         jsonrpc: '2.0',
         id,
@@ -2622,6 +2637,7 @@ export class DotsBridgeServer {
       this.state.subscriptions.push({
         id: subId,
         agent: cloudAgent,
+        scoped: duetCredential || dotsCredential,
         eventName,
         channel,
         url: callbackUrl,
@@ -2668,10 +2684,24 @@ export class DotsBridgeServer {
     name: string,
     args: Record<string, unknown>,
     cloudAgent: CloudBridgeAgent,
-    duetCredential: boolean
+    duetCredential: boolean,
+    dotsCredential: boolean
   ): Promise<unknown> {
     const tag = cloudAgent === 'duet' ? '[duet]' : '[dots]';
     const agentDisplay = cloudAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+
+    // Dots has one shared MCP identity, not one credential per job. During a direct
+    // turn reserve it for queue delivery; never trust a caller-supplied parent or role.
+    const worker = Array.from(this.tasks.values()).find(t => t.workerOnly && this.waiters.has(t.id));
+    if (worker && !duetCredential) {
+      if (dotsCredential && name === 'get_connection_status') {
+        return { connected: true, agent: 'dots', worker_only: true };
+      }
+      if (!dotsCredential || !['get_pending_tasks', 'report_task_progress', 'reply_to_task'].includes(name) ||
+          (name !== 'get_pending_tasks' && args.task_id !== worker.id)) {
+        return { ok: false, error: 'Standalone Dots worker: only its queue, progress and reply are available.' };
+      }
+    }
 
     if (name === 'get_connection_status') {
       const team = await this.callbacks.onGetTeamStatus();
@@ -2688,7 +2718,8 @@ export class DotsBridgeServer {
     if (name === 'get_pending_tasks') {
       const pending = Array.from(this.tasks.values()).filter(
         (t) =>
-          t.targetAgent === cloudAgent &&
+          t.targetAgent === cloudAgent && (!t.workerOnly || dotsCredential) &&
+          (!worker || cloudAgent !== 'dots' || t.id === worker.id) &&
           (t.status === 'pending' || t.status === 'in_progress')
       );
       return {
@@ -2712,12 +2743,12 @@ export class DotsBridgeServer {
       const taskId = String(args.task_id || '');
       const message = String(args.message || '').trim();
       const task = this.tasks.get(taskId);
-      if (!task || task.targetAgent !== cloudAgent) {
+      if (!task || task.targetAgent !== cloudAgent || !this.waiters.has(taskId) || (task.workerOnly && !dotsCredential)) {
         return { ok: false, error: `Unknown task_id: ${taskId}` };
       }
       task.status = 'in_progress';
       if (message) {
-        task.progressLines.push(message);
+        if (!task.workerOnly) task.progressLines.push(message);
         this.waiters.get(taskId)?.onProgress?.(`[progress] ${message}`);
       }
       const nowIso = new Date().toISOString();
@@ -2735,12 +2766,12 @@ export class DotsBridgeServer {
       const response = String(args.response || '').trim();
       const status = String(args.status || 'completed') === 'failed' ? 'failed' : 'completed';
       const task = this.tasks.get(taskId);
-      if (!task || task.targetAgent !== cloudAgent) {
+      if (!task || task.targetAgent !== cloudAgent || !this.waiters.has(taskId) || (task.workerOnly && !dotsCredential)) {
         return { ok: false, error: `Unknown task_id: ${taskId}` };
       }
 
       task.status = status;
-      task.response = response;
+      if (!task.workerOnly) task.response = response;
       const waiter = this.waiters.get(taskId);
       if (waiter) {
         this.waiters.delete(taskId);
@@ -2762,6 +2793,10 @@ export class DotsBridgeServer {
 
     if (name === 'delegate_to_local_agent') {
       const target = String(args.target_agent || '') as AgentId;
+      if (target === 'dots') {
+        if (!duetCredential || !this.callbacks.onCloudControl) return { ok: false, error: 'A Duet-specific credential is required for a direct Dots task.' };
+        return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, name, args });
+      }
       if (!['claude', 'codex', 'antigravity'].includes(target)) {
         return { ok: false, error: 'target_agent must be claude, codex, or antigravity' };
       }

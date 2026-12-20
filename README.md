@@ -69,3 +69,23 @@ Or launch directly via `launch.cmd`.
 
 ### Панель статуса для телефона
 Скопируйте URL из настроек облачного моста ACC. На телефоне по HTTPS откройте именно этот URL, затем введите действующий access token ACC или ключ Duet в форму. Не передавайте секрет в URL. Публичный мост требует входа; исключение для локальной разработки относится только к loopback без прокси. Панель показывает состояние, но не выполняет команды и не принимает решения. Сессия просмотра действует не дольше 12 часов; отзыв, замена или истечение срока исходного ключа/токена немедленно закрывает доступ. Пять неудачных входов с одного сетевого адреса вызывают минутную паузу (за одним прокси адрес может быть общим).
+
+### Duet → OpenAI Dots (one cloud worker, no local chief)
+
+On `/mcp/duet` use either `delegate_to_local_agent(target_agent="dots", task_title=…, prompt=…)`
+or `start_mission(chief_agent="dots", prompt=…, title=…)`. Both **enqueue** one new mission and
+immediately return `mission_id`; they do not synchronously return the worker's answer. Poll
+`get_mission_feed(mission_id)` for progress and the result. The usual Duet terminal notification
+is sent if enabled. To follow up, start a new task. Existing local targets retain their previous behavior.
+
+Use the Duet-specific key or Duet OAuth and connect the Dots OAuth client. ACC must have Dots
+enabled, remote tasks unpaused, and any configured desktop confirmation must succeed. Only the
+selected project's path and supplied task are sent, not a checkout, diff or shared project memory.
+Dots receives `from: duet` on its existing MCP queue. Re-subscribe using Dots OAuth to enable
+push delivery on older installations; authenticated polling works without a subscription.
+
+The bridge protocol has **no model/effort selection**: ACC cannot request or attest “6.2 Astra
+Ultra” per task. The connected Dots runtime chooses its execution configuration, not ACC.
+There is no local CLI fallback. The shared Dots endpoint is reserved for this worker's pending
+task, progress, and final reply while it is running; it cannot launch another mission or answer
+an ACC approval. The desktop and authenticated Duet can still stop the mission.

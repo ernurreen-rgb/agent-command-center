@@ -227,7 +227,7 @@ export class OrchestratorEngine {
         if (!gate.ok) {
           return { ok: false, agent: targetAgent, output: '', error: gate.error };
         }
-        let mission = this.store.getMissions().find((m) => !m.archived);
+        let mission = this.store.getMissions().find((m) => !m.archived && !m.dotsWorkerOnly);
         if (mission?.missionMode === 'pipeline') {
           return { ok: false, agent: targetAgent, output: '', error: 'Pipeline roles are dispatched only by the mission controller.' };
         }
@@ -253,7 +253,7 @@ export class OrchestratorEngine {
         this.handleCloudControl(sourceAgent, name, args, duetCredential),
       onSendReport: async ({ sourceAgent, ...payload }) => {
         const cloudAuthor: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
-        let mission = this.store.getMissions().find((m) => !m.archived);
+        let mission = this.store.getMissions().find((m) => !m.archived && !m.dotsWorkerOnly);
         if (!mission) {
           mission = this.createMission({
             title: payload.title.slice(0, 50),
@@ -627,7 +627,8 @@ export class OrchestratorEngine {
   ): Promise<{ ok: boolean; error?: string }> {
     const rc = this.store.getSettings().remoteControl;
     const who = source === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
-    if (rc?.paused) {
+    summary = this.cleanPublicText(summary);
+    if (this.isShutdown || !rc || rc.paused) {
       void this.driveSync?.logRemote(`${who} · ${action} · ОТКЛОНЕНО (пауза) · ${summary.slice(0, 200)}`);
       return { ok: false, error: 'Remote tasks are paused in Agent Command Center (kill switch is on).' };
     }
@@ -641,6 +642,11 @@ export class OrchestratorEngine {
         void this.driveSync?.logRemote(`${who} · ${action} · ОТКЛОНЕНО на ПК · ${summary.slice(0, 200)}`);
         return { ok: false, error: 'The user declined this remote task at the desktop.' };
       }
+    }
+    // An owner can pause or quit ACC while the desktop approval dialog is open.
+    if (this.isShutdown || this.store.getSettings().remoteControl?.paused !== false) {
+      void this.driveSync?.logRemote(`${who} · ${action} · ОТКЛОНЕНО (пауза/остановка)`);
+      return { ok: false, error: 'Remote tasks are paused or ACC is shutting down.' };
     }
     void this.driveSync?.logRemote(`${who} · ${action} · ${summary.slice(0, 300)}`);
     return { ok: true };
@@ -664,6 +670,41 @@ export class OrchestratorEngine {
     const source: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
     const str = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : String(v));
 
+    const settings = this.store.getSettings();
+    const directDots = (name === 'delegate_to_local_agent' && args.target_agent === 'dots') ||
+      (name === 'start_mission' && (args.chief_agent === 'dots' ||
+        (args.chief_agent === undefined && settings.chiefAgent === 'dots' &&
+          (args.mission_mode ?? settings.missionMode) !== 'pipeline')));
+    if (directDots) {
+      if (source !== 'duet' || !duetCredential) return { ok: false, error: 'A Duet-specific credential is required for a direct Dots task.' };
+      if (args.mission_mode !== undefined && args.mission_mode !== 'chief') {
+        return { ok: false, error: 'Standalone Dots tasks cannot use pipeline mode.' };
+      }
+      if (['model', 'dots_model', 'mode', 'dots_mode', 'effort', 'reasoning_effort'].some(k => k in args)) {
+        return { ok: false, error: 'The Dots MCP task queue has no model or effort selector.' };
+      }
+      const prompt = typeof args.prompt === 'string' ? this.cleanPublicText(args.prompt.trim()) : '';
+      if (!prompt) return { ok: false, error: 'prompt is required.' };
+      const rawTitle = name === 'delegate_to_local_agent' ? args.task_title : args.title;
+      const title = shortPublic(rawTitle || prompt, 80, value => this.cleanPublicText(value));
+      // This route publishes only the selected project's label/path, never an arbitrary local path,
+      // attachments, project memory or Git diff. No local checkout is opened.
+      const project = settings.projectPath;
+      if (args.project_path !== undefined && (typeof args.project_path !== 'string' ||
+          !project || path.resolve(args.project_path) !== path.resolve(project))) {
+        return { ok: false, error: 'For standalone Dots tasks select the project in ACC first.' };
+      }
+      const gate = await this.gateRemoteRun('duet', name, `Duet → Dots · ${title}\nПроект: ${project}\n${prompt.slice(0, 600)}`);
+      if (!gate.ok) return gate;
+      return this.startStandaloneDots(title, prompt, project);
+    }
+
+    if (name === 'send_directive' && settings.chiefAgent === 'dots') {
+      const mission = this.store.getMission(str(args.mission_id));
+      if (mission && (mission.missionMode ?? settings.missionMode) !== 'pipeline') {
+        return { ok: false, error: 'Use a new authenticated standalone Dots mission for this follow-up.' };
+      }
+    }
     if (name === 'answer_approval' && !duetCredential && this.store.getMissions().some((m) =>
       m.pipeline?.approvalId === str(args.approval_id))) {
       return { ok: false, error: 'Используйте подключение с ключом или OAuth Claude Duet, либо подтвердите на рабочем столе.' };
@@ -755,7 +796,8 @@ export class OrchestratorEngine {
         const prompt = str(args.prompt).trim();
         if (!prompt) return { ok: false, error: 'prompt is required.' };
         const chief = str(args.chief_agent) as AgentId;
-        const chiefAgent = (['claude', 'codex', 'antigravity'] as AgentId[]).includes(chief) ? chief : undefined;
+        if (args.chief_agent !== undefined && !['claude', 'codex', 'antigravity'].includes(chief)) return { ok: false, error: 'Unknown chief_agent.' };
+        const chiefAgent = chief || undefined;
         const projectPath = str(args.project_path).trim() || undefined;
         if (projectPath && !fs.existsSync(projectPath)) {
           return { ok: false, error: `Project folder not found on the PC: ${projectPath}` };
@@ -962,6 +1004,36 @@ export class OrchestratorEngine {
     return { ok: true };
   }
 
+  private startStandaloneDots(title: string, prompt: string, project: string) {
+    const settings = this.store.getSettings();
+    if (this.isShutdown || settings.remoteControl?.paused !== false || project !== settings.projectPath) {
+      return { ok: false, error: 'ACC paused, stopped, or the selected project changed.' };
+    }
+    const bridge = this.dotsBridge.getStatus();
+    if (!settings.agents.dots.enabled || !bridge.running || !this.dotsBridge.hasScopedDotsConnection()) {
+      return { ok: false, error: 'Enable Dots and connect its scoped OAuth client in ACC first.' };
+    }
+    if (this.dotsBridge.hasReverseDelegation() || bridge.pendingTasksCount || ['working', 'waiting_approval'].includes(this.liveAgents.dots.state)) {
+      return { ok: false, error: 'Dots is busy. Finish the current turn first.' };
+    }
+
+    // Reserve and dispatch synchronously after the gate. Neither a local chief, a
+    // shared active mission nor automatic quota fallback participates in this handoff.
+    const m = this.createMission({ title, projectPath: project, chiefAgent: 'dots', workspaceMode: 'direct', missionMode: 'chief' });
+    m.dotsWorkerOnly = true;
+    m.remoteSource = 'duet';
+    const directive: DirectiveItem = { id: `dir_${crypto.randomBytes(5).toString('hex')}`, createdAt: new Date().toISOString(),
+      missionId: m.id, text: prompt, chiefAgent: 'dots', targetAgent: 'dots', source: 'duet', isDirect: true, workspaceMode: 'direct' };
+    m.directives.push(directive);
+    m.status = 'running';
+    m.updatedAt = directive.createdAt;
+    this.store.upsertMission(m);
+    this.dotsBridge.resetDuetWakeCooldownIfNotRateLimited();
+    void this.executeDirectTurn(m.id, directive);
+    this.callbacks.onFocusMission?.(m.id);
+    return { ok: true, agent: 'dots', mission_id: m.id, project_path: project, project_name: projectNameFromPath(project), queued: true };
+  }
+
   private async runCloudAgentTurn(params: {
     targetAgent: CloudBridgeAgent;
     missionId: string;
@@ -987,6 +1059,7 @@ export class OrchestratorEngine {
       prompt: params.prompt,
       projectPath: mission?.projectPath || workspacePath,
       workspacePath,
+      workerOnly: mission?.dotsWorkerOnly,
       onProgress: (line) => {
         if (collecting) beforeSession.push(line);
         else this.pushStreamLine(params.missionId, params.runLog, line);
@@ -1586,6 +1659,7 @@ export class OrchestratorEngine {
     const settings = this.store.getSettings();
     let mission = params.missionId ? this.store.getMission(params.missionId) : undefined;
 
+    if (mission?.dotsWorkerOnly) return { ok: false, missionId: mission.id, error: 'Start a new standalone Dots task for a follow-up.' };
     const mode = params.missionMode ?? mission?.missionMode ?? settings.missionMode;
     if (mode !== 'chief' && mode !== 'pipeline') return { ok: false, missionId: mission?.id || '', error: 'Неизвестный режим миссии.' };
     if (mission?.directives.length && (mission.missionMode ?? 'chief') !== mode) {
@@ -1727,6 +1801,9 @@ export class OrchestratorEngine {
 
     const settings = this.store.getSettings();
     const target = params.targetAgent;
+    if (params.missionId && this.store.getMission(params.missionId)?.dotsWorkerOnly) {
+      return { ok: false, missionId: params.missionId, error: 'Start a new standalone Dots task for a follow-up.' };
+    }
     if (params.missionId && this.store.getMission(params.missionId)?.missionMode === 'pipeline') {
       return { ok: false, missionId: params.missionId, error: 'В конвейере отправьте директиву, а не прямое сообщение агенту.' };
     }
@@ -1809,14 +1886,14 @@ export class OrchestratorEngine {
     const runId = `run_${crypto.randomBytes(5).toString('hex')}`;
 
     const attachmentBlock = this.formatAttachmentsBlock(directive.attachments, target);
-    const contextBlock = this.buildProjectContextBlock(mission.projectPath);
+    const contextBlock = mission.dotsWorkerOnly ? '' : this.buildProjectContextBlock(mission.projectPath);
     const displayLabel =
       directive.text ||
       (directive.attachments && directive.attachments.length > 1
         ? `Скриншоты (${directive.attachments.length})`
         : 'Скриншот');
     const userPayload = directive.text ? `\n\n${directive.text}` : '';
-    const prompt = existingSession
+    const prompt = mission.dotsWorkerOnly ? directive.text : existingSession
       ? `DIRECT MESSAGE FROM USER (continuation in mission "${mission.title}"):${contextBlock}${userPayload}${attachmentBlock}\n\nRespond clearly in the same language as the conversation.`
       : `You are ${this.cliStatuses[target].name} (${settings.agents[target].role}) responding directly to the user inside Agent Command Center.\nWorkspace: ${cwd}${contextBlock}\n\nUSER MESSAGE:${userPayload}${attachmentBlock}\n\nRespond clearly in the same language as the conversation.`;
 
@@ -1825,7 +1902,7 @@ export class OrchestratorEngine {
       missionId,
       agent: target,
       isChief: false,
-      taskTitle: `Прямой запрос: ${this.cleanPublicText(displayLabel).slice(0, 60)}`,
+      taskTitle: mission.dotsWorkerOnly ? mission.title : `Прямой запрос: ${this.cleanPublicText(displayLabel).slice(0, 60)}`,
       prompt: directive.text || displayLabel,
       cwd,
       worktreeBranch: mission.worktreeBranch,
@@ -1864,7 +1941,7 @@ export class OrchestratorEngine {
             targetAgent: target,
             missionId,
             runId,
-            from: 'user',
+            from: directive.source ?? 'user',
             title: runLog.taskTitle,
             prompt,
             runLog,
@@ -1911,6 +1988,10 @@ export class OrchestratorEngine {
       this.unregisterKiller(missionId, runId, killHandle);
     }
 
+    if (mission.dotsWorkerOnly) {
+      result.outputText = this.cleanPublicText(result.outputText);
+      if (result.errorText) result.errorText = this.cleanPublicText(result.errorText);
+    }
     const freshMission = this.store.getMission(missionId);
     runLog.finishedAt = new Date().toISOString();
     runLog.outputText = result.outputText;
@@ -1927,7 +2008,7 @@ export class OrchestratorEngine {
 
     const replyBody = result.ok
       ? result.outputText || 'Задача выполнена без текстового комментария.'
-      : [result.errorText || 'Ошибка выполнения.', result.outputText].filter(Boolean).join('\n\n');
+      : Array.from(new Set([result.errorText || 'Ошибка выполнения.', result.outputText].filter(Boolean))).join('\n\n');
     if (!result.aborted) {
       if (!freshMission.messages) freshMission.messages = [];
 
@@ -1936,7 +2017,7 @@ export class OrchestratorEngine {
         missionId,
         createdAt: runLog.finishedAt,
         from: target,
-        to: 'user',
+        to: directive.source ?? 'user',
         kind: 'direct_reply',
         title: `Прямой ответ (${this.cliStatuses[target].name})`,
         body: replyBody,
@@ -2459,6 +2540,7 @@ ${directiveBody}`;
     let target = payload.targetAgent;
     let fallbackNote = '';
 
+    if (mission.dotsWorkerOnly) return { ok: false, agent: target, output: '', error: 'Standalone Dots missions do not delegate.' };
     if (mission.missionMode === 'pipeline' && !step) {
       return { ok: false, agent: target, output: '', error: 'Pipeline roles are dispatched only by the mission controller.' };
     }
@@ -2956,6 +3038,11 @@ Be thorough, verify your changes when possible, and return a clear technical sum
     const ts = new Date().toISOString();
     // This sink accepts only explicitly public event families.
     this.runLogger.event(runLog.id, line, ts);
+    if (line.startsWith('[progress] ') && this.store.getMission(missionId)?.dotsWorkerOnly) {
+      const progress = runLog.publicProgress ??= [];
+      progress.push({ at: ts, text: clipVisible(line.slice(11), 1000) });
+      if (progress.length > 40) progress.shift();
+    }
     runLog.streamTotalCount = (runLog.streamTotalCount ?? runLog.streamLines.length) + 1;
     runLog.streamLines.push(line);
     if (runLog.streamLines.length > 1500) {

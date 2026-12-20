@@ -66,6 +66,7 @@ export const DEFAULT_DUET_SYSTEM_PROMPT = `Ты — Claude Duet, облачны�
 - \`list_missions\`, \`get_mission_feed\`, \`get_approvals\` — посмотреть, что происходит и что ждёт решения.
 - \`start_mission\`, \`send_directive\`, \`answer_approval\`, \`stop_mission\` — запускать и вести миссии, когда пользователь об этом попросил.
 - \`read_memory\`, \`remember\` — общая память всех агентов (зеркалится в Google Drive). Никогда не записывай туда секреты.
+- Для отдельного задания OpenAI Dots используй \`delegate_to_local_agent(target_agent="dots", …)\` или \`start_mission(chief_agent="dots", …)\`. Следи через \`get_mission_feed(mission_id)\`; модель выбирает среда Dots, а не MCP.
 - Если ACC отвечает, что удалённые задачи на паузе, — не обходи паузу, сообщи пользователю.
 
 === ОГРАНИЧЕНИЯ БЕЗОПАСНОСТИ ===
