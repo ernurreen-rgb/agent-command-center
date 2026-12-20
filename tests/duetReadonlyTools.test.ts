@@ -1,3 +1,4 @@
+import { parseAllDocuments } from 'yaml';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -49,6 +50,11 @@ import { DotsBridgeServer, type DotsBridgeCallbacks } from '../electron/orchestr
 import { DEFAULT_DUET_SYSTEM_PROMPT } from '../electron/orchestrator/cloudPrompts';
 import { isLegacyDefaultPrompt, LEGACY_DEFAULT_PROMPT_SHA256 } from '../electron/orchestrator/cloudMcp';
 import { READONLY_PROJECT_TOOLS, getCloudControlToolDefs } from '../electron/orchestrator/remoteControl';
+
+vi.mock('yaml', async (original) => {
+  const yaml = await original<typeof import('yaml')>();
+  return { ...yaml, parseAllDocuments: vi.fn(yaml.parseAllDocuments) };
+});
 
 let temp: string, dir: string, root: ProjectRoot;
 // Only inert synthetic data. No credentials, real Drive or host worktrees.
@@ -1507,12 +1513,107 @@ describe('PR 4 consent and disclosure regressions', () => {
       expect((await searchProject(root, { query: term })).matches).toMatchObject([{ path, line }]);
     }
   });
+  it.each([
+    ['line-start Python', 'config.py', 'API_TOKEN = r"""', '"""'],
+    ['typed Python', 'config.py', 'api_key: str = """', '"""'],
+    ['Python mapping', 'config.py', 'settings["api_key"] = """', '"""'],
+    ['mid-line Python', 'config.py', "configure(3, password='''", "'''"],
+    ['TOML basic', 'settings.toml', '"api_key" = """', '"""'],
+    ['TOML literal', 'settings.toml', "api_key = '''", "'''"],
+    ['exported environment example', 'example.txt', 'export APP_PASSWORD="""', '"""'],
+  ])('withholds a complete triple-quoted %s field before paging and searching', async (_, path, open, close) => {
+    const other = close === '"""' ? "'''" : '"""';
+    const rows = [open + 'fixture-private-1', 'fixture-private-2 ' + close[0] + ' ' + other,
+      'fixture-private-3 ' + close.slice(0, 2), 'fixture-private-4' + close, 'public_end = 42'];
+    put(path, rows.join('\r\n'));
+    const whole = await readProjectFile(root, {path});
+    expect(whole.lines_returned).toBe(rows.length);
+    expect(whole.content).not.toContain('fixture-private');
+    expect(whole.content.split('\n')[4]).toBe(rows[4]);
+    expect((await readProjectFile(root, {path, start_line:2, max_lines:2})).content).toBe('\n');
+    expect((await searchProject(root, {query:'fixture-private'})).count).toBe(0);
+    expect((await searchProject(root, {query:'public_end'})).matches).toMatchObject([{path,line:5}]);
+  });
+  it('keeps tracking adjacent triple strings and withholds unterminated input to EOF', async () => {
+    const path = 'examples.py';
+    put(path, ['configure(password="""fixture-private', 'fixture-private \\""" more',
+      'fixture-private""", api_key=' + "'''fixture-private", 'fixture-private'].join('\n'));
+    expect((await readProjectFile(root, {path})).content).not.toContain('fixture-private');
+    expect((await searchProject(root, {query:'fixture-private'})).count).toBe(0);
+  });
+  it('masks only selected source spans, including duplicate and late JSON roles', async () => {
+    const path = 'manifest.json';
+    const rows = [
+      '{"meta":{"value":[', '  7, null], "name":"API_TOKEN","name":"public"},',
+      ' "manifest":{"data":{"a":false}, "kind":"Secret","label":"public"},',
+      ' "credentials":true,"pwd":1e2,"password":null,"api\\u005fkey":"sample",',
+      ' "list":["visible \\"quoted\\" text","APP_PASSWORD=fixture-private",1.00],',
+      ' "last":"visible\\u0020ending"}',
+    ];
+    put(path, rows.join('\r\n'));
+    expect((await readProjectFile(root,{path})).content).toBe([
+      '{"meta":{"value":[REDACTED]', ', "name":"API_TOKEN","name":"public"},',
+      ' "manifest":{"data":[REDACTED], "kind":"Secret","label":"public"},',
+      ' "credentials":[REDACTED],"pwd":[REDACTED],"password":[REDACTED],"api\\u005fkey":[REDACTED],',
+      ' "list":["visible \\"quoted\\" text",[REDACTED],1.00],', rows[5],
+    ].join('\n'));
+    expect((await searchProject(root,{query:'fixture-private'})).matches).toEqual([]);
+  });
+  it('classifies near-limit JSON for read and search without building a YAML syntax tree', async () => {
+    const path = 'large.json', row = '  {"label":"' + 'public fixture '.repeat(36) + '","value":42},\n';
+    const n = Math.floor((2 * 1024 * 1024 - 160) / Buffer.byteLength(row));
+    const source = '[\n' + row.repeat(n) + '{"pwd":"fixture-private","label":"final-public"}\n]';
+    expect(Buffer.byteLength(source)).toBeGreaterThan(2_090_000);
+    put(path, source);
+    // A deterministic parser-route regression rather than a wall-clock limit on shared CI.
+    const yaml = vi.mocked(parseAllDocuments);
+    put('control.yaml','label: ordinary');
+    await readProjectFile(root,{path:'control.yaml'});
+    expect(yaml).toHaveBeenCalled();
+    yaml.mockClear();
+    expect((await readProjectFile(root,{path,start_line:n+2,max_lines:1})).content)
+      .toBe('{"pwd":[REDACTED],"label":"final-public"}');
+    expect((await searchProject(root,{glob:path,query:'fixture-private'})).matches).toEqual([]);
+    expect((await searchProject(root,{glob:path,query:'final-public'})).matches).toMatchObject([{path,line:n+2}]);
+    expect(yaml).not.toHaveBeenCalled();
+  });
+  it('distinguishes the structured byte limit from invalid JSON and the returned-text limit', async () => {
+    const path = 'labels.json';
+    put(path, JSON.stringify('界'.repeat(710000)));
+    expect(await readProjectFile(root,{path})).toMatchObject({content:'[OMITTED]',truncated:true,truncation_reason:'scan_limit'});
+    put(path, '');
+    expect(await readProjectFile(root,{path})).toMatchObject({content:'',lines_returned:0,truncated:true,truncation_reason:'invalid_json'});
+  });
   it('withholds malformed JSON even if the YAML parser would accept it', async () => {
     const path = 'example.json';
     put(path, '{\n"label": "ordinary-fixture",\n}');
-    expect((await readProjectFile(root, {path})).content).toBe('[OMITTED]');
+    expect(await readProjectFile(root, {path})).toMatchObject({content:'[OMITTED]',truncated:true,truncation_reason:'invalid_json'});
     expect((await readProjectFile(root, {path, start_line: 2})).content).toBe('[OMITTED]');
     expect((await searchProject(root, {query:'ordinary-fixture'})).count).toBe(0);
+  });
+  it('delivers the masked JSON page and searches only public TOML lines via /mcp/duet', async () => {
+    put('catalog.json', '{\r\n "password":{"value":"fixture-private"},"label":"visible-item"\r\n}');
+    put('catalog.toml', "api_key = '''fixture-private\nfixture-private\n'''\nlabel = 'visible-item'");
+    const engine = new OrchestratorEngine(path.join(temp, 'local'), process.cwd(),
+      {onNotify(){}, onSnapshotChanged(){}, onStreamEvent(){}});
+    const bridge = (engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+    try {
+      engine.updateSettings({projectPath:dir});
+      expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
+      const port = await bridge.startServer(0), key = bridge.generateDuetApiKey();
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const res = await fetch('http://127.0.0.1:' + port + '/mcp/duet', {method:'POST',
+          headers:{Authorization:'Bearer ' + key, 'Content-Type':'application/json', Connection:'close'},
+          body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}})});
+        expect(res.status).toBe(200);
+        return JSON.parse((await res.json()).result.content[0].text);
+      };
+      expect(await call('read_project_file',{path:'catalog.json',start_line:2,max_lines:1}))
+        .toMatchObject({ok:true,content:' "password":[REDACTED],"label":"visible-item"',end_line:2});
+      expect(await call('search_project',{query:'fixture-private'})).toMatchObject({ok:true,count:0});
+      expect(await call('search_project',{glob:'*.toml',query:'visible-item'}))
+        .toMatchObject({ok:true,matches:[{path:'catalog.toml',line:4}]});
+    } finally { await engine.shutdown(); }
   });
   it('records the final HTTP 401 separately from a successful tool result at /mcp/duet', async () => {
     const app = path.join(temp, 'local'), drive = path.join(temp, 'synthetic-drive');

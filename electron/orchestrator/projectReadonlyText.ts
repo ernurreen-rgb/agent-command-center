@@ -1,5 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
 import { isAlias, isMap, isNode, isScalar, parseAllDocuments, visit, type Node } from 'yaml';
+import { maskJson } from './projectReadonlyJson';
 import { redactSecrets } from './driveSync';
 import { isPrivateStreamLine } from './streamPrivacy';
 import { sensitiveFieldName } from './projectReadonlyPaths';
@@ -19,19 +20,14 @@ export function hasLongRun(s: string, max = MAX_RUN) {
   }
   return false;
 }
-export function publicText(raw: string, clean: Clean = redactSecrets): string {
-  return cleanRecord(raw, clean, false);
-}
-function cleanRecord(raw: string, clean: Clean, classifiedJson: boolean): string {
+export function publicText(raw: string, clean: Clean = redactSecrets, toml = false): string {
   if (hasLongRun(raw)) return '[OMITTED]';
   // Ordinary source (including '/mcp/duet', URL-like literals and slashes) is not a host path.
   // The engine additionally removes known exact private roots, not arbitrary route-shaped text.
   // Every record (file lines, matches, paths, Git log subjects/decorations and status lines)
   // also loses credential-field values and URL userinfo that the shared patterns do not know.
   const record = stripVTControlCharacters(raw);
-  // Parsed JSON header values and strings are already masked to their exact ranges.
-  // The prose header's end-of-line rule would discard public siblings on the same line.
-  return clean(redactAssignments(redactUriCredentials(redactAuthorization(record, classifiedJson)))).replace(
+  return clean(scanAssignments(redactUriCredentials(redactAuthorization(record)), toml).text).replace(
     /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
     ''
   );
@@ -40,14 +36,9 @@ function cleanRecord(raw: string, clean: Clean, classifiedJson: boolean): string
 // An authorization scheme is not the whole header value. Consume the entire record when its
 // boundary is not structurally known, before a generic assignment scanner can split it.
 const authHeader = /\b(?:proxy[-_])?authorization["']?[ \t]*[:=][ \t]*/i;
-const authHeaders = new RegExp(authHeader, 'gi');
-function redactAuthorization(s: string, classifiedJson = false): string {
-  for (const header of s.matchAll(authHeaders)) {
-    const end = header.index! + header[0].length;
-    if (classifiedJson && s.startsWith('[REDACTED]', end)) continue;
-    return s.slice(0, end) + '[REDACTED]';
-  }
-  return s;
+function redactAuthorization(s: string): string {
+  const header = authHeader.exec(s);
+  return header ? s.slice(0, header.index + header[0].length) + '[REDACTED]' : s;
 }
 /** Git subjects/decorations are prose, not config syntax. Never infer the end of an ambiguous
  * credential expression. Preserve the trusted object ID so the commit remains identifiable. */
@@ -82,7 +73,7 @@ const isIdent = (c: number) =>
 const OPENERS = '([{',
   CLOSERS = ')]}';
 /** A credential value that is still open at the end of the record (continues on next lines). */
-export type OpenValue = { quote: string } | { depth: number };
+export type OpenValue = { quote: string; literal?: boolean } | { depth: number };
 // `) {` or `=> {` at the end opens a code body (a function named `auth`), not a value.
 function opensCodeBody(s: string) {
   let e = s.length;
@@ -95,7 +86,25 @@ function opensCodeBody(s: string) {
 const valueStop = /[\s,;(){}[\]<>"'\x60]/;
 // End of a value starting at `v`: a quoted string (an unterminated one runs to the end of the
 // record and stays open), a balanced bracket group (unbalanced: to the end, open), or plain text.
-function valueEnd(line: string, v: number): { end: number; open?: OpenValue } {
+function tripleAt(line: string, at: number): { delimiter: string; after: number } | undefined {
+  // Python permits a string prefix; TOML and dotenv examples usually start at the quotes.
+  const m = /^(?:br|rb|fr|rf|tr|rt|[brfut])?("""|''')/i.exec(line.slice(at, at + 5));
+  return m ? { delimiter: m[1], after: at + m[0].length } : undefined;
+}
+function quoteEnd(line: string, start: number, delimiter: string, literal = false) {
+  for (let i = start; i < line.length; i++) {
+    if (!literal && line[i] === '\\') i++;
+    else if (line.startsWith(delimiter, i)) return i + delimiter.length;
+  }
+  return undefined;
+}
+function valueEnd(line: string, v: number, toml: boolean): { end: number; open?: OpenValue } {
+  const triple = tripleAt(line, v);
+  if (triple) {
+    const literal = toml && triple.delimiter === "'''";
+    const end = quoteEnd(line, triple.after, triple.delimiter, literal);
+    return end !== undefined ? { end } : { end: line.length, open: { quote:triple.delimiter, literal } };
+  }
   const c = line[v];
   if (c === '"' || c === "'" || c === '\x60') {
     for (let i = v + 1; i < line.length; i++) {
@@ -131,7 +140,7 @@ export function redactAssignments(line: string): string {
   return scanAssignments(line).text;
 }
 /** As redactAssignments, and reports a credential value left open at the end of the record. */
-export function scanAssignments(line: string): { text: string; open?: OpenValue } {
+export function scanAssignments(line: string, toml = false): { text: string; open?: OpenValue } {
   let out = '',
     last = 0,
     open: OpenValue | undefined;
@@ -145,16 +154,29 @@ export function scanAssignments(line: string): { text: string; open?: OpenValue 
     if (ch === ':' && (next === ':' || prev === ':' || (next === '/' && line[i + 2] === '/'))) continue;
     let k = i - 1;
     while (k >= last && (line[k] === ' ' || line[k] === '\t')) k--;
+    // Literal mapping-key assignment (settings["api_key"] = ...).
+    const subscript = ch === '=' && line[k] === ']';
+    if (subscript) { k--; while (k >= last && (line[k] === ' ' || line[k] === '\t')) k--; }
     const quote = k >= last && (line[k] === '"' || line[k] === "'") ? line[k--] : '';
     const keyEnd = k + 1;
     while (k >= last && keyEnd - k <= 96 && isIdent(line.charCodeAt(k))) k--;
     if (k + 1 === keyEnd || (k >= last && isIdent(line.charCodeAt(k)))) continue;
     if (quote && line[k] !== quote) continue;
+    if (subscript) {
+      let left = k - 1;
+      while (left >= last && (line[left] === ' ' || line[left] === '\t')) left--;
+      if (!quote || line[left] !== '[') continue;
+    }
     if (!sensitiveKey(line.slice(k + 1, keyEnd))) continue;
     let v = i + 1;
     while (v < line.length && (line[v] === ' ' || line[v] === '\t')) v++;
     if (v >= line.length) continue;
-    const value = valueEnd(line, v);
+    if (ch === ':') {
+      // Common Python scalar annotations are not the value of the field.
+      const annotation = /^(?:str|bytes)[ \t]*=[ \t]*/.exec(line.slice(v, v + 96));
+      if (annotation && tripleAt(line, v + annotation[0].length)) v += annotation[0].length;
+    }
+    const value = valueEnd(line, v, toml);
     if (value.end === v) continue;
     out += line.slice(last, v) + '[REDACTED]';
     last = value.end;
@@ -185,22 +207,20 @@ export const redactUriCredentials = (s: string) =>
       return scheme + host + pathname + (params ? '?' + params.join('&') : '');
   });
 
-/** Mask YAML and JSON values by source range, retaining physical line numbers for reads and searches. */
-function maskStructured(text: string, json: boolean): string | undefined {
+const envAssignment = /(?:^|[\s;])(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*=/g;
+const hasPrivateAssignment = (v: string) => {
+  for (const m of v.matchAll(envAssignment)) if (sensitiveKey(m[1])) return true;
+  return false;
+};
+/** Mask YAML values by source range, retaining physical line numbers for reads and searches. */
+function maskYaml(text: string): string | undefined {
   try {
-    // YAML accepts syntax outside JSON. Reject malformed JSON before looking up source ranges.
-    if (json) JSON.parse(text);
     const ranges: [number, number][] = [];
     for (const doc of parseAllDocuments(text, { prettyErrors: false })) {
       if (doc.errors.length) return undefined;
       const pending: Node[] = [];
       const aliases = new Map<Node, Node>();
       const anchors = new Map<string, Node>();
-      const envAssignment = /(?:^|[\s;])(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*=/g;
-      const hasPrivateAssignment = (v: string) => {
-        for (const m of v.matchAll(envAssignment)) if (sensitiveKey(m[1])) return true;
-        return false;
-      };
       // Do not repeatedly traverse the document to resolve classification keys. If a role
       // itself is aliased, its meaning is ambiguous; withhold the document instead.
       const fieldValue = (n: unknown): string | undefined => {
@@ -293,7 +313,7 @@ function* rawLines(text: string) {
 }
 type Block =
   | { kind: 'pem' | 'role'; end: RegExp }
-  | { kind: 'quote'; end: string }
+  | { kind: 'quote'; end: string; literal?: boolean }
   | { kind: 'indent'; spaces: number }
   | { kind: 'bracket'; depth: number };
 // Net ([{ minus )]} outside quotes, starting from `depth`.
@@ -311,8 +331,8 @@ function bracketDepth(text: string, depth = 0) {
   return depth;
 }
 const openBlock = (open: OpenValue): Block =>
-  'quote' in open ? { kind: 'quote', end: open.quote } : { kind: 'bracket', depth: open.depth };
-type VisibleLine = { text: string; searchable: boolean; tooLong?: boolean };
+  'quote' in open ? { kind: 'quote', end: open.quote, literal:open.literal } : { kind: 'bracket', depth: open.depth };
+type VisibleLine = { text: string; searchable: boolean; tooLong?: boolean; withheldReason?: 'invalid_json' | 'scan_limit' | 'structured_withheld' };
 const withheld: VisibleLine = { text: '', searchable: false };
 const marker = (text: string): VisibleLine => ({ text, searchable: false });
 const pemStart = /^-----BEGIN ([A-Z0-9 ]{0,80}PRIVATE KEY)-----/i;
@@ -333,17 +353,54 @@ function unescaped(s: string, needle: string) {
 }
 export function* redactedLines(text: string, clean: Clean, file?: string, partial = false): Generator<VisibleLine> {
   const json = !!file && /\.json$/i.test(file);
+  const toml = !!file && /\.toml$/i.test(file);
   if (json || (file && /\.ya?ml$/i.test(file))) {
-    // Parsing runs synchronously in the Electron main process. Bound the input and fail closed.
-    const masked = !partial && text.length <= 2 * 1024 * 1024 ? maskStructured(text, json) : undefined;
-    if (masked === undefined) {
-      for (const _ of rawLines(text)) yield { ...marker('[OMITTED]'), tooLong: true };
+    let reason: VisibleLine['withheldReason'];
+    if (partial || Buffer.byteLength(text) > 2 * 1024 * 1024) reason = 'scan_limit';
+    else if (json) {
+      // Names and public strings can repeat thousands of times (e.g. lockfiles). Bound this
+      // per-document cache; every distinct candidate is still classified before disclosure.
+      const known = new Map<string, boolean>();
+      const privateString = (v: string) => {
+        const cached = known.get(v);
+        if (cached !== undefined) return cached;
+        const hide = hasLongRun(v) || isPrivateStreamLine(v) || authHeader.test(v) ||
+          hasPrivateAssignment(v) || publicText(v, clean) !== v;
+        if (v.length <= 128 && known.size < 1024) known.set(v, hide);
+        return hide;
+      };
+      const result = maskJson(text, sensitiveKey, privateString);
+      if ('reason' in result) reason = result.reason;
+      else text = result.text;
+    } else {
+      const masked = maskYaml(text);
+      if (masked === undefined) reason = 'structured_withheld';
+      else text = masked;
+    }
+    if (reason) {
+      if (!text.length) yield { ...withheld, withheldReason:reason };
+      for (const _ of rawLines(text)) yield { ...marker('[OMITTED]'), withheldReason:reason };
       return;
     }
-    text = masked;
+    if (json) {
+      for (const line of rawLines(text)) {
+        if (line.length > longLine) yield { ...marker('[OMITTED]'), tooLong:true };
+        else if (hasLongRun(line)) yield marker('[OMITTED]');
+        else yield { text:line, searchable:true };
+      }
+      return;
+    }
   }
   let block: Block | undefined;
-  for (const raw of rawLines(text)) {
+  for (let raw of rawLines(text)) {
+    if (block?.kind === 'quote' && block.end.length === 3) {
+      const end = quoteEnd(raw, 0, block.end, block.literal);
+      if (end === undefined) { yield withheld; continue; }
+      block = undefined;
+      // The suffix may contain another assignment; never discard its opening delimiter.
+      raw = raw.slice(end);
+      if (!raw.trim()) { yield withheld; continue; }
+    }
     const stripped = stripVTControlCharacters(raw),
       value = stripped.trimStart();
     const indent = stripped.length - value.length;
@@ -365,12 +422,22 @@ export function* redactedLines(text: string, clean: Clean, file?: string, partia
         continue;
       }
     }
+    // Check open triple strings before a whole-record rule can discard their opener (a
+    // Python statement may contain more than one assignment on the same physical line).
+    if (stripped.includes('"""') || stripped.includes("'''")) {
+      const open = scanAssignments(stripped, toml).open;
+      if (open && 'quote' in open && open.quote.length === 3) {
+        block = openBlock(open);
+        yield marker('[REDACTED]');
+        continue;
+      }
+    }
     // Dotenv-style entries may occur in otherwise public examples. A whole assignment is
     // one value, including spaces, comments and quoted multi-line tails.
     const env = /^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?![=>])[ \t]*(.*)$/.exec(value);
     if (env && sensitiveKey(env[1]) && !pemStart.test(env[2].replace(/^["']/, ''))) {
       const val = env[2];
-      if (/^["']/.test(val) && !unescaped(val.slice(1), val[0])) block = {kind:'quote',end:val[0]};
+      if (!tripleAt(val, 0) && /^["']/.test(val) && !unescaped(val.slice(1), val[0])) block = {kind:'quote',end:val[0]};
       else if (/^[{[]/.test(val) && bracketDepth(val)>0) block = {kind:'bracket',depth:bracketDepth(val)};
       yield marker('[REDACTED]');
       continue;
@@ -386,7 +453,7 @@ export function* redactedLines(text: string, clean: Clean, file?: string, partia
     // A credential value that opens inside a line (`config = { credentials: {`) continues on the
     // following lines: withhold them until it closes, also when this line itself is omitted.
     const continueOpen = () => {
-      const open = scanAssignments(stripped).open;
+      const open = scanAssignments(stripped, toml).open;
       if (open) block = openBlock(open);
     };
     // Only a physical delimiter line or a recognized credential field begins a block. Regex
@@ -404,6 +471,8 @@ export function* redactedLines(text: string, clean: Clean, file?: string, partia
         const end = new RegExp('</' + r[1] + '\\s*>', 'i');
         if (!end.test(value)) block = { kind: 'role', end };
         yield marker('[OMITTED]');
+      } else if (credential !== undefined && tripleAt(credential, 0)) {
+        yield marker('[REDACTED]');
       } else if (
         credential !== undefined &&
         (!credential || /^[|>](?:[1-9][+-]?|[+-][1-9]?)?\s*(?:#.*)?$/.test(credential))
@@ -438,7 +507,7 @@ export function* redactedLines(text: string, clean: Clean, file?: string, partia
         yield marker('[OMITTED]');
       } else {
         continueOpen();
-        yield { text: cleanRecord(raw, clean, json), searchable: true };
+        yield { text: publicText(raw, clean, toml), searchable: true };
       }
     }
   }
