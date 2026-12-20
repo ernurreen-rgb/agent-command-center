@@ -1,5 +1,4 @@
 import { stripVTControlCharacters } from 'node:util';
-import { isAlias, isMap, isNode, isScalar, parseAllDocuments, visit, type Node } from 'yaml';
 import { containsPrivateName, statementGuard } from './projectReadonlyStatements';
 import { maskJson, type JsonMask } from './projectReadonlyJson';
 import { redactSecrets } from './driveSync';
@@ -37,7 +36,7 @@ export function publicText(raw: string, clean: Clean = redactSecrets, toml = fal
 
 // An authorization scheme is not the whole header value. Consume the entire record when its
 // boundary is not structurally known, before a generic assignment scanner can split it.
-const authHeader = /\b(?:proxy[-_])?authorization["']?[ \t]*[:=][ \t]*/i;
+export const authHeader = /\b(?:proxy[-_])?authorization["']?[ \t]*[:=][ \t]*/i;
 function redactAuthorization(s: string): string {
   const header = authHeader.exec(s);
   return header ? s.slice(0, header.index + header[0].length) + '[REDACTED]' : s;
@@ -106,40 +105,96 @@ function quoteEnd(line: string, start: number, delimiter: string, literal = fals
 // (Final, unions, forward references, etc.) or treat an individual literal as the whole RHS.
 // Start at the sensitive name's separator, then consume complete physical lines until all
 // nested delimiters, quotes and explicit continuations close. Never evaluate Python source.
-type PythonValue = { dict: boolean; closers: string[]; quote: string; uncertain: boolean };
-type PythonStart = { key: number; rhs: number; dict: boolean };
+type PyKind = 'statement' | 'argument' | 'dict';
+type PythonValue = { recoverIndent?: number; indent: number; kind: PyKind; closers: string[]; quote: string; uncertain: boolean };
+type PythonStart = { key: number; rhs: number; kind: PyKind };
+type PyPrefix = { quote: string; closers: string[]; literal?: { name?: string; at: number };
+  subscript?: boolean; uncertain: boolean };
 const privatePythonName = (s: string) => s.toLowerCase() === 'key' || sensitiveKey(s);
-function pythonValueStart(line: string, prefix: { quote: string }, offset: number): PythonStart | undefined {
-  // Skip public strings and comments before the target. Otherwise an assignment-shaped
-  // string could select the wrong separator and obscure the *real* assignment after it.
-  const tokens = /#|"""|'''|["']|(?:\b([a-z_]\w*)|\[[ \t]*(["'])([a-z_]\w*)\2[ \t]*\])[ \t]*(?:=(?!=)|:(?![:=])|\\$)/gi;
-  tokens.lastIndex = offset;
-  let quoteStart: number | undefined;
-  for (;;) {
-    if (prefix.quote) {
-      const end = quoteEnd(line, tokens.lastIndex, prefix.quote);
-      if (end === undefined) return;
-      // Only a complete string token followed by ':' can be a literal mapping key.
-      // Never interpret syntax inside a public string. If the literal spans lines or
-      // needs escape decoding, don't guess its name: protect its value conservatively.
-      let colon = end;
-      while (line[colon] === ' ' || line[colon] === '\t') colon++;
-      const delimiter = prefix.quote;
-      prefix.quote = '';
-      tokens.lastIndex = end;
-      if (line[colon] === ':' && line[colon + 1] !== '=') {
-        const name = quoteStart === undefined ? undefined : line.slice(quoteStart + delimiter.length, end - delimiter.length);
-        if (name === undefined || name.includes('\\') || privatePythonName(name))
-          return { key: quoteStart ?? offset, rhs: colon + 1, dict: true };
-      }
-    }
-    const m = tokens.exec(line);
-    if (!m || m[0] === '#') return;
-    const name = m[1] ?? m[3];
-    if (name === undefined) { quoteStart = m.index; prefix.quote = m[0]; }
-    else if (privatePythonName(name))
-      return { key: m.index, rhs: tokens.lastIndex - (m[0].endsWith('\\') ? 1 : 0), dict: false };
+
+// Decode only bounded, unambiguous string-key spellings. Unknown/named escapes or a
+// multiline literal are private candidates, never evidence that a key is public.
+function pythonKey(raw: string): string | undefined {
+  if (raw.length > 256) return;
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== '\\') { out += raw[i]; continue; }
+    const c = raw[++i], digits = c === 'x' ? 2 : c === 'u' ? 4 : c === 'U' ? 8 : 0;
+    if (digits) {
+      const hex = raw.slice(i + 1, i + 1 + digits);
+      if (hex.length !== digits || !/^[0-9a-f]+$/i.test(hex)) return;
+      const point = parseInt(hex, 16);
+      if (point > 0x10ffff) return;
+      out += String.fromCodePoint(point); i += digits;
+    } else if (/[0-7]/.test(c ?? '')) {
+      const octal = /^[0-7]{1,3}/.exec(raw.slice(i, i + 3))![0];
+      out += String.fromCharCode(parseInt(octal, 8)); i += octal.length - 1;
+    } else return;
   }
+  return out;
+}
+// A small prefix lexer shared across physical lines (no evaluation). Remember just the
+// delimiters and adjacent literal-key tokens. A newline in a call is not a value boundary.
+function pythonValueStart(line: string, p: PyPrefix, offset: number): PythonStart | undefined {
+  let i = offset, opened: number | undefined;
+  const skip = (j: number) => { while (line[j] === ' ' || line[j] === '\t') j++; return j; };
+  while (i < line.length) {
+    if (p.quote) {
+      const end = quoteEnd(line, i, p.quote);
+      if (end === undefined) return;
+      const name = opened === undefined ? undefined : pythonKey(line.slice(i, end - p.quote.length));
+      const previous = p.literal;
+      const joined = previous ? (previous.name !== undefined && name !== undefined ? previous.name + name : undefined) : name;
+      p.literal = {name:joined && joined.length > 256 ? undefined : joined, at:previous?.at ?? opened ?? offset};
+      p.quote = ''; opened = undefined; i = end; continue;
+    }
+    const ch = line[i];
+    if (ch === '#') break;
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === '\\' && i + 1 === line.length) return;
+    if (ch === '"' || ch === "'") {
+      opened = i; p.quote = line.startsWith(ch.repeat(3), i) ? ch.repeat(3) : ch; i += p.quote.length; continue;
+    }
+    const literal = p.literal, subscript = p.subscript;
+    p.literal = undefined; p.subscript = undefined;
+    const privateLiteral = literal && (literal.name === undefined || privatePythonName(literal.name));
+    if (privateLiteral && ch === ':' && line[i+1] !== '=') return {key:literal.at, rhs:i+1, kind:'dict'};
+    if (OPENERS.includes(ch)) {
+      if (p.closers.length >= 512) p.uncertain = true;
+      else p.closers.push(CLOSERS[OPENERS.indexOf(ch)]);
+      i++; continue;
+    }
+    if (CLOSERS.includes(ch)) {
+      if (p.closers.pop() !== ch) p.uncertain = true;
+      if (ch === ']') p.subscript = !!privateLiteral;
+      i++; continue;
+    }
+    const key = i;
+    let sensitive = subscript === true, j = i;
+    if (/[a-z_]/i.test(ch)) {
+      j++;
+      while (j < line.length && /\w/.test(line[j])) j++;
+      const word = line.slice(i,j);
+      if (/^(?:br|rb|fr|rf|tr|rt|[brfut])$/i.test(word) && /["']/.test(line[j] ?? ' ')) {
+        // A prefixed adjacent literal may have different decoding rules. Preserve its
+        // classification conservatively instead of silently dropping the earlier fragment.
+        p.literal = { at:literal?.at ?? key, name:undefined };
+      }
+      sensitive = privatePythonName(word);
+      i = j;
+    } else i++;
+    if (!sensitive) continue;
+    j = skip(j);
+    const op = line[j];
+    if ((op === '=' && !['=', '>'].includes(line[j+1])) || (op === ':' && line[j+1] !== ':') ||
+        (op === '\\' && j+1 === line.length)) {
+      const kind = p.closers.at(-1) === ')' || p.uncertain ? 'argument' : 'statement';
+      return {key, rhs:op === '\\' ? j : j+1, kind};
+    }
+  }
+  // A complete standalone literal (or set/list member) is not an indefinitely pending key.
+  if (!p.closers.length && !p.uncertain) { p.literal = undefined; p.subscript = undefined; }
+  else if (p.literal) p.literal.at = 0;
 }
 // Return the first safe suffix, or undefined if the logical value continues. A dictionary
 // already supplies an outer grouping: a newline alone never ends its value.
@@ -149,14 +204,16 @@ function finishPythonValue(s: string, i: number, state: PythonValue): number | u
     if (state.quote) {
       const end = quoteEnd(s, i, state.quote);
       if (end === undefined) return;
+      if (state.kind === 'argument' && state.quote.length === 3 && !state.closers.length &&
+          !s.slice(end).trim()) state.recoverIndent = state.indent;
       state.quote = '';
       i = end;
       continue;
     }
     const ch = s[i++];
     if (ch === '#') break;
-    if (state.dict && state.closers.length === 0) {
-      if (ch === ',' || ch === '}') return i - 1;
+    if (state.kind !== 'statement' && state.closers.length === 0) {
+      if (ch === ',' || ch === (state.kind === 'dict' ? '}' : ')')) return i - 1;
       // An ungrouped lambda can use commas in its parameter list. An unmatched
       // closer is similarly ambiguous. Withhold rather than guess a boundary.
       if (CLOSERS.includes(ch) || (ch === 'l' && s.startsWith('lambda', i - 1) &&
@@ -176,7 +233,7 @@ function finishPythonValue(s: string, i: number, state: PythonValue): number | u
       if (state.closers.pop() !== ch) { state.uncertain = true; return; }
     } else if (ch === '\\' && i === s.length) return;
   }
-  return !state.dict && !state.quote && !state.closers.length ? s.length : undefined;
+  return state.kind === 'statement' && !state.quote && !state.closers.length ? s.length : undefined;
 }
 function valueEnd(line: string, v: number, toml: boolean): { end: number; open?: OpenValue } {
   const triple = tripleAt(line, v);
@@ -278,84 +335,10 @@ export const redactUriCredentials = (s: string) =>
   });
 
 const envAssignment = /(?:^|[\s;])(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*=/g;
-const hasPrivateAssignment = (v: string) => {
+export const hasPrivateAssignment = (v: string) => {
   for (const m of v.matchAll(envAssignment)) if (sensitiveKey(m[1])) return true;
   return false;
 };
-/** Mask YAML values by source range, retaining physical line numbers for reads and searches. */
-function maskYaml(text: string): string | undefined {
-  try {
-    const ranges: [number, number][] = [];
-    for (const doc of parseAllDocuments(text, { prettyErrors: false })) {
-      if (doc.errors.length) return undefined;
-      const pending: Node[] = [];
-      const aliases = new Map<Node, Node>();
-      const anchors = new Map<string, Node>();
-      // Do not repeatedly traverse the document to resolve classification keys. If a role
-      // itself is aliased, its meaning is ambiguous; withhold the document instead.
-      const fieldValue = (n: unknown): string | undefined => {
-        if (isAlias(n)) throw new Error('ambiguous YAML field');
-        return isScalar(n) && typeof n.value === 'string' ? n.value : undefined;
-      };
-      visit(doc, {
-        Node(_, node) {
-          if (isAlias(node)) {
-            const target = anchors.get(node.source);
-            if (target) aliases.set(node, target);
-          } else if (node.anchor) anchors.set(node.anchor, node);
-          // Escapes or line folding can assemble a credential-bearing URI inside a public key.
-          if (isScalar(node) && typeof node.value === 'string') {
-            const v = node.value;
-            if (redactUriCredentials(v) !== v || authHeader.test(v) ||
-                hasPrivateAssignment(v)) pending.push(node);
-          }
-          if (isMap(node)) {
-            // name/value env records and Kubernetes Secret payloads encode the sensitive field
-            // outside its value. Suppress by semantic role, including collection/alias values.
-            const pairs = node.items;
-            const namedSecret = pairs.some(p => ['name','key'].includes(fieldValue(p.key)?.toLowerCase() ?? '') &&
-              (sensitiveKey(fieldValue(p.value) ?? '')));
-            const secretDoc = pairs.some(p => fieldValue(p.key) === 'kind' && fieldValue(p.value)?.toLowerCase() === 'secret');
-            for (const p of pairs) {
-              const k = fieldValue(p.key)?.toLowerCase();
-              if (k === '<<' || (!k && !isScalar(p.key))) throw new Error('ambiguous YAML mapping');
-              if (isNode(p.value) && ((k && sensitiveKey(k)) ||
-                  (namedSecret && k !== 'name' && k !== 'key') ||
-                  (secretDoc && (k === 'data' || k === 'stringdata' || k === 'binarydata')))) pending.push(p.value);
-            }
-          }
-        },
-        Pair(_, pair) {
-          if (isScalar(pair.key) && typeof pair.key.value === 'string' &&
-              sensitiveKey(pair.key.value) && isNode(pair.value)) pending.push(pair.value);
-        },
-      });
-      const masked = new Set<Node>();
-      for (const secret of pending) {
-        if (secret.range) ranges.push([secret.range[0], secret.range[1]]);
-        visit(secret, {
-          Node(_, node) {
-            if (masked.has(node)) return visit.SKIP;
-            masked.add(node);
-            const source = aliases.get(node);
-            if (source && !masked.has(source)) pending.push(source);
-          },
-        });
-      }
-    }
-    const chunks: string[] = [];
-    let end = 0;
-    for (const [start, stop] of ranges.sort(([a, b], [c, d]) => a - c || d - b)) {
-      if (start < end || start === stop) continue;
-      chunks.push(text.slice(end, start), '[REDACTED]', text.slice(start, stop).replace(/[^\r\n]/g, ''));
-      end = stop;
-    }
-    chunks.push(text.slice(end));
-    return chunks.join('');
-  } catch {
-    return undefined; // No raw fallback for malformed or excessively nested structured input.
-  }
-}
 export function clipBytes(s: string, cap: number): string {
   if (Buffer.byteLength(s) <= cap) return s;
   const raw = Buffer.from(s);
@@ -372,7 +355,7 @@ export function clipBytes(s: string, cap: number): string {
   if (bracket >= 0 && /^\[REDACTED[^\]]*$/.test(prefix.slice(bracket))) return prefix.slice(0, bracket);
   return prefix;
 }
-function* rawLines(text: string) {
+export function* rawLines(text: string) {
   let i = 0;
   while (i < text.length) {
     const j = text.indexOf('\n', i),
@@ -461,7 +444,7 @@ export function classifyJson(text: string, clean: Clean, notebook = false): Json
 export function* redactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {
   const base = pythonRedactedLines(text, clean, file, partial, prepared);
   if (!file || /\.(?:json|ipynb|ya?ml)$/i.test(file)) { yield* base; return; }
-  const source = rawLines(text), classify = statementGuard(file, sensitiveKey);
+  const source = rawLines(text), classify = statementGuard(file, /\.py[iw]?$/i.test(file) ? privatePythonName : sensitiveKey);
   for (const safe of base) {
     const record = source.next();
     if (record.done) { yield withheld; continue; }
@@ -495,7 +478,7 @@ function* pythonRedactedLines(text: string, clean: Clean, file?: string, partial
 
   // Overlay Python masks on the shared privacy filter; that filter must see *every* raw
   // line too, including openings/closings of PEM and private-stream blocks.
-  const source = rawLines(text), prefix = { quote: '' };
+  const source = rawLines(text), prefix: PyPrefix = { quote: '', closers: [], uncertain: false };
   let value: PythonValue | undefined;
   for (const safe of visible) {
     const raw = source.next();
@@ -504,6 +487,13 @@ function* pythonRedactedLines(text: string, clean: Clean, file?: string, partial
     // Keep only prefix/suffix text that also survived the independent shared filter.
     // Statements retain their existing whole-line policy. For dict fields resume at
     // the field separator, so a public neighbour (or a second private key) isn't lost.
+    // Documentation may end a call after a closed triple literal without writing ')'.
+    // An unseparated, dedented name assignment cannot be part of that literal's value.
+    if (value?.recoverIndent !== undefined) {
+      if (/^\s*[A-Za-z_]\w*\s*=(?![=>])/.test(line) && line.length - line.trimStart().length <= value.recoverIndent) {
+        value = undefined; prefix.closers = [];
+      } else if (line.trim()) value.recoverIndent = undefined;
+    }
     let offset = 0, touched = !!value, prefixText = '', suffixText = '';
     let showMarker = false;
     for (;;) {
@@ -514,12 +504,12 @@ function* pythonRedactedLines(text: string, clean: Clean, file?: string, partial
           if (touched && safe.searchable && safe.text.endsWith(suffix)) suffixText = suffix;
           break;
         }
-        if (!touched && start.dict && safe.searchable) {
+        if (!touched && start.kind === 'dict' && safe.searchable) {
           const before = line.slice(0, start.key);
           if (safe.text.startsWith(before)) prefixText = before;
         }
         touched = showMarker = true;
-        value = { dict: start.dict, closers: [], quote: '', uncertain: false };
+        value = { indent:line.length - line.trimStart().length, kind: start.kind, closers: [], quote: '', uncertain: false };
         offset = start.rhs;
       }
       const end = finishPythonValue(line, offset, value);
@@ -544,9 +534,9 @@ function* baseRedactedLines(text: string, clean: Clean, file?: string, partial =
       if ('reason' in result) reason = result.reason;
       else text = result.text;
     } else {
-      const masked = maskYaml(text);
-      if (masked === undefined) reason = 'structured_withheld';
-      else text = masked;
+      // YAML is parsed only by the shipped, resource-limited worker. No inline fallback.
+      if (!prepared || 'reason' in prepared) reason = 'structured_withheld';
+      else text = prepared.text;
     }
     if (reason) {
       if (!text.length) yield { ...withheld, withheldReason:reason };

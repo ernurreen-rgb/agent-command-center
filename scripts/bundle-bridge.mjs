@@ -34,4 +34,4 @@ await esbuild.build({
 });
 
 await import('./bundle-readonly-json.mjs');
-console.log('Bundled bridge scripts and the read-only JSON worker to', outDir);
+console.log('Bundled bridge scripts and the read-only JSON/YAML worker to', outDir);

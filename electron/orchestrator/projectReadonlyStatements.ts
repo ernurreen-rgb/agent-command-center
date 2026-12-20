@@ -20,7 +20,7 @@ export function containsPrivateName(s: string, sensitive: (s:string)=>boolean) {
   for (const m of s.matchAll(simpleNames)) if (m[0].length <= 256 && sensitive(m[0])) return true;
   return false;
 }
-function tokenStart(s: string, offset: number, sensitive: (s:string)=>boolean, gradle: boolean, docker: boolean) {
+function tokenStart(s: string, offset: number, sensitive: (s:string)=>boolean, gradle: boolean, docker: boolean, delayedColon: boolean) {
   const names = new RegExp(simpleNames.source, 'gi');
   names.lastIndex = offset;
   const first=spaces(s,0), directive=(docker || /^\s*ENV\s/i.test(s)) && /^\s*(?:ENV|ARG)\s/i.test(s);
@@ -36,7 +36,7 @@ function tokenStart(s: string, offset: number, sensitive: (s:string)=>boolean, g
     const ch = s[j], next = s[j+1];
     if (ch === '=' && next !== '=' && next !== '>') j++;
     else if (ch === ':' && next !== ':' && next !== '/') j += next === '=' ? 2 : 1;
-    else if (quoted && (!ch || ch === '#' || s.startsWith('//',j)))
+    else if (delayedColon && quoted && (!ch || ch === '#' || s.startsWith('//',j)))
       return { at:m.index-1, rhs:s.length, colon:true, special:true, physical:false };
     else if (((gradle || m.index===first) && j > names.lastIndex && /['"]/.test(ch ?? ' ')) ||
              (directive && j > names.lastIndex)) {
@@ -109,6 +109,10 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
   const python=/\.py[iw]?$/i.test(file), gradle=/\.gradle(?:\.kts)?$/i.test(file),
     docker=/(?:^|\/)(?:Dockerfile(?:\..*)?|[^/]+\.dockerfile)$/i.test(file);
   let active:Value|undefined, possiblePlus=false, section=false;
+  const ini = /\.(?:ini|cfg)$/i.test(file);
+  let iniOption: { indent: number; mask: boolean } | undefined;
+  let dockerContinued = false, sectionIndent = 0;
+
   // Ambient grouping matters for Python implicit concatenation even if the key's own RHS
   // contains no opener. Track only bracket/quote tokens, including in lines before the key.
   const ambient=value(0);
@@ -127,10 +131,53 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
     const spans:Mask[]=[], indent=spaces(s,0);
     const result={spans,opaque:escaped};
     let i=0, ambientAt=0, probes=0;
+    // Docker legacy ENV has exactly one value: inline '#' and quotes are ordinary
+    // argument text. A physical escape continues it even inside what resembles a comment.
+    if (docker && dockerContinued) {
+      if (!/^\s*(?:#|$)/.test(raw)) dockerContinued = /\\[ \t]*$/.test(raw);
+      spans.push({start:0,end:raw.length,marker:false}); return result;
+    }
+    if (docker) {
+      const env = /^\s*ENV[ \t]+([A-Za-z_]\w*)[ \t]+/i.exec(raw);
+      if (env && sensitive(env[1])) {
+        dockerContinued = /\\[ \t]*$/.test(raw);
+        spans.push({start:env[0].length,end:raw.length,marker:true}); return result;
+      }
+    }
+    // INI continuation indentation belongs to the preceding option, even when the
+    // continuation looks exactly like a section header or contains another '='.
+    if (ini) {
+      const blank = /^\s*(?:[;#]|$)/.test(s);
+      if (iniOption && (blank || indent > iniOption.indent)) {
+        if (iniOption.mask) {
+          if (active && take(s,0,active,false).done) active=undefined;
+          spans.push({start:0,end:raw.length,marker:false}); return result;
+        }
+        // Do not interpret header-looking public option text as a new section.
+        if (!active && sectionName.test(s)) return result;
+      } else if (!blank && !active) {
+        // No-value options are supported by some INI readers. Track their indentation
+        // conservatively too. Find a separator without backtracking through long whitespace.
+        const colon = s.indexOf(':'), equal = s.indexOf('=');
+        const stop = colon < 0 ? equal : equal < 0 ? colon : Math.min(colon,equal);
+        const key = s.slice(indent,stop < 0 ? s.length : stop).trimEnd();
+        iniOption = key && s[indent] !== '[' ?
+          {indent, mask:section || containsPrivateName(key,sensitive)} : undefined;
+      }
+    }
+    // Python's prefix lexer recognizes a mapping separator only after the full key,
+    // across logical lines. For other formats a new assignment/closer ends a pending key.
+    if (active?.colon && !trivia(s) && (independent(s) || /^\s*[,;}\])]/.test(s) ||
+        /^\s*(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*\s*\(/.test(s))) active=undefined;
     if (sectioned && !active) {
       const head=sectionName.exec(s);
       if (head) {
         // Only a simple, positively public name may end a sensitive section.
+        if (ini && section && !iniOption && indent > sectionIndent) {
+          // No proven option boundary at this indentation; do not re-open disclosure.
+          spans.push({start:0,end:raw.length,marker:false}); return result;
+        }
+        sectionIndent=indent;
         const name=(head[1] ?? head[2]).trim();
         section=!/^[\w.-]+$/.test(name) || containsPrivateName(name,sensitive);
         active=undefined; possiblePlus=false; return result;
@@ -160,7 +207,7 @@ export function statementGuard(file: string, sensitive:(s:string)=>boolean) {
           active=value(indent); active.uncertain=true;
           spans.push({start:i,end:s.length,marker:true}); break;
         }
-        const start=tokenStart(s,i,sensitive,gradle,docker);
+        const start=tokenStart(s,i,sensitive,gradle,docker,!python);
         if (!start) break;
         if (/^-----BEGIN [A-Z0-9 ]{0,80}PRIVATE KEY-----/i.test(s.slice(start.rhs,start.rhs+112)) ||
             /^\s*(?:(?:const|let|var)\s+)?auth\s*=\s*\([\w\s,]*\)\s*=>\s*\{\s*$/.test(s)) {

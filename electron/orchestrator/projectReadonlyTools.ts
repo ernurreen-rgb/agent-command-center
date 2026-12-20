@@ -14,7 +14,7 @@ import {
   type ProjectRoot,
   type RootRef,
 } from './projectReadonlyPaths';
-import { clipBytes, publicText, redactedLines, type Clean } from './projectReadonlyText';
+import { clipBytes, publicText, rawLines, redactedLines, type Clean } from './projectReadonlyText';
 import { isUnlinkedRegular } from './localAudit';
 export { clipBytes, publicText, type Clean } from './projectReadonlyText';
 export { resolveAllowedProjectRoot, isSensitivePath } from './projectReadonlyPaths';
@@ -249,6 +249,7 @@ export function globFilter(value: unknown): (s: string) => boolean {
 
 interface WalkState {
   count: number;
+  reportSkipped: boolean;
   truncated: boolean;
   end: number;
 }
@@ -273,9 +274,12 @@ async function* walk(root: RootRef, rel: string, state: WalkState, clean: Clean,
   const children: string[] = [];
   for (const entry of entries) {
     const r = rel === '.' ? entry.name : rel + '/' + entry.name;
-    if (entry.name.includes('\\') || r.length > 2048 || skipped(r) || !publicName(r, clean) || entry.isSymbolicLink())
+    if (entry.name.includes('\\') || r.length > 2048 || skipped(r) || !publicName(r, clean) || entry.isSymbolicLink() ||
+        !(entry.isDirectory() || entry.isFile())) {
+      if (state.reportSkipped) state.truncated = true;
       continue;
-    if (entry.isDirectory() || entry.isFile()) children.push(r);
+    }
+    children.push(r);
   }
   children.sort();
   for (const r of children) {
@@ -290,19 +294,20 @@ async function* walk(root: RootRef, rel: string, state: WalkState, clean: Clean,
         if (state.count < FILE_LIMITS.entries) yield* walk(root, r, state, clean, guard, depth + 1);
         else state.truncated = true;
       } else if (isUnlinkedRegular(st)) yield r;
+      else if (state.reportSkipped) state.truncated = true;
     } catch {
       state.truncated = true;
     }
   }
 }
-function scanArgs(a: Args, clean: Clean) {
+function scanArgs(a: Args, clean: Clean, reportSkipped = false) {
   const base = validateRelative(a.path === undefined ? '.' : a.path),
     match = globFilter(a.glob);
   if (!publicName(base, clean)) reject(unavailable);
   return {
     base,
     match,
-    state: { count: 0, truncated: false, end: Date.now() + FILE_LIMITS.time },
+    state: { count: 0, reportSkipped, truncated: false, end: Date.now() + FILE_LIMITS.time },
     relative: (r: string) => (base === '.' ? r : r.slice(base.length + 1)),
   };
 }
@@ -329,7 +334,7 @@ export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean 
   };
 }
 export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = redactSecrets, guard = noop, jsonWorker?: JsonWorkerOptions) {
-  const { base, match, state, relative } = scanArgs(a, clean),
+  const { base, match, state, relative } = scanArgs(a, clean, true),
     max = numberArg(a.max_results, 100, 200);
   if (typeof a.query !== 'string' || !a.query.trim() || a.query.length > 500 || /[\r\n\0]/.test(a.query))
     reject('Expected a nonempty single-line query (max 500 characters).');
@@ -375,10 +380,17 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
       state.truncated = true;
       continue;
     }
-    searched++;
+    // The public boolean is aggregate only; never return skipped names, reasons or counts.
+    // Compare aligned physical records as well as flags: a classified record may retain
+    // a searchable public neighbour while part of its original content was withheld.
+    const original = rawLines(text);
+    let counted = false;
+    if (!text.length) { searched++; counted = true; }
     for (const line of redactedLines(text, clean, r, false, view.mask)) {
       // Whole-document classifiers signal refusal before emitting any public lines.
-      if (line.withheldReason) { searched--; state.truncated = true; break; }
+      if (line.withheldReason) { if (counted) searched--; state.truncated = true; break; }
+      const raw = original.next();
+      if (!line.searchable || raw.done || line.text !== raw.value) state.truncated = true;
       if ((view.cooperative || text.length >= 64 * KiB) && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); view.check(); }
       n++;
       if ((n & 255) === 0 && Date.now() > state.end) {
@@ -386,6 +398,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
         break outer;
       }
       if (!line.searchable) continue;
+      if (!counted) { searched++; counted = true; }
       const safe = line.text,
         i = (cs ? safe : safe.toLowerCase()).indexOf(needle);
       if (i < 0) continue;

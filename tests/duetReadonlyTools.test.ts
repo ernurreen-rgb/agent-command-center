@@ -1753,9 +1753,8 @@ describe('PR 4 consent and disclosure regressions', () => {
     // A deterministic parser-route regression rather than a wall-clock limit on shared CI.
     const yaml = vi.mocked(parseAllDocuments);
     put('control.yaml','label: ordinary');
-    await readProjectFile(root,{path:'control.yaml'});
-    expect(yaml).toHaveBeenCalled();
-    yaml.mockClear();
+    expect((await readProjectFile(root,{path:'control.yaml'})).content).toBe('label: ordinary');
+    expect(yaml).not.toHaveBeenCalled(); // Even this small YAML document is parsed off-main.
     expect((await readProjectFile(root,{path,start_line:n+2,max_lines:1})).content)
       .toBe('{"pwd":[REDACTED],"label":"final-public"}');
     expect((await searchProject(root,{glob:path,query:'fixture-private'})).matches).toEqual([]);
@@ -1790,7 +1789,7 @@ describe('PR 4 consent and disclosure regressions', () => {
       expect(read.content).toBe('{"note":[REDACTED],"folder":[REDACTED],"label":"public-tail"}');
       const search = await searchProject(root,{glob:file,query:opaque},redactSecrets,()=>{},worker);
       expect(search.count).toBe(0);
-      expect(search.truncated).toBe(false);
+      expect(search.truncated).toBe(true); // Opaque value and local path were withheld.
       expect(clocks).toHaveLength(2);
       for (const clock of clocks) {
         const start = Atomics.load(clock, 0), end = Atomics.load(clock, 1);
@@ -1849,8 +1848,10 @@ describe('PR 4 consent and disclosure regressions', () => {
     put(file,data.slice(0,-1));
     expect(await readProjectFile(root,{path:file})).toMatchObject({truncation_reason:'invalid_json',content:'[OMITTED]'});
   });
-  it.each(['pause','shutdown'] as const)('stops an in-flight JSON worker at /mcp/duet on %s', async mode => {
-    put('inventory.json',JSON.stringify(Array(10000).fill('ordinary catalog row')));
+  it.each([['pause','json'],['shutdown','json'],['pause','yaml'],['shutdown','yaml']] as const)(
+    'stops on %s with an in-flight %s worker at /mcp/duet', async (mode, format) => {
+    const filepath = 'inventory.' + format;
+    put(filepath,format === 'json' ? JSON.stringify(Array(10000).fill('ordinary catalog row')) : 'label: ordinary catalog row');
     const engine=new OrchestratorEngine(path.join(temp,'local'),process.cwd(),{onNotify(){},onSnapshotChanged(){},onStreamEvent(){}});
     const bridge=(engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
     let ready!: (w: Worker) => void;
@@ -1865,7 +1866,7 @@ describe('PR 4 consent and disclosure regressions', () => {
       const port=await bridge.startServer(0), key=bridge.generateDuetApiKey();
       const request=fetch('http://127.0.0.1:'+port+'/mcp/duet',{method:'POST',
         headers:{Authorization:'Bearer '+key,'Content-Type':'application/json',Connection:'close'},
-        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_project_file',arguments:{path:'inventory.json'}}})})
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_project_file',arguments:{path:filepath}}})})
         .then(async r=>({status:r.status,body:await r.text()}),()=>({status:0,body:''}));
       const w=await reached;
       if (mode === 'shutdown') await engine.shutdown();
@@ -2185,5 +2186,105 @@ describe('Windows compatibility without accessing a real Windows host', () => {
         redactSecrets
       )
     ).toEqual({ query: '[withheld]', path: '[withheld]', project_path: '[withheld]' });
+  });
+});
+
+describe('PR 4 logical boundaries and complete search reporting', () => {
+  it.each([
+    ['an INI private section', 'catalog.ini', ['[credentials]', 'entry = heading',
+      '  [public]', '  sample-placeholder', 'another = sample-placeholder', '[labels]', 'label = public-end']],
+    ['an INI private option after a public section', 'catalog.cfg', ['[labels]', 'key_password: heading',
+      '  [ordinary]', '', '  sample-placeholder', 'label = public-end']],
+    ['legacy ENV argument text', 'Dockerfile', ['ENV APP_TOKEN heading # literal \\',
+      '# documentation comment', 'another sample-placeholder \\', 'sample-placeholder', 'ENV LABEL public-end']],
+    ['keyword fragments', 'catalog.py', ['configure(', '    key="sample-placeholder"',
+      '        "sample-placeholder",', '    label="public-end")']],
+    ['default fragments', 'catalog.py', ['def configure(', '    KEY: str = "first"',
+      '        "sample-placeholder",', '    label="public-end"):', '    pass']],
+    ['escaped and joined subscript spelling', 'catalog.py', [
+      'cfg["\\x6b" "ey"] = ("sample-placeholder"', '   "sample-placeholder")',
+      'cfg["\\u006cabel"] = "public-end"']],
+    ['ambiguous key spelling', 'catalog.py', ['cfg["\\N{LATIN SMALL LETTER K}ey"] = "sample-placeholder"',
+      'label = "public-end"']],
+    ['implicit mapping key with a delayed separator', 'catalog.py', ['data = {"api_"',
+      '    "key"', '    : "sample-placeholder"', '      "sample-placeholder",',
+      '    "label": "public-end"}']],
+    ['private no-value INI option', 'catalog.cfg', ['[credentials]', 'entry', '    [public]',
+      '    sample-placeholder', 'another = sample-placeholder', '[labels]', 'label = public-end']],
+    ['independent public call', 'catalog.js', ['const field = "api_key"', 'display("public-end")']],
+    ['completed standalone literal', 'catalog.py', ['field = "api_key"', 'label = "public-end"']],
+    ['set member rather than a mapping key', 'catalog.py', ['fields = {', '"api_key"', '}',
+      'print("public-end")']],
+    ['closed list rather than a delayed key', 'catalog.js', ['const fields = ["api_key"', '];',
+      'display("public-end");']],
+  ] as [string,string,string[]][])('preserves public boundaries across all views: %s', async (_, file, rows) => {
+    put(file, rows.join('\r\n'));
+    const lines = (await readProjectFile(root,{path:file})).content.split('\n');
+    expect(lines).toHaveLength(rows.length);
+    expect(lines.join('\n')).not.toContain('sample-placeholder');
+    for (let i=0; i<rows.length; i++)
+      expect((await readProjectFile(root,{path:file,start_line:i+1,max_lines:1})).content).toBe(lines[i]);
+    expect((await searchProject(root,{glob:file,query:'sample-placeholder'})).matches).toEqual([]);
+    expect((await searchProject(root,{glob:file,query:'public-end'})).matches)
+      .toMatchObject([{path:file,line:rows.findIndex(row => row.includes('public-end'))+1}]);
+  });
+
+  it.each(['directory','long line','withheld record','partially public record'] as const)(
+    'reports a %s only through aggregate incompleteness', async kind => {
+      put('ordinary.txt','public-end');
+      expect(await searchProject(root,{query:'public-end'})).toMatchObject({count:1,files_searched:1,truncated:false});
+      if (kind === 'directory') put('credentials/private-example.txt','sample-placeholder');
+      if (kind === 'long line') put('oversize.txt','label '.repeat(90_000));
+      if (kind === 'withheld record') put('catalog.txt','APP_TOKEN=sample-placeholder');
+      if (kind === 'partially public record') put('catalog.json','{"label": 1,"password": "sample-placeholder"}');
+      const reply = await searchProject(root,{query:'public-end'});
+      expect(reply).toMatchObject({count:1,files_searched:kind==='partially public record'?2:1,
+        matches:[{path:'ordinary.txt',line:1}],truncated:true});
+      expect(JSON.stringify(reply)).not.toMatch(/credentials|private-example|oversize|catalog|sample-placeholder|reason/i);
+    });
+
+  it('keeps the main heartbeat running inside actual YAML lexing for read and search', async () => {
+    const file='catalog.yaml', row='  - '+ 'ordinary catalog label '.repeat(8)+'\n';
+    const n=Math.floor(1_870_000/row.length);
+    const source='items:\n'+row.repeat(n)+'password: sample-placeholder\nlabel: public-end';
+    put(file,source);
+    const clocks:BigInt64Array[]=[], ticks:bigint[]=[];
+    const worker={file:path.resolve('tests/fixtures/readonly-yaml-clock.cjs'),privacy:()=>({values:[],paths:[]})};
+    const send=Worker.prototype.postMessage;
+    const spy=vi.spyOn(Worker.prototype,'postMessage').mockImplementation(function(this:Worker,msg,...rest) {
+      if (msg?.yaml!==true) return send.call(this,msg,...rest);
+      expect(this.threadId).toBeGreaterThan(0);
+      const clock=new BigInt64Array(new SharedArrayBuffer(16));
+      clocks.push(clock);
+      return send.call(this,{...msg,clock},...rest);
+    });
+    const timer=setInterval(()=>ticks.push(process.hrtime.bigint()),2);
+    try {
+      const page=await readProjectFile(root,{path:file,start_line:n+2,max_lines:2},redactSecrets,()=>{},worker);
+      expect(page.content).not.toContain('sample-placeholder');
+      expect(page.content).toContain('public-end');
+      expect(await searchProject(root,{query:'public-end'},redactSecrets,()=>{},worker))
+        .toMatchObject({count:1,matches:[{path:file,line:n+3}],truncated:true});
+      expect(clocks).toHaveLength(2);
+      for (const clock of clocks) {
+        const first=Atomics.load(clock,0), last=Atomics.load(clock,1);
+        expect(first).toBeGreaterThan(0n);
+        expect(ticks.some(t=>first<t && t<last)).toBe(true);
+      }
+    } finally {spy.mockRestore();clearInterval(timer);}
+  },30_000);
+
+  it('never falls back to synchronous YAML on worker failure or policy change',async()=>{
+    const file='table.yml';
+    put(file,'label: ordinary');
+    const missing={file:path.join(temp,'absent.cjs'),privacy:()=>({values:[],paths:[]})};
+    expect(await readProjectFile(root,{path:file},redactSecrets,()=>{},missing))
+      .toMatchObject({content:'[OMITTED]',truncation_reason:'structured_withheld'});
+    expect(await searchProject(root,{query:'ordinary'},redactSecrets,()=>{},missing))
+      .toMatchObject({files_searched:0,count:0,truncated:true});
+    let revision=0;
+    await expect(prepareJsonPage('label: ordinary',file,false,redactSecrets,()=>{},{
+      file:path.resolve('dist-electron/bridge/readonlyJson.cjs'),privacy:()=>({paths:[],values:[String(++revision)]})
+    })).rejects.toThrow('Sharing changed');
   });
 });
