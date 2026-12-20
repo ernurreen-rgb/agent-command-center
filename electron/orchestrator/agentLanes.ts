@@ -57,8 +57,14 @@ export class AgentLanes {
   }
 }
 
-/** Failure diagnostics, not successful output or user prompts, may authorize a one-time retry. */
-export function isUsageFailure(error?:string):boolean {
-  const diagnostic=error?.slice(0,2048) ?? '';
-  return /\binsufficient[_ -](?:credits?|quota)\b|\b(?:out of|exhausted) credits?\b|\bcredit balance (?:is )?(?:too low|insufficient)\b|\b(?:usage[_ -]limit|usage[_ -]quota|quota)[_ :.-]*(?:exceeded|exhausted|reached|hit)\b|\b(?:hit|reached|exceeded) (?:your |the )?(?:usage |monthly |daily )?limit\b|\busage_limit_reached\b/i.test(diagnostic);
+/** Only the CLI adapter calls this on provider error envelopes. Never classify a worker reply or transcript. */
+export function isProviderLimit(error:unknown):boolean {
+  if (!error || typeof error!=='object' || Array.isArray(error)) return false;
+  const e=error as Record<string,unknown>;
+  const codes=['insufficient_quota','insufficient_credits','out_of_credits','usage_limit_reached','usage_limit_exceeded','quota_exceeded'];
+  const code=e.code ?? e.type;
+  if (typeof code==='string') return codes.includes(code);
+  // Codex also emits turn.failed with just error.message. Require a provider-style exhaustion prefix.
+  return typeof e.message==='string' &&
+    /^(?:(?:you(?:'ve| have)? (?:hit|reached|exceeded) (?:your |the )?usage limit)|(?:usage (?:limit|quota)|credit balance) (?:reached|exceeded|exhausted|is too low)|insufficient (?:credits|quota))(?=[.:!\s]|$)/i.test(e.message);
 }

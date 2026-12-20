@@ -1,5 +1,5 @@
 import { it, expect } from 'vitest';
-import { AgentLanes, isUsageFailure } from '../electron/orchestrator/agentLanes';
+import { AgentLanes, isProviderLimit } from '../electron/orchestrator/agentLanes';
 
 it('fails a circular nested chief dependency without stalling either queue',async()=>{
   const q=new AgentLanes();
@@ -12,7 +12,8 @@ it('fails a circular nested chief dependency without stalling either queue',asyn
   expect(q.length('claude')).toBe(0);
 });
 it('recognizes provider exhaustion, not authentication errors or transient transport failures',()=>{
-  for(const diagnostic of ['insufficient_quota','credit balance is too low','You have hit your usage limit.'])
-    expect(isUsageFailure(diagnostic)).toBe(true);
-  for(const error of ['invalid API key','ECONNRESET','HTTP 500',undefined]) expect(isUsageFailure(error)).toBe(false);
+  for(const diagnostic of [{code:'insufficient_quota'},{message:'credit balance is too low'},{message:'You have hit your usage limit.'}])
+    expect(isProviderLimit(diagnostic)).toBe(true);
+  for(const error of ['insufficient_quota',{message:'invalid API key'},{code:'authentication_failed',message:'usage limit reached'},undefined])
+    expect(isProviderLimit(error)).toBe(false);
 });

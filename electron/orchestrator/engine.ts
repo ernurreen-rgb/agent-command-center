@@ -30,7 +30,7 @@ import type {
 } from './types';
 import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
-import { AgentLanes, isUsageFailure } from './agentLanes';
+import { AgentLanes } from './agentLanes';
 import { availability, runSignals } from './agentAvailability';
 import { createPrStatusReader } from './prStatus';
 import { buildPanelData } from './statusPanel';
@@ -108,19 +108,21 @@ const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet']
 export class OrchestratorEngine {
   private readonly lanes = new AgentLanes();
   private readonly cloudRoute = new WeakMap<Mission,()=>boolean>();
-  private async fallbackFor(agent:AgentId,m:Mission,error:string|undefined, forbidden:AgentId[] = []) {
+  private async fallbackFor(agent:AgentId,m:Mission,kind:RunAgentResult['failureKind'], forbidden:AgentId[] = [],
+    fixed?:{current:()=>boolean; summary:string}) {
     const settings=this.store.getSettings(), next=settings.agents[agent]?.fallbackAgent;
     // A cloud credential is consent to an exact route, not to copy its task to another provider.
     if (this.isShutdown || m.dotsWorkerOnly || !next || next===agent ||
         !['claude','codex','antigravity','dots','duet'].includes(next) || forbidden.includes(next) ||
         !settings.agents[next]?.enabled || !this.cliStatuses[next]?.installed ||
-        (next==='dots' && this.standalone.busy()) || !isUsageFailure(error)) return undefined;
+        (next==='dots' && this.standalone.busy()) || kind!=='usage_limit' ||
+        (fixed && !['claude','codex','antigravity'].includes(next))) return undefined;
     if (m.remoteSource) {
-      const current=this.cloudRoute.get(m);
+      const current=fixed?.current ?? this.cloudRoute.get(m);
       if (!current?.()) return;
       const route=this.missionRoute(m), directive=m.directives.at(-1)?.id;
       const decision=await this.gateRemoteRun(m.remoteSource,'agent_fallback',
-        'Получатель: '+agent+' → '+next+' (резерв)\nПроект: '+m.projectPath+'\nМиссия: '+m.title);
+        'Получатель: '+agent+' → '+next+' (резерв)\nПроект: '+m.projectPath+'\nМиссия: '+m.title + (fixed ? '\n'+fixed.summary : ''),false,Boolean(fixed));
       if (!decision.ok || !current() || this.store.getSettings()!==settings || this.missionRoute(m)!==route ||
           m.directives.at(-1)?.id!==directive || m.status==='aborted' || this.store.getMission(m.id)!==m) return;
     }
@@ -717,7 +719,8 @@ export class OrchestratorEngine {
     source: AgentId,
     action: string,
     summary: string,
-    privateTask = false
+    privateTask = false,
+    alwaysConfirm = false
   ): Promise<{ ok: boolean; error?: string }> {
     const rc = this.store.getSettings().remoteControl;
     const who = source === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
@@ -726,7 +729,7 @@ export class OrchestratorEngine {
       void this.driveSync?.logRemote(`${who} · ${action} · ОТКЛОНЕНО (пауза) · ${(privateTask ? 'Duet → Dots · standalone' : summary.slice(0, 200))}`);
       return { ok: false, error: 'Remote tasks are paused in Agent Command Center (kill switch is on).' };
     }
-    if (rc?.requireDesktopConfirm) {
+    if (alwaysConfirm || rc?.requireDesktopConfirm) {
       const approved = this.callbacks.onConfirmRemoteRun
         ? await this.callbacks
             .onConfirmRemoteRun({ sourceAgent: source as CloudBridgeAgent, action, standalone:privateTask, summary })
@@ -2247,7 +2250,7 @@ export class OrchestratorEngine {
     this.runLogger.finish(runLog);
     if (!freshMission || (this.cancelledRuns.has(runLog) && freshMission.status !== 'aborted')) return;
     if (canRetry && !result.ok && !result.aborted && freshMission.status==='running') {
-      const next=await this.fallbackFor(target, freshMission, result.errorText);
+      const next=await this.fallbackFor(target, freshMission, result.failureKind);
       if (this.isShutdown || this.store.getMission(missionId)!==freshMission || this.cancelledRuns.has(runLog)) return;
       if (next) {
         this.liveAgents[target]={agent:target,state:'error'};
@@ -2681,7 +2684,7 @@ ${directiveBody}`;
     this.runLogger.finish(runLog);
     if (!freshMission || (this.cancelledRuns.has(runLog) && freshMission.status !== 'aborted')) return;
     if (canRetry && !result.ok && !result.aborted && freshMission.status==='running') {
-      const next=await this.fallbackFor(chief, freshMission, result.errorText);
+      const next=await this.fallbackFor(chief, freshMission, result.failureKind);
       if (this.isShutdown || this.store.getMission(missionId)!==freshMission || this.cancelledRuns.has(runLog)) return;
       if (next) {
         this.liveAgents[chief]={agent:chief,state:'error'};
@@ -2849,7 +2852,7 @@ ${directiveBody}`;
       mission.directives.at(-1)?.id===lastDirective && mission.status!=='aborted' &&
       !(mission.remoteSource && this.store.getSettings().remoteControl.paused) &&
       (!step || (mission.pipeline?.directiveId===step.directive.id && mission.status==='running'));
-    type Outcome={ok:boolean; agent:AgentId; output:string; error?:string; sessionId?:string; aborted?:boolean};
+    type Outcome={ok:boolean; agent:AgentId; output:string; failureKind?:RunAgentResult['failureKind']; error?:string; sessionId?:string; aborted?:boolean};
     const run=async(target:AgentId):Promise<Outcome>=>{
       if (!valid() || !this.store.getSettings().agents[target]?.enabled || !this.cliStatuses[target]?.installed ||
           (target==='dots' && this.standalone.busy())) return {ok:false,aborted:true,agent:target,output:'',error:'Queued route unavailable.'};
@@ -3045,15 +3048,17 @@ ${directiveBody}`;
         agent: target,
         output: result.outputText,
         error: result.errorText,
+        failureKind: result.failureKind,
         sessionId: result.sessionId,
       };
     };
     const onLane=(id:AgentId)=>this.lanes.run(id,mission.id,!step,()=>run(id));
     try {
       const first=await onLane(target);
-      if (first.ok || first.aborted || !valid() || payload.fixedRecipient) return first;
+      if (first.ok || first.aborted || !valid() || (payload.fixedRecipient && !payload.current)) return first;
       const forbidden=step ? [mission.pipeline!.workerAgent,mission.pipeline!.reviewerAgent] : [mission.chiefAgent];
-      const next=await this.fallbackFor(target,mission,first.error,forbidden);
+      const next=await this.fallbackFor(target,mission,first.failureKind,forbidden,
+        payload.fixedRecipient ? {current:valid,summary:payload.taskTitle+'\n'+payload.prompt} : undefined);
       if (!next || !valid()) return first;
       fallbackNote=' [резервный агент: '+target+' → '+next+']';
       // Keep the actual actor in the pipeline record: subsequent independent review must not run on the worker.
