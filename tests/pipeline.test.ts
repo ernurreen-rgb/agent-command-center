@@ -202,6 +202,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       await vi.waitFor(() => expect(events).toHaveLength(1), eventWait);
       expect(events[0].data).toMatchObject({channel:'default'});
       expect(JSON.stringify(events[0])).not.toContain(task.prompt); expect(events[0].data.task_id).toBeUndefined();
+      expect((await tool('worker', dots, 'claim_task',{task_id:task.task_id,attempt_id:'execution'})).claimed).toBe(true);
       expect((await tool('worker', dots, 'report_task_progress', { task_id:task.task_id, message:'Sample checked' })).ok).toBe(true);
       const feed = () => tool('duet', duetKey, 'get_mission_feed', { mission_id:id });
       expect((await feed()).entries).toContainEqual(expect.objectContaining({ text:'[progress dots] Sample checked' }));
@@ -253,6 +254,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     const receipt = await tool('duet',duetKey,'delegate_to_local_agent',{
       target_agent:'dots', task_title:'Fixture', prompt:'Synthetic token: '+duetKey });
     const [t] = (await tool('worker',dots,'get_pending_tasks')).tasks;
+    expect((await tool('worker',dots,'claim_task',{task_id:t.task_id,attempt_id:'execution'})).claimed).toBe(true);
     expect(t.prompt).toContain('[REDACTED]'); expect(t.prompt).not.toContain(duetKey);
     await tool('worker',dots,'reply_to_task',{ task_id:t.task_id,response:'Result '+duetKey });
     await vi.waitFor(() => expect(mission(receipt.mission_id).status).toBe('completed'),eventWait);

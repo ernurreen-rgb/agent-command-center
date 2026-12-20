@@ -34,18 +34,23 @@ async function main() {
     const w=token.json.access_token;assert.equal(token.json.scope,'acc:standalone-worker');
     const rpc=(route,key,method,params={})=>post(route,{id:1,jsonrpc:'2.0',method,params},key);
     const tool=async(route,key,name,args={})=>JSON.parse((await rpc(route,key,'tools/call',{name,arguments:args})).json.result.content[0].text);
-    assert.equal((await rpc('/mcp/worker',w,'tools/list')).json.result.tools.length,4);
+    assert.equal((await rpc('/mcp/worker',w,'tools/list')).json.result.tools.length,5);
     assert.equal((await rpc('/mcp',w,'tools/list')).status,401);
     const args={target_agent:'dots',task_title:'Built bridge smoke',prompt:'Return fixture answer.',request_id:'build-smoke'};
     const m=await tool('/mcp/duet',duet,'delegate_to_local_agent',args);assert.equal(m.ok,true);
     assert.equal((await tool('/mcp/duet',duet,'delegate_to_local_agent',args)).mission_id,m.mission_id);
     assert.equal((await tool('/mcp/worker',w,'get_pending_tasks')).tasks[0].task_id,m.task_id);
+    const second=(await tool('/mcp/worker',w,'get_pending_tasks')).tasks[0];
+    assert.equal(second.task_id,m.task_id);assert.equal(second.status,'offered');
+    const attempt={task_id:m.task_id,attempt_id:'fixture-execution'};
+    assert.equal((await tool('/mcp/worker',w,'claim_task',attempt)).claimed,true);
+    assert.equal((await tool('/mcp/worker',w,'claim_task',attempt)).claimed,true);
     assert.equal((await tool('/mcp/worker',w,'get_pending_tasks')).count,0);
     const final={task_id:m.task_id,response:'fixture answer'};
     assert.equal((await tool('/mcp/worker',w,'reply_to_task',final)).delivered,true);
     assert.equal((await tool('/mcp/worker',w,'reply_to_task',final)).delivered,true);
     assert.equal((await tool('/mcp/duet',duet,'get_mission_feed',{mission_id:m.mission_id})).status,'completed');
-    console.log('Built bridge smoke passed: registration, consent, token, worker catalogue, endpoint isolation, enqueue, dedup, single claim, reply, receipt and owner feed.');
+    console.log('Built bridge smoke passed: registration, consent, token, worker catalogue, endpoint isolation, enqueue, dedup, recovered offer, explicit idempotent claim, reply, receipt and owner feed.');
   } finally {await engine.shutdown();fs.rmSync(dir,{recursive:true,force:true});}
 }
 main().catch(e=>{console.error(e.message);process.exitCode=1;});

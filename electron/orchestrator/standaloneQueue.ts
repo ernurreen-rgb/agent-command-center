@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { activeLease, CLAIM_MS, WORK_MS, WAKE_DELAYS, type StandaloneLease } from './standalone';
+import { activeLease, CLAIM_MS, OFFER_MS, WORK_MS, WAKE_DELAYS, type StandaloneLease } from './standalone';
 import type { DotsBridgeServer } from './dotsBridge';
 import { projectNameFromPath } from './dotsBridge';
 import type { StateStore } from './store';
@@ -107,7 +107,7 @@ export class StandaloneQueue {
     if (!m) return name === 'get_pending_tasks' ? empty : absent;
     const s = m.standalone!;
     if (name !== 'get_pending_tasks' && args.task_id !== s.taskId) return absent;
-    if (name === 'get_pending_tasks' && s.phase !== 'pending') return empty;
+    if (name === 'get_pending_tasks' && s.phase !== 'pending' && s.phase !== 'offered') return empty;
     if (name === 'reply_to_task' && (s.phase === 'completed' || s.phase === 'failed')) {
       // A lost ACK may be recovered, never an additional write, output disclosure or new work.
       const receipt = digest(String(args.status ?? 'completed'), String(args.response ?? '').trim());
@@ -120,13 +120,25 @@ export class StandaloneQueue {
     }
     const next = structuredClone(m), lease = next.standalone!;
     if (name === 'get_pending_tasks') {
-      lease.phase = 'claimed'; lease.deadline = Date.now() + WORK_MS;
-      this.save(next);
+      if (s.phase === 'pending') {
+        lease.phase = 'offered';
+        lease.deadline = Math.min(s.deadline, Date.now() + OFFER_MS);
+        this.save(next);
+      }
       const current = this.store.getMission(m.id);
-      if (!current || current.standalone?.phase !== 'claimed' || !this.allowed(current)) return empty;
+      if (!current || current.standalone?.phase !== 'offered' || !this.allowed(current)) return empty;
       return {...empty,count:1,tasks:[{task_id:s.taskId,mission_id:m.id,from:'duet',title:m.title,
         prompt:m.directives[0].text,project_path:m.projectPath,project_name:projectNameFromPath(m.projectPath),
-        created_at:m.createdAt,status:'in_progress'}]};
+        created_at:m.createdAt,status:'offered',acknowledge_before:current.standalone.deadline}]};
+    }
+    if (name === 'claim_task') {
+      const attempt = args.attempt_id;
+      if (typeof attempt !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(attempt)) return absent;
+      if (s.phase === 'claimed' && s.attempt === attempt) return {ok:true,task_id:s.taskId,claimed:true};
+      if (s.phase !== 'offered') return absent;
+      lease.phase = 'claimed'; lease.attempt = attempt; lease.deadline = Date.now() + WORK_MS;
+      this.save(next);
+      return {ok:true,task_id:s.taskId,claimed:true};
     }
     if (s.phase !== 'claimed') return absent;
     const terminal = name === 'reply_to_task';

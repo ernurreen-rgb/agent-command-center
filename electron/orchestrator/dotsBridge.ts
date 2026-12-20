@@ -52,12 +52,15 @@ interface AuthCodeRecord {
   codeChallenge?: string;
   codeChallengeMethod?: string;
   scope: string;
-  resource?: string;
-  agent?: CloudBridgeAgent | 'any';
+  resource: string;
+  role: 'worker' | 'general';
+  agent: CloudBridgeAgent;
   expiresAt: number;
 }
 
 interface StoredToken {
+  resource?: string;
+  role?: 'worker' | 'general';
   accessToken: string;
   refreshToken: string;
   clientId: string;
@@ -75,6 +78,7 @@ interface StoredSubscription {
   /** Opaque exact access grant, not the bearer. Worker hints never contain task content. */
   worker?: string;
   owner?: string;
+  binding?: string; // Exact live access grant that registered this ordinary callback.
   eventName: string;
   channel: string;
   url: string;
@@ -118,6 +122,7 @@ export interface DotsBridgeCallbacks {
   onGetTeamStatus: () => Promise<unknown>;
   onGetProjectDiff: () => Promise<unknown>;
   onDelegateLocal: (payload: {
+    current?: () => boolean;
     sourceAgent?: CloudBridgeAgent;
     targetAgent: AgentId;
     taskTitle: string;
@@ -134,6 +139,7 @@ export interface DotsBridgeCallbacks {
   }) => Promise<{ ok: boolean; reportId: string }>;
   /** Mission/approval/memory control tools for cloud agents (see remoteControl.ts). */
   onCloudControl?: (payload: {
+    current?: () => boolean;
     sourceAgent: CloudBridgeAgent;
     duetCredential: boolean;
     owner?: string;
@@ -151,6 +157,7 @@ export interface DotsBridgeCallbacks {
     redirectUri: string;
     scope: string;
     targetAgent?: CloudBridgeAgent | 'any';
+    resource?: string;
   }) => Promise<boolean>;
 }
 
@@ -990,7 +997,7 @@ export class DotsBridgeServer {
         ? 'custom'
         : undefined;
 
-    const allSubs = this.state.subscriptions.filter(s => !s.worker).map((s) => ({
+    const allSubs = this.state.subscriptions.filter(s => this.deliverable(s, s.agent ?? 'dots')).map((s) => ({
       id: s.id,
       agent: (s.agent ?? 'dots') as CloudBridgeAgent,
       eventName: s.eventName,
@@ -1384,16 +1391,36 @@ export class DotsBridgeServer {
 
   private fingerprint(t: StoredToken): string { return credentialBinding('oauth', t.accessToken).fingerprint; }
 
+  private dedicatedDuet(t: StoredToken): boolean {
+    return t.agent === 'duet' && t.role === 'general' && t.scope !== WORKER_SCOPE &&
+      !!t.resource && t.resource.endsWith('/mcp/duet') &&
+      this.state.clients.some(c => c.clientId === t.clientId && c.role === 'general');
+  }
+
+  private liveCallback(binding: string | undefined, agent: CloudBridgeAgent): boolean {
+    if (!binding) return false; // Old unbound subscriptions must reconnect.
+    if (binding.startsWith('key:')) return agent === 'duet' && this.validOwner(binding);
+    return this.state.tokens.some(t => t.scope !== WORKER_SCOPE && t.expiresAt > Date.now() &&
+      (t.agent === 'any' || (t.agent ?? 'dots') === agent) &&
+      binding === 'oauth:' + this.fingerprint(t));
+  }
+
+  private deliverable(sub: StoredSubscription, agent: CloudBridgeAgent): boolean {
+    return !this.isShuttingDown && !sub.worker && this.state.subscriptions.includes(sub) &&
+      (sub.agent ?? 'dots') === agent && Date.parse(sub.refreshBefore) > Date.now() &&
+      this.liveCallback(sub.binding, agent);
+  }
+
   validOwner(owner?: string): boolean {
     if (!owner) return false;
     if (owner.startsWith('key:')) return !!this.state.duetApiKey &&
       owner === 'key:' + credentialBinding('duet', this.state.duetApiKey).fingerprint;
-    return this.state.tokens.some(t => t.agent === 'duet' && t.scope !== WORKER_SCOPE &&
+    return this.state.tokens.some(t => this.dedicatedDuet(t) &&
       t.expiresAt > Date.now() && owner === 'oauth:' + this.fingerprint(t));
   }
 
   private workerGrant(t: StoredToken): boolean {
-    return t.agent === 'dots' && t.scope === WORKER_SCOPE && t.expiresAt > Date.now() &&
+    return t.agent === 'dots' && t.role === 'worker' && !!t.resource && t.resource.endsWith('/mcp/worker') && t.scope === WORKER_SCOPE && t.expiresAt > Date.now() &&
       this.state.clients.some(c => c.clientId === t.clientId && c.role === 'worker') &&
       !this.state.tokens.some(other => other.clientId === t.clientId && other.scope !== WORKER_SCOPE);
   }
@@ -1409,7 +1436,7 @@ export class DotsBridgeServer {
     return usable.length === 1 && this.acceptsWorker(usable[0]) ? usable[0] : undefined;
   }
 
-  /** Only a wake hint goes over the callback. The authenticated poll is the single claim point. */
+  /** Only a wake hint goes over the callback. Only an authenticated claim_task acknowledges execution. */
   async wakeWorker(worker: string, current: () => boolean): Promise<void> {
     const sub = this.state.subscriptions.find(s => s.worker === worker && s.eventName === 'app.message.created' &&
       Date.parse(s.refreshBefore) > Date.now());
@@ -1505,7 +1532,7 @@ export class DotsBridgeServer {
   ): Promise<void> {
     const tag = task.targetAgent === 'duet' ? '[duet]' : '[dots]';
     const subs = this.state.subscriptions.filter(
-      (s) => !s.worker && s.eventName === 'app.message.created' && (s.agent ?? 'dots') === task.targetAgent
+      (s) => s.eventName === 'app.message.created' && this.deliverable(s, task.targetAgent)
     );
     if (subs.length === 0) {
       // Optional outbound wake-up webhook for Claude Duet (e.g. Claude Code Routine /fire trigger)
@@ -1608,6 +1635,7 @@ export class DotsBridgeServer {
     const timestamp = new Date().toISOString();
     let delivered = 0;
     for (const sub of subs) {
+      if (!this.deliverable(sub, task.targetAgent)) continue;
       const payload = {
         eventId,
         name: 'app.message.created',
@@ -2116,11 +2144,13 @@ export class DotsBridgeServer {
             this.sendHtmlError(res, 400, 'Требуется PKCE (code_challenge_method=S256).');
             return;
           }
-          const targetAgent = inferCloudAgentFromMetadata({
-            resource,
-            redirectUri,
-            clientName: checked.client.clientName,
-          });
+          // An omitted resource selects only ordinary Dots. Branding is not authority.
+          const audience = resource || origin + '/mcp';
+          if (![origin + '/mcp', origin + '/mcp/duet', origin + '/mcp/worker'].includes(audience) ||
+              (scope === WORKER_SCOPE && audience !== origin + '/mcp/worker')) {
+            this.sendHtmlError(res, 400, 'Неизвестный ресурс или область доступа.'); return;
+          }
+          const targetAgent = audience === origin + '/mcp/duet' ? 'duet' : 'dots';
           const agentBrand = targetAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
           const clientName = checked.client.clientName || agentBrand;
 
@@ -2195,11 +2225,13 @@ export class DotsBridgeServer {
             return;
           }
 
-          const targetAgent = inferCloudAgentFromMetadata({
-            resource,
-            redirectUri,
-            clientName: checked.client.clientName,
-          });
+          // An omitted resource selects only ordinary Dots. Branding is not authority.
+          const audience = resource || origin + '/mcp';
+          if (![origin + '/mcp', origin + '/mcp/duet', origin + '/mcp/worker'].includes(audience) ||
+              (scope === WORKER_SCOPE && audience !== origin + '/mcp/worker')) {
+            this.sendHtmlError(res, 400, 'Неизвестный ресурс или область доступа.'); return;
+          }
+          const targetAgent = audience === origin + '/mcp/duet' ? 'duet' : 'dots';
 
           const target = new URL(redirectUri);
           const deny = () => {
@@ -2233,7 +2265,7 @@ export class DotsBridgeServer {
                     clientId,
                     redirectUri,
                     scope,
-                    targetAgent,
+                    targetAgent, resource: audience,
                   }),
                   new Promise<boolean>((resolve) => {
                     consentTimer = setTimeout(() => resolve(false), CONSENT_TIMEOUT_MS);
@@ -2255,7 +2287,7 @@ export class DotsBridgeServer {
           const role = scope === WORKER_SCOPE ? 'worker' : 'general';
           // A worker connection cannot double as a control connection. Recheck after consent.
           const liveClient = this.state.clients.find(c => c.clientId === clientId);
-          if (!liveClient || (liveClient.role && liveClient.role !== role) ||
+          if (liveClient !== checked.client || this.getEffectivePublicUrl(req) !== origin || (liveClient.role && liveClient.role !== role) ||
               (role === 'worker' && (targetAgent !== 'dots' || resource !== origin + '/mcp/worker' ||
                 this.state.tokens.some(t => t.clientId === clientId && t.scope !== WORKER_SCOPE)))) {
             deny(); return;
@@ -2270,7 +2302,7 @@ export class DotsBridgeServer {
             codeChallenge,
             codeChallengeMethod,
             scope,
-            resource,
+            resource: audience, role,
             agent: targetAgent,
             expiresAt: Date.now() + 5 * 60_000,
           });
@@ -2324,23 +2356,12 @@ export class DotsBridgeServer {
             return;
           }
 
-          if (!codeClient || (params.resource && rec.resource && params.resource !== rec.resource) ||
-              (rec.scope === WORKER_SCOPE && (codeClient.role !== 'worker' || rec.agent !== 'dots')) ||
-              (codeClient.role === 'worker' && rec.scope !== WORKER_SCOPE)) {
+          if (!codeClient || !rec.resource || rec.role !== codeClient.role ||
+              (params.resource !== undefined && params.resource !== rec.resource) ||
+              (params.scope !== undefined && params.scope !== rec.scope)) {
             this.sendJson(res, 400, {error:'invalid_grant'}); return;
           }
-          const tokenAgent =
-            inferCloudAgentFromMetadata({
-              resource: params.resource || rec.resource,
-              redirectUri: rec.redirectUri,
-              clientName: codeClient?.clientName,
-            }) !== 'any'
-              ? inferCloudAgentFromMetadata({
-                  resource: params.resource || rec.resource,
-                  redirectUri: rec.redirectUri,
-                  clientName: codeClient?.clientName,
-                })
-              : rec.agent ?? codeClient?.agent ?? 'any';
+          const tokenAgent = rec.agent;
 
           const accessToken = `acc_at_${crypto.randomBytes(24).toString('hex')}`;
           const refreshToken = `acc_rt_${crypto.randomBytes(24).toString('hex')}`;
@@ -2351,7 +2372,7 @@ export class DotsBridgeServer {
             refreshToken,
             clientId: rec.clientId,
             scope: rec.scope,
-            agent: tokenAgent,
+            agent: tokenAgent, resource: rec.resource, role: rec.role,
             createdAt: nowIso,
             expiresAt: Date.now() + expiresIn * 1000,
           });
@@ -2376,7 +2397,7 @@ export class DotsBridgeServer {
         if (grantType === 'refresh_token') {
           const rt = params.refresh_token || '';
           const existing = this.state.tokens.find((t) => t.refreshToken === rt);
-          if (!existing || existing.scope === WORKER_SCOPE) {
+          if (!existing || existing.scope === WORKER_SCOPE || (params.resource !== undefined && params.resource !== existing.resource) || (params.scope !== undefined && params.scope !== existing.scope)) {
             this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'Unknown refresh_token' });
             return;
           }
@@ -2385,7 +2406,7 @@ export class DotsBridgeServer {
             return;
           }
           const refreshClient = this.state.clients.find((c) => c.clientId === existing.clientId);
-          if (refreshClient && !this.authenticateClient(refreshClient, params, req)) {
+          if (!refreshClient || !this.authenticateClient(refreshClient, params, req)) {
             this.sendJson(res, 401, { error: 'invalid_client' });
             return;
           }
@@ -2437,17 +2458,21 @@ export class DotsBridgeServer {
         const nowMs = Date.now();
         const oauth = bearer ? this.state.tokens.find((t) => {
           const scope = t.agent ?? 'dots';
-          return t.expiresAt > nowMs && (scope === 'any' || scope === cloudAgent) && safeEqual(t.accessToken, bearer);
+          return t.expiresAt > nowMs && (!t.resource || t.resource === origin + pathname) && (scope === 'any' || scope === cloudAgent) && safeEqual(t.accessToken, bearer);
         }) : undefined;
         const duetKeyValid = cloudAgent === 'duet' && Boolean(this.state.duetApiKey) &&
           ((Boolean(bearer) && safeEqual(bearer, this.state.duetApiKey!)) ||
             (Boolean(apiKeyHeader) && safeEqual(apiKeyHeader, this.state.duetApiKey!)));
         // A final pipeline decision requires a Duet-specific credential, including on a local-only bridge.
-        const duetCredential = cloudAgent === 'duet' && (duetKeyValid || oauth?.agent === 'duet');
+        const duetCredential = cloudAgent === 'duet' && (duetKeyValid || (!!oauth && this.dedicatedDuet(oauth)));
         const workerRoute = pathname === '/mcp/worker';
         const worker = oauth?.scope === WORKER_SCOPE && this.workerGrant(oauth) ? this.fingerprint(oauth) : undefined;
         const owner = !duetCredential ? undefined : duetKeyValid && this.state.duetApiKey
           ? 'key:' + credentialBinding('duet', this.state.duetApiKey).fingerprint : 'oauth:' + this.fingerprint(oauth!);
+        const binding = duetKeyValid && this.state.duetApiKey ? 'key:' + credentialBinding('duet', this.state.duetApiKey).fingerprint
+          : oauth ? 'oauth:' + this.fingerprint(oauth) : undefined;
+        const current = () => !this.isShuttingDown && (worker ? this.acceptsWorker(worker)
+          : binding ? this.liveCallback(binding, cloudAgent) : !this.settings.requireOAuth && !this.isPubliclyExposed());
         if ((oauth?.scope === WORKER_SCOPE && (!workerRoute || !worker)) || (workerRoute && (!worker || !this.acceptsWorker(worker)))) {
           res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp/worker"`);
           this.sendJson(res, 401, {error:'unauthorized'}); return;
@@ -2520,7 +2545,7 @@ export class DotsBridgeServer {
               (owner && !this.validOwner(owner)) || (worker && !this.acceptsWorker(worker))) {
             this.sendJson(res, 401, {error:'unauthorized'}); return;
           }
-          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential, Boolean(oauth && cloudAgent === 'dots' && (oauth.agent ?? 'dots') === 'dots'), owner, worker);
+          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential, Boolean(oauth && cloudAgent === 'dots' && (oauth.agent ?? 'dots') === 'dots'), owner, worker, binding, current);
           if (rpcRes === null) {
             res.writeHead(202);
             res.end();
@@ -2559,11 +2584,21 @@ export class DotsBridgeServer {
     duetCredential: boolean,
     dotsCredential: boolean,
     owner?: string,
-    worker?: string
+    worker?: string,
+    binding?: string,
+    current: () => boolean = () => false
   ): Promise<unknown | null> {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) ||
+        (msg.params !== undefined && (!msg.params || typeof msg.params !== 'object' || Array.isArray(msg.params)))) {
+      return {jsonrpc:'2.0',id:msg?.id ?? null,error:{code:-32602,message:'Invalid request parameters.'}};
+    }
     const { id, method, params = {} } = msg;
 
-    const catalogue = getMcpToolsForAgent(cloudAgent).filter(t => !worker || WORKER_TOOLS.includes(t.name));
+    const baseTools = getMcpToolsForAgent(cloudAgent);
+    const catalogue = !worker ? baseTools : [...baseTools.filter(t => WORKER_TOOLS.includes(t.name)), {
+      name:'claim_task', description:'Acknowledge a received offer before executing. Use a unique attempt_id; retry only the same attempt if its response is lost.',
+      inputSchema:{type:'object',properties:{task_id:{type:'string'},attempt_id:{type:'string'}},required:['task_id','attempt_id']}
+    }];
     const canSubscribe = () => !!worker && this.acceptsWorker(worker) && this.callbacks.workerUsed?.(worker) === false;
     if (worker && !(method === 'initialize' || method === 'ping' || method === 'tools/list' ||
         method === 'tools/call' || method === 'notifications/initialized' || method === 'events/list' ||
@@ -2583,7 +2618,7 @@ export class DotsBridgeServer {
     }
 
     if (method === 'initialize') {
-      const instructions = worker ? 'One task only. Poll, report progress, and reply. Do not delegate.' : this.getInstructions(cloudAgent);
+      const instructions = worker ? 'One task only. Poll get_pending_tasks; an offer may repeat. Before working, call claim_task with its task_id and a fresh unique attempt_id. Start only after success. Retry a lost claim response with the same attempt_id. Never execute twice. Report progress and reply. Do not delegate.' : this.getInstructions(cloudAgent);
       return {
         jsonrpc: '2.0',
         id,
@@ -2618,11 +2653,15 @@ export class DotsBridgeServer {
     }
 
     if (method === 'tools/call') {
-      const toolName = String(params.name || '');
-      const args = (params.arguments ?? {}) as Record<string, unknown>;
+      const input = params.arguments === undefined ? {} : params.arguments;
+      if (typeof params.name !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) {
+        return {jsonrpc:'2.0', id, error:{code:-32602,message:'Invalid tool parameters.'}};
+      }
+      const toolName = params.name;
+      const args = input as Record<string, unknown>;
       const result = await (worker ? (WORKER_TOOLS.includes(toolName) && this.acceptsWorker(worker) ?
         this.callbacks.onWorkerTool?.(worker, toolName, args) ?? {ok:false} : {ok:false, error:'Worker tool not available.'}) :
-        this.executeTool(toolName, args, cloudAgent, duetCredential, owner));
+        this.executeTool(toolName, args, cloudAgent, duetCredential, owner, current));
       return {
         jsonrpc: '2.0',
         id,
@@ -2650,6 +2689,7 @@ export class DotsBridgeServer {
       const callbackUrl = String(delivery.url || delivery.callbackUrl || '').trim();
       const secret = String(delivery.secret || '').trim();
 
+      if (!worker && !this.liveCallback(binding,cloudAgent)) return {jsonrpc:'2.0',id,error:{code:-32001,message:'Reconnect with an active credential to subscribe.'}};
       if (!callbackUrl || !secret) {
         return {
           jsonrpc: '2.0',
@@ -2727,13 +2767,13 @@ export class DotsBridgeServer {
       const now = new Date();
       const refreshBefore = new Date(now.getTime() + 24 * 3600_000).toISOString();
 
-      if ((owner && !this.validOwner(owner)) || (worker && !canSubscribe())) return {jsonrpc:'2.0', id, error:{code:-32001, message:'Worker grant unavailable.'}};
+      if ((!worker && !this.liveCallback(binding,cloudAgent)) || (owner && !this.validOwner(owner)) || (worker && !canSubscribe())) return {jsonrpc:'2.0', id, error:{code:-32001, message:'Worker grant unavailable.'}};
       // Replace previous subscription with same agent + URL + eventName to avoid duplicates
       this.state.subscriptions = this.state.subscriptions.filter(
         (s) =>
           !(
             (s.agent ?? 'dots') === cloudAgent &&
-            s.owner === owner && s.worker === worker && (worker || s.url === callbackUrl) &&
+            s.binding === binding && s.owner === owner && s.worker === worker && (worker || s.url === callbackUrl) &&
             s.eventName === eventName
           )
       );
@@ -2741,7 +2781,7 @@ export class DotsBridgeServer {
         id: subId,
         agent: cloudAgent,
         scoped: duetCredential || dotsCredential,
-        worker, owner,
+        worker, owner, binding,
         eventName,
         channel,
         url: callbackUrl,
@@ -2767,7 +2807,7 @@ export class DotsBridgeServer {
 
     if (method === 'events/unsubscribe') {
       const subId = String(params.id || params.subscriptionId || '');
-      this.state.subscriptions = this.state.subscriptions.filter((s) => s.id !== subId || s.worker !== worker || (s.owner && s.owner !== owner) || (s.agent ?? 'dots') !== cloudAgent);
+      this.state.subscriptions = this.state.subscriptions.filter((s) => s.id !== subId || s.binding !== binding || s.worker !== worker || (s.owner && s.owner !== owner) || (s.agent ?? 'dots') !== cloudAgent);
       this.saveState();
       this.callbacks.onStatusChanged();
       return {
@@ -2789,7 +2829,8 @@ export class DotsBridgeServer {
     args: Record<string, unknown>,
     cloudAgent: CloudBridgeAgent,
     duetCredential: boolean,
-    owner?: string
+    owner?: string,
+    current: () => boolean = () => false
   ): Promise<unknown> {
     const tag = cloudAgent === 'duet' ? '[duet]' : '[dots]';
     const agentDisplay = cloudAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
@@ -2882,17 +2923,19 @@ export class DotsBridgeServer {
     }
 
     if (name === 'delegate_to_local_agent') {
-      const target = String(args.target_agent || '') as AgentId;
+      if (typeof args.target_agent !== 'string' || typeof args.prompt !== 'string' ||
+          (args.task_title !== undefined && typeof args.task_title !== 'string')) return {ok:false,error:'Invalid delegation arguments.'};
+      const target = args.target_agent as AgentId;
       if (target === 'dots') {
         if (!duetCredential || !this.callbacks.onCloudControl) return { ok: false, error: 'A Duet-specific credential is required for a direct Dots task.' };
-        return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args });
+        return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args, current });
       }
       if (!['claude', 'codex', 'antigravity'].includes(target)) {
         return { ok: false, error: 'target_agent must be claude, codex, or antigravity' };
       }
       return this.callbacks.onDelegateLocal({
         sourceAgent: cloudAgent,
-        targetAgent: target,
+        targetAgent: target, current,
         taskTitle: String(args.task_title || `Task from ${agentDisplay}`),
         prompt: String(args.prompt || ''),
       });
@@ -2922,7 +2965,7 @@ export class DotsBridgeServer {
       if (!this.callbacks.onCloudControl) {
         return { ok: false, error: `Tool ${name} is not available in this ACC build.` };
       }
-      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args });
+      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args, current });
     }
 
     return { ok: false, error: `Unknown tool: ${name}` };
@@ -3084,7 +3127,7 @@ export class DotsBridgeServer {
         ? this.state.subscriptions.filter(
             (s) =>
               s.agent === 'duet' && (!options?.owner || s.owner === options.owner) &&
-              (!s.owner || this.validOwner(s.owner)) &&
+              this.deliverable(s,'duet') &&
               s.eventName === 'app.message.created' &&
               Date.parse(s.refreshBefore) > Date.now() &&
               isAllowedRedirectUri(s.url)
@@ -3114,7 +3157,7 @@ export class DotsBridgeServer {
               },
             };
           },
-          () => this.state.subscriptions.includes(sub) && Date.parse(sub.refreshBefore) > Date.now()
+          () => this.deliverable(sub,'duet')
         );
         if (last.ok) success = last;
       }

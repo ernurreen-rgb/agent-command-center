@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { beforeEach, afterEach, expect, describe, it, vi } from 'vitest';
 import { DotsBridgeServer } from '../electron/orchestrator/dotsBridge';
+import { credentialBinding } from '../electron/orchestrator/panelSessions';
 import { StateStore } from '../electron/orchestrator/store';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import * as runners from '../electron/orchestrator/runners';
@@ -51,7 +52,7 @@ describe('bounded Duet mission notices, loopback only', () => {
     const subscriptions = subscription
       ? [
           {
-            id: 's_fixture',
+            id: 's_fixture', binding:'key:'+credentialBinding('duet','notice-fixture-key').fingerprint,
             agent: 'duet',
             eventName: 'app.message.created',
             channel: 'duet',
@@ -64,7 +65,7 @@ describe('bounded Duet mission notices, loopback only', () => {
       : [];
     fs.writeFileSync(
       path.join(dir, 'dots-bridge-state.json'),
-      JSON.stringify({ subscriptions, tokens: [], clients: [] })
+      JSON.stringify({ subscriptions, tokens: [], clients: [], duetApiKey:'notice-fixture-key' })
     );
     bridge = new DotsBridgeServer(
       dir,

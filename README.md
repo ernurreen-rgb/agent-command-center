@@ -78,14 +78,29 @@ immediately return `mission_id`; they do not synchronously return the worker's a
 `get_mission_feed(mission_id)` for progress and the result. The usual Duet terminal notification
 is sent if enabled. To follow up, start a new task. Existing local targets retain their previous behavior.
 
-Use the Duet-specific key or Duet OAuth and connect the Dots OAuth client. ACC must have Dots
-enabled, remote tasks unpaused, and any configured desktop confirmation must succeed. Only the
-selected project's path and supplied task are sent, not a checkout, diff or shared project memory.
-Dots receives `from: duet` on its existing MCP queue. Re-subscribe using Dots OAuth to enable
-push delivery on older installations; authenticated polling works without a subscription.
+Use a Duet-specific API key or OAuth explicitly approved for the exact `/mcp/duet` resource.
+An omitted OAuth resource selects ordinary `/mcp`, never Duet or worker rights. Old tokens
+without an explicit approved audience cannot create standalone tasks or accept pipeline decisions.
+Reconnect to obtain a dedicated grant. Desktop approval shows the actual route and selected project.
+Long task text can be reviewed in full in local, paged confirmation dialogs.
 
-The bridge protocol has **no model/effort selection**: ACC cannot request or attest “6.2 Astra
-Ultra” per task. The connected Dots runtime chooses its execution configuration, not ACC.
-There is no local CLI fallback. The shared Dots endpoint is reserved for this worker's pending
-task, progress, and final reply while it is running; it cannot launch another mission or answer
-an ACC approval. The desktop and authenticated Duet can still stop the mission.
+Connect exactly one unused Dots OAuth grant for `/mcp/worker`. Only this worker receives
+the supplied prompt, title and selected project path, never a checkout, diff or shared memory.
+A callback is only a wake hint. Poll this worker endpoint with `get_pending_tasks`:
+the same offer can be fetched again by the same worker for up to one minute (within the original
+five-minute queue deadline), including after ACC restarts. Before doing work call
+`claim_task(task_id, attempt_id)` with a new, unique ID for this execution. Start only on success.
+Retry a lost claim response using the **same** execution ID; do not start a second execution.
+After acknowledgement the task is no longer offered. Report public progress and reply within
+one hour. A claimed task interrupted by an ACC restart is aborted, never automatically replayed.
+A lost final receipt can be recovered by submitting the identical result.
+
+Ordinary Dots and Duet subscriptions are separate from worker wake hints. They deliver ordinary
+task content only while both the subscription and the registering credential are live.
+Reconnect and re-subscribe after token rotation, revocation or upgrade from unbound subscriptions;
+polling remains available. The desktop-configured Duet Routine webhook is a separate destination
+for ordinary tasks and is never used for a private standalone result.
+
+ACC cannot select or attest a runtime model or reasoning effort through this protocol. The
+desktop and the exact originating Duet credential can stop the standalone mission. A follow-up
+requires a new task; ordinary local-chief missions retain their own recipient.

@@ -85,6 +85,7 @@ export interface EngineCallbacks {
     redirectUri: string;
     scope: string;
     targetAgent?: CloudBridgeAgent | 'any';
+    resource?: string;
   }) => Promise<boolean>;
   onLaunchAtLoginChanged?: (enabled: boolean) => void;
   /**
@@ -94,6 +95,7 @@ export interface EngineCallbacks {
   onConfirmRemoteRun?: (info: {
     sourceAgent: CloudBridgeAgent;
     action: string;
+    standalone: boolean;
     summary: string;
   }) => Promise<boolean>;
 }
@@ -224,18 +226,23 @@ export class OrchestratorEngine {
         const active = this.store.getMissions().find(m=>!m.dotsWorkerOnly);
         return active ? this.getMissionDiff(active.id) : { isGitRepo: false, worktreePath: '', changedFiles: [], diff: '', canMerge: false };
       },
-      onDelegateLocal: async ({ sourceAgent, targetAgent, taskTitle, prompt }) => {
+      onDelegateLocal: async ({ sourceAgent, targetAgent, taskTitle, prompt, current }) => {
         const cloudChief: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
         const brand = cloudChief === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
+        const selected = () => this.store.getMissions().find(m => !m.archived && !m.dotsWorkerOnly);
+        let mission = selected();
+        const settings = this.store.getSettings();
+        const route = this.missionRoute(mission);
+        const consent = () => current?.() === true && settings === this.store.getSettings() &&
+          selected() === mission && this.missionRoute(mission) === route;
         const gate = await this.gateRemoteRun(
           cloudChief,
           'delegate_to_local_agent',
-          `${targetAgent}: ${taskTitle}\n\n${prompt.slice(0, 600)}`
+          ['Получатель: ' + targetAgent, 'Проект: ' + (mission?.projectPath || settings.projectPath), taskTitle, prompt].join('\n')
         );
-        if (!gate.ok) {
-          return { ok: false, agent: targetAgent, output: '', error: gate.error };
+        if (!gate.ok || !consent()) {
+          return { ok: false, agent: targetAgent, output: '', error: gate.error || 'Remote approval changed; retry.' };
         }
-        let mission = this.store.getMissions().find((m) => !m.archived && !m.dotsWorkerOnly);
         if (mission?.missionMode === 'pipeline') {
           return { ok: false, agent: targetAgent, output: '', error: 'Pipeline roles are dispatched only by the mission controller.' };
         }
@@ -254,11 +261,11 @@ export class OrchestratorEngine {
           targetAgent,
           taskTitle,
           prompt,
-          reuseSession: true,
+          reuseSession: true, fixedRecipient: true,
         });
       },
-      onCloudControl: ({ sourceAgent, duetCredential, owner, name, args }) =>
-        this.handleCloudControl(sourceAgent, name, args, duetCredential, owner),
+      onCloudControl: ({ sourceAgent, duetCredential, owner, name, args, current }) =>
+        this.handleCloudControl(sourceAgent, name, args, duetCredential, owner, current),
       onSendReport: async ({ sourceAgent, ...payload }) => {
         const cloudAuthor: AgentId = sourceAgent === 'duet' ? 'duet' : 'dots';
         let mission = this.store.getMissions().find((m) => !m.archived && !m.dotsWorkerOnly);
@@ -422,7 +429,7 @@ export class OrchestratorEngine {
     // Worktree setup and both pipeline diff reads run between agent process handles.
     const toAbort = new Set(this.activeKillers.keys());
     for (const mission of this.store.getMissions()) {
-      if (mission.status === 'running' && mission.standalone?.phase !== 'pending') toAbort.add(mission.id);
+      if (mission.status === 'running' && mission.standalone?.phase !== 'pending' && mission.standalone?.phase !== 'offered') toAbort.add(mission.id);
     }
     for (const missionId of toAbort) {
       this.abortMission(missionId);
@@ -660,7 +667,7 @@ export class OrchestratorEngine {
     if (rc?.requireDesktopConfirm) {
       const approved = this.callbacks.onConfirmRemoteRun
         ? await this.callbacks
-            .onConfirmRemoteRun({ sourceAgent: source as CloudBridgeAgent, action, summary })
+            .onConfirmRemoteRun({ sourceAgent: source as CloudBridgeAgent, action, standalone:privateTask, summary })
             .catch(() => false)
         : false;
       if (!approved) {
@@ -686,19 +693,59 @@ export class OrchestratorEngine {
     );
   }
 
+  private missionRoute(m?: Mission): string {
+    return JSON.stringify(m && [m.id, m.chiefAgent, m.projectPath, m.workspaceMode, m.worktreePath,
+      m.missionMode, m.archived, m.dotsWorkerOnly, m.standalone?.owner, m.pipeline?.workerAgent, m.pipeline?.reviewerAgent]) ?? '';
+  }
+
   private async handleCloudControl(
     sourceAgent: CloudBridgeAgent,
     name: string,
     args: Record<string, unknown>,
     duetCredential: boolean,
-    owner?: string
+    owner?: string,
+    current: () => boolean = () => false
   ): Promise<unknown> {
     const source: 'duet' | 'dots' = sourceAgent === 'duet' ? 'duet' : 'dots';
-    const str = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : String(v));
-
+    const str = (v: unknown) => typeof v === 'string' ? v : '';
+    const missing = {ok:false,error:'Mission not found.'};
+    const keys: Record<string,string[]> = {
+      start_mission:['chief_agent','mission_mode','prompt','title','project_path','request_id'],
+      send_directive:['mission_id','text'],stop_mission:['mission_id'],
+      delegate_to_local_agent:['target_agent','prompt','task_title','project_path','request_id'],
+      get_mission_feed:['mission_id','since','include_run_output','max_chars'],
+      answer_approval:['approval_id','option','comment']
+    };
+    if (keys[name] && Object.keys(args).some(k => !keys[name].includes(k))) return {ok:false,error:'Unexpected tool argument.'};
+    if (name === 'start_mission' && args.chief_agent !== undefined && !['claude','codex','antigravity','dots'].includes(str(args.chief_agent)))
+      return {ok:false,error:'Unknown chief_agent.'};
+    const scoped = ['get_mission_feed','send_directive','stop_mission'].includes(name);
+    const id = args.mission_id;
+    const targetMission = typeof id === 'string' ? this.store.getMission(id) : undefined;
+    if (scoped && (!targetMission || !this.standalone.visible(targetMission,owner))) return missing;
+    for (const key of ['mission_id','approval_id','option','comment','text','prompt','title','task_title',
+      'target_agent','chief_agent','mission_mode','project_path','request_id','since']) {
+      if (args[key] !== undefined && typeof args[key] !== 'string') return {ok:false,error:'Invalid '+key+'.'};
+    }
+    const required: Record<string,string[]> = {start_mission:['prompt'],send_directive:['text'],
+      answer_approval:['approval_id','option'],delegate_to_local_agent:['target_agent','prompt']};
+    if (required[name]?.some(k => !str(args[k]).trim()) ||
+        ['include_archived','include_run_output'].some(k => args[k] !== undefined && typeof args[k] !== 'boolean') ||
+        ['limit','max_chars'].some(k => args[k] !== undefined && !Number.isSafeInteger(args[k]))) {
+      return {ok:false,error:'Invalid tool arguments.'};
+    }
     const settings = this.store.getSettings();
-    const targetMission = typeof args.mission_id === 'string' ? this.store.getMission(args.mission_id) : undefined;
-    if (targetMission && !this.standalone.visible(targetMission,owner)) return {ok:false,error:'Mission not found.'};
+    const route = this.missionRoute(targetMission);
+    const unchanged = () => !this.isShutdown && settings === this.store.getSettings() && current();
+    const allowed = () => unchanged() && (!targetMission || (this.store.getMission(targetMission.id) === targetMission &&
+      this.missionRoute(targetMission) === route && this.standalone.visible(targetMission,owner)));
+    const changed = {ok:false,error:'Remote authorization or routing changed; retry.'};
+    if (!allowed()) return changed;
+    const chief = (args.chief_agent || targetMission?.chiefAgent || settings.chiefAgent) as AgentId;
+    const mode = (args.mission_mode ?? targetMission?.missionMode ?? settings.missionMode) as MissionMode;
+    const workspaceMode = targetMission?.workspaceMode ?? settings.workspaceMode;
+    const project = str(args.project_path).trim() || targetMission?.projectPath || settings.projectPath;
+    const roles = targetMission?.pipeline ?? settings.pipeline;
     const directDots = (name === 'delegate_to_local_agent' && args.target_agent === 'dots') ||
       (name === 'start_mission' && (args.chief_agent === 'dots' ||
         (args.chief_agent === undefined && settings.chiefAgent === 'dots' &&
@@ -734,16 +781,16 @@ export class OrchestratorEngine {
       if (this.standalone.busy()) return {ok:false,error:'Dots is busy.',retry_after_ms:2000};
       const invited = this.dotsBridge.inviteWorker();
       if (!invited) return {ok:false,error:'Connect exactly one unused, desktop-approved /mcp/worker grant. Shared credentials are not eligible.'};
-      const gate = await this.gateRemoteRun('duet', name, `Duet → Dots · ${title}\nПроект: ${project}\n${prompt.slice(0, 600)}`, true);
+      const gate = await this.gateRemoteRun('duet', name, `Duet → Dots · ${title}\nПроект: ${project}\n${prompt}`, true);
       if (!gate.ok) return gate;
+      if (!allowed()) return changed;
       const queued=this.standalone.enqueue(owner, invited, title, prompt, project, key);
       if ('mission_id' in queued && queued.mission_id) this.callbacks.onFocusMission?.(queued.mission_id);
       return queued;
     }
 
-    if (name === 'send_directive' && targetMission?.chiefAgent === 'dots') {
-      const mission = this.store.getMission(str(args.mission_id));
-      if (mission && (mission.missionMode ?? settings.missionMode) !== 'pipeline') {
+    if (name === 'send_directive' && targetMission) {
+      if (targetMission.dotsWorkerOnly || (targetMission.chiefAgent === 'dots' && mode !== 'pipeline')) {
         return { ok: false, error: 'Use a new authenticated standalone Dots mission for this follow-up.' };
       }
     }
@@ -752,14 +799,13 @@ export class OrchestratorEngine {
       return { ok: false, error: 'Используйте подключение с ключом или OAuth Claude Duet, либо подтвердите на рабочем столе.' };
     }
     if (RUN_STARTING_TOOLS.has(name)) {
-      const summary =
-        name === 'answer_approval'
-          ? `${str(args.approval_id)} → ${str(args.option)}`
-          : name === 'send_directive'
-            ? `${str(args.mission_id)}: ${str(args.text).slice(0, 600)}`
-            : `${str(args.title) || 'mission'}: ${str(args.prompt).slice(0, 600)}`;
+      const recipients = mode === 'pipeline' ? [roles.workerAgent, roles.reviewerAgent, 'Claude Duet (приёмка)'].join(' → ') : chief;
+      const summary = name === 'answer_approval' ? [str(args.approval_id),str(args.option),str(args.comment)].join('\n')
+        : ['Получатель: ' + recipients,'Проект: ' + project, 'Режим: ' + mode + ' / ' + workspaceMode,
+          name === 'send_directive' ? targetMission?.id : str(args.title),str(args.text || args.prompt)].join('\n');
       const gate = await this.gateRemoteRun(source, name, summary);
-      if (!gate.ok) return { ok: false, error: gate.error };
+      if (!gate.ok) return gate;
+      if (!allowed()) return changed;
     }
 
     switch (name) {
@@ -771,7 +817,7 @@ export class OrchestratorEngine {
         };
 
       case 'get_mission_feed': {
-        const mission = this.store.getMission(str(args.mission_id));
+        const mission = targetMission;
         if (!mission || !this.standalone.visible(mission,owner)) return { ok: false, error: 'Mission not found.' };
         const { entries, truncated } = buildFeedEntries(mission, {
           since: str(args.since) || undefined,
@@ -794,7 +840,7 @@ export class OrchestratorEngine {
         return {
           ok: true,
           approvals: this.store
-            .getMissions()
+            .getMissions().filter(m => this.standalone.visible(m,owner))
             .flatMap((m) =>
               m.approvals
                 .filter((a) => a.status === 'pending' && (a.kind !== 'pipeline_acceptance' || duetCredential))
@@ -815,7 +861,7 @@ export class OrchestratorEngine {
         const approvalId = str(args.approval_id);
         const mission = this.store.getMissions().find((m) => m.approvals.some((a) => a.id === approvalId));
         const approval = mission?.approvals.find((a) => a.id === approvalId);
-        if (!mission || !approval || approval.status !== 'pending') {
+        if (!mission || !this.standalone.visible(mission,owner) || !approval || approval.status !== 'pending') {
           return { ok: false, error: 'No pending approval with this id.' };
         }
         const requested = str(args.option).trim();
@@ -838,9 +884,7 @@ export class OrchestratorEngine {
       case 'start_mission': {
         const prompt = str(args.prompt).trim();
         if (!prompt) return { ok: false, error: 'prompt is required.' };
-        const chief = str(args.chief_agent) as AgentId;
         if (args.chief_agent !== undefined && !['claude', 'codex', 'antigravity'].includes(chief)) return { ok: false, error: 'Unknown chief_agent.' };
-        const chiefAgent = chief || undefined;
         const projectPath = str(args.project_path).trim() || undefined;
         if (projectPath && !fs.existsSync(projectPath)) {
           return { ok: false, error: `Project folder not found on the PC: ${projectPath}` };
@@ -850,7 +894,7 @@ export class OrchestratorEngine {
         if (args.mission_mode !== undefined && args.mission_mode !== 'chief' && args.mission_mode !== 'pipeline') {
           return { ok: false, error: 'Unknown mission_mode.' };
         }
-        const res = await this.sendDirective({ text: prompt, chiefAgent, projectPath, source, missionMode: args.mission_mode });
+        const res = await this.sendDirective({text:prompt, chiefAgent:chief, projectPath:project, source, missionMode:mode, workspaceMode, current:unchanged});
         const created = res.ok ? this.store.getMission(res.missionId) : undefined;
         if (created && title) {
           created.title = title.slice(0, 80);
@@ -873,15 +917,15 @@ export class OrchestratorEngine {
       }
 
       case 'send_directive': {
-        const mission = this.store.getMission(str(args.mission_id));
+        const mission = targetMission;
         if (!mission) return { ok: false, error: 'Mission not found.' };
         if (source === 'duet') this.dotsBridge.resetDuetWakeCooldownIfNotRateLimited();
-        const res = await this.sendDirective({ missionId: mission.id, text: str(args.text), source });
+        const res = await this.sendDirective({missionId:mission.id,text:str(args.text),source,chiefAgent:mission.chiefAgent,projectPath:mission.projectPath,missionMode:mission.missionMode ?? settings.missionMode,workspaceMode:mission.workspaceMode,current:unchanged});
         return { ...res, mission_id: res.missionId };
       }
 
       case 'stop_mission': {
-        const mission = this.store.getMission(str(args.mission_id));
+        const mission = targetMission;
         if (!mission) return { ok: false, error: 'Mission not found.' };
         void this.driveSync?.logRemote(`${source} · stop_mission · ${mission.id}`);
         this.abortMission(mission.id);
@@ -1659,6 +1703,7 @@ export class OrchestratorEngine {
   }
 
   async sendDirective(params: {
+    current?: () => boolean;
     missionId?: string;
     text: string;
     chiefAgent?: AgentId;
@@ -1682,6 +1727,7 @@ export class OrchestratorEngine {
     const settings = this.store.getSettings();
     let mission = params.missionId ? this.store.getMission(params.missionId) : undefined;
 
+    if (params.missionId && !mission) return {ok:false,missionId:'',error:'Mission not found.'};
     if (mission?.dotsWorkerOnly) return { ok: false, missionId: mission.id, error: 'Start a new standalone Dots task for a follow-up.' };
     const mode = params.missionMode ?? mission?.missionMode ?? settings.missionMode;
     if (mode !== 'chief' && mode !== 'pipeline') return { ok: false, missionId: mission?.id || '', error: 'Неизвестный режим миссии.' };
@@ -1746,6 +1792,7 @@ export class OrchestratorEngine {
     }
     // Prepare worktree on first run if workspaceMode === 'worktree'
     if (mission.workspaceMode === 'worktree' && !mission.worktreePath) {
+      const route = this.missionRoute(mission);
       let wt;
       try {
         wt = await createMissionWorktree(mission.projectPath, mission.id);
@@ -1755,6 +1802,11 @@ export class OrchestratorEngine {
         return { ok: false, missionId: mission.id, error };
       }
       if (pipeline && !this.pipelineActive(mission, pipeline)) return { ok: false, missionId: mission.id, error: 'Запуск остановлен.' };
+      if (params.current && (!params.current() || this.store.getMission(mission.id) !== mission ||
+          this.missionRoute(mission) !== route || mission.status === 'aborted' || wt.fallbackDirect)) {
+        if (pipeline && this.pipelineActive(mission,pipeline)) this.stopPipeline(mission,'aborted','Remote route changed.');
+        return {ok:false,missionId:mission.id,error:'Approved route is no longer available.'};
+      }
       if (pipeline && wt.fallbackDirect) {
         const error = wt.reason || 'Не удалось создать изолированное рабочее дерево.';
         this.stopPipeline(mission, 'failed', error);
@@ -2554,6 +2606,7 @@ ${directiveBody}`;
     taskTitle: string;
     prompt: string;
     reuseSession?: boolean;
+    fixedRecipient?: boolean;
   }, step?: {
     directive: DirectiveItem; phase: 'worker' | 'reviewer'; previous?: AgentId; next: AgentId;
   }): Promise<{ ok: boolean; agent: AgentId; output: string; error?: string; sessionId?: string; aborted?: boolean }> {
@@ -2593,7 +2646,7 @@ ${directiveBody}`;
     }
 
     // Automatic quota fallback for subordinate delegation when requested agent is >= 95% used
-    if (!step && settings.autoQuotaFallback) {
+    if (!step && !payload.fixedRecipient && settings.autoQuotaFallback) {
       const health = this.getAgentMaxUsedPct(target);
       if (health.maxUsedPct >= 95) {
         const alt = this.findFallbackAgent([mission.chiefAgent, target], 90);

@@ -16,6 +16,7 @@ import {
   Tray,
   webContents,
 } from 'electron';
+import { approvalPage } from './orchestrator/approvalReview';
 import { OrchestratorEngine } from './orchestrator/engine';
 import { LocalPreviewServer } from './orchestrator/previewServer';
 import { isNetworkPath, isPathInside, isSafeToOpenDirectly } from './orchestrator/safeOpen';
@@ -929,7 +930,7 @@ if (!gotLock) {
         const isOpenAiHost = /(^|\.)(chatgpt\.com|openai\.com)$/i.test(redirectHost);
         const isAnthropicHost = /(^|\.)(claude\.ai|claude\.com|anthropic\.com)$/i.test(redirectHost);
         const isTrustedHost = isOpenAiHost || isAnthropicHost;
-        const isDuet = info.targetAgent === 'duet' || isAnthropicHost;
+        const isDuet = info.targetAgent === 'duet';
         const serviceTitle = isDuet ? 'Подключение Claude Duet' : 'Подключение OpenAI Dots';
         const expectedProvider = isDuet ? 'Claude / Claude Duet' : 'ChatGPT / OpenAI Dots';
         const controller = new AbortController();
@@ -941,6 +942,7 @@ if (!gotLock) {
             message: `Разрешить подключение «${info.clientName.slice(0, 80)}»?`,
             detail: [
               `Адрес возврата: ${redirectHost}${isTrustedHost ? '' : '  ⚠ неизвестный домен (не claude.ai и не chatgpt.com)'}`,
+              'Ресурс: ' + (info.resource ?? 'не указан'),
               `Права: ${info.scope.slice(0, 120)}`,
               '',
               info.scope === 'acc:standalone-worker' ? 'Только одна задача от Claude Duet: получение, прогресс и ответ. Без локальных команд и доступа к другим миссиям.' : 'Подключённый клиент сможет запускать ваших локальных агентов (Claude, Codex, Antigravity) с доступом к файлам и командам.',
@@ -967,18 +969,20 @@ if (!gotLock) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 10 * 60_000);
         try {
-          const { response } = await dialog.showMessageBox(mainWindow, {
-            type: 'question',
-            title: `Задача из ${who}`,
-            message: `${who} хочет запустить локальных агентов (${info.action}).`,
-            detail: `${info.summary.slice(0, 900)}\n\nЕсли не ответить за 10 минут, задача будет отклонена.`,
-            buttons: ['Отклонить', 'Разрешить'],
-            defaultId: 0,
-            cancelId: 0,
-            noLink: true,
-            signal: controller.signal,
-          });
-          return response === 1;
+          let page = 0;
+          while (!controller.signal.aborted && mainWindow && !mainWindow.isDestroyed()) {
+            const view = approvalPage(info.summary,page,info.standalone,who);
+            const {response} = await dialog.showMessageBox(mainWindow, {
+              ...view, type:'question', title:'Задача из ' + who + ' · ' + info.action,
+              defaultId:0, cancelId:0, noLink:true, signal:controller.signal,
+            });
+            if (response === 0 || controller.signal.aborted) return false;
+            if (response === 1) return true;
+            if (view.buttons[response] === 'Далее') page++;
+            else if (view.buttons[response] === 'Назад') page--;
+            else return false;
+          }
+          return false;
         } catch {
           return false;
         } finally {

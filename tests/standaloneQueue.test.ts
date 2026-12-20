@@ -5,6 +5,8 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import {vi,it,expect,beforeEach,afterEach,describe} from 'vitest';
 import {OrchestratorEngine} from '../electron/orchestrator/engine';
+import {approvalPage} from '../electron/orchestrator/approvalReview';
+import type {DotsBridgeServer} from '../electron/orchestrator/dotsBridge';
 import {StateStore} from '../electron/orchestrator/store';
 import {CLAIM_MS, WORK_MS, WORKER_TOOLS} from '../electron/orchestrator/standalone';
 import * as cli from '../electron/orchestrator/cliDetect';
@@ -27,9 +29,14 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
   }
   beforeEach(async()=>{
     dir=fs.mkdtempSync(path.join(os.tmpdir(),'acc-single-')); hooks=[];
+    // Keep the exact approved resource stable even while other test files start servers in parallel.
+    const reservation=http.createServer();
+    await new Promise<void>(ok=>reservation.listen(0,'127.0.0.1',ok));
+    const port=(reservation.address() as {port:number}).port;
+    await new Promise<void>(ok=>reservation.close(()=>ok()));
     const store=new StateStore(dir), cfg=store.getSettings();
     store.updateSettings({projectPath:dir,workspaceMode:'direct',agents:{...cfg.agents,dots:{...cfg.agents.dots,enabled:true}},
-      dotsBridge:{...cfg.dotsBridge,enabled:true,requireOAuth:true,port:0},remoteControl:{...cfg.remoteControl,requireDesktopConfirm:true}});
+      dotsBridge:{...cfg.dotsBridge,enabled:true,requireOAuth:true,port},remoteControl:{...cfg.remoteControl,requireDesktopConfirm:true}});
     store.flushSync(); approve.mockReset().mockResolvedValue(true);
     vi.spyOn(runners,'runCliAgent').mockReset().mockResolvedValue({ok:true,exitCode:0,outputText:'fixture',usage:{}});
     await start(); duet=engine.generateDuetApiKey().apiKey;
@@ -46,15 +53,18 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       });r.on('error',reject);r.end(body);
     });
   }
-  async function connect(route='/mcp/worker'){
+  async function authorize(route:string){
     const redirect_uri='http://127.0.0.1:31234/consent';
     const {json:{client_id}}=await post('/oauth/register',{client_name:'ACC fixture',redirect_uris:[redirect_uri]});
-    const verifier=crypto.randomBytes(32).toString('base64url'), resource=base+route;
+    const verifier=crypto.randomBytes(32).toString('base64url'), resource=route ? base+route : '';
     const auth=await post('/oauth/authorize',new URLSearchParams({client_id,redirect_uri,resource,decision:'approve',code_challenge_method:'S256',
       code_challenge:crypto.createHash('sha256').update(verifier).digest('base64url')}));
     expect(auth.status).toBe(302);
     const code=new URL(auth.location!).searchParams.get('code')!;
-    const token=await post('/oauth/token',new URLSearchParams({client_id,redirect_uri,resource,code,grant_type:'authorization_code',code_verifier:verifier}));
+    return {client_id,redirect_uri,...(resource?{resource}:{}),code,grant_type:'authorization_code',code_verifier:verifier};
+  }
+  async function connect(route='/mcp/worker'){
+    const token=await post('/oauth/token',new URLSearchParams(await authorize(route)));
     expect(token.status).toBe(200);
     if(route.endsWith('worker')){expect(token.json.scope).toBe('acc:standalone-worker');expect(token.json.refresh_token).toBeUndefined();}
     return token.json.access_token as string;
@@ -66,11 +76,12 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
   }
   const control=(name:string,args:object={},key=duet)=>tool('/mcp/duet',key,name,args);
   const wt=(w:string,name:string,args:object={})=>tool('/mcp/worker',w,name,args);
+  const claim=(w:string,t:string,attempt_id='execution')=>wt(w,'claim_task',{task_id:t,attempt_id});
   const submit=(id='fixture-1',key=duet,prompt='Private synthetic marker')=>control('start_mission',{chief_agent:'dots',prompt,request_id:id},key);
-  async function endpoint(){
+  async function endpoint(onEvent?:()=>Promise<void>){
     const events:any[]=[];
     const h=http.createServer(async(req,res)=>{const bufs=[];for await(const c of req)bufs.push(c);
-      const j=JSON.parse(Buffer.concat(bufs).toString());if(!j.challenge)events.push(j);
+      const j=JSON.parse(Buffer.concat(bufs).toString());if(!j.challenge){events.push(j);await onEvent?.();}
       res.setHeader('Connection','close');res.end(JSON.stringify(j.challenge?{challenge:j.challenge}:{ok:true}));});
     await new Promise<void>(ok=>h.listen(0,'127.0.0.1',ok));hooks.push(h);
     return {events,delivery:{url:'http://127.0.0.1:'+(h.address() as {port:number}).port,secret:'synthetic-hint-secret'}};
@@ -118,7 +129,8 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await wt(w,'reply_to_task',{task_id:task.task_id,response:'early'})).ok).toBe(false);
     await vi.waitFor(()=>expect(endpoint1.events.length).toBe(1));expect(endpoint2.events).toHaveLength(0);
     for(const hidden of [task.task_id,task.mission_id,'Private synthetic marker',dir])expect(JSON.stringify(endpoint1.events)).not.toContain(hidden);
-    const [a,b]=await Promise.all([wt(w,'get_pending_tasks'),wt(w,'get_pending_tasks')]);expect(a.count+b.count).toBe(1);
+    const [a,b]=await Promise.all([wt(w,'get_pending_tasks'),wt(w,'get_pending_tasks')]);expect(a.tasks).toEqual(b.tasks);expect(a.count).toBe(1);
+    expect((await claim(w,task.task_id)).claimed).toBe(true);
     expect([...a.tasks,...b.tasks][0].prompt).toBe('Private synthetic marker');
     expect((await wt(w,'report_task_progress',{task_id:'other',message:'test'})).ok).toBe(false);
     expect((await wt(w,'report_task_progress',{task_id:task.task_id,message:'progress'})).ok).toBe(true);
@@ -151,6 +163,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     const normal=engine.createMission({chiefAgent:'claude',workspaceMode:'direct'});
     expect((await engine.sendDirectMessage({missionId:normal.id,targetAgent:'dots',text:'fixture'})).ok).toBe(false);
     expect((await engine.enqueueMessage({missionId:m.mission_id,target:'chief',text:'fixture'})).ok).toBe(false);
+    expect((await claim(w,m.task_id)).claimed).toBe(true);
     const original=Date.now();vi.spyOn(Date,'now').mockReturnValue(original+WORK_MS+1);
     expect((await wt(w,'reply_to_task',{task_id:m.task_id,response:'late'})).ok).toBe(false);
     expect(engine.getSnapshot().missions.find(x=>x.id===m.mission_id)?.status).toBe('aborted');
@@ -163,6 +176,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     await engine.shutdown();await start();
     expect((await submit()).mission_id).toBe(m.mission_id);
     expect((await wt(w,'get_pending_tasks')).tasks[0].task_id).toBe(m.task_id);
+    expect((await claim(w,m.task_id)).claimed).toBe(true);
     const final={task_id:m.task_id,response:'done'};
     expect((await wt(w,'reply_to_task',final)).ok).toBe(true);
     await engine.shutdown();await start();
@@ -170,6 +184,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await wt(w,'reply_to_task',{...final,response:'different'})).ok).toBe(false);
     expect(engine.getSnapshot().missions[0].messages).toHaveLength(1);
     const w2=await connect(),m2=await submit('second');expect((await wt(w2,'get_pending_tasks')).count).toBe(1);
+    expect((await claim(w2,m2.task_id)).claimed).toBe(true);
     // A fresh StateStore is the crash recovery reader; no graceful shutdown has changed the claim.
     expect(new StateStore(dir).getMission(m2.mission_id)?.standalone?.phase).toBe('aborted');
     await engine.shutdown();await start();expect((await wt(w2,'get_pending_tasks')).count).toBe(0);
@@ -210,6 +225,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect(refused.status).toBe(500);expect(JSON.stringify(refused.json)).not.toContain('Private synthetic marker');
     persist.mockRestore();
     expect((await wt(w,'get_pending_tasks')).count).toBe(1);
+    expect((await claim(w,m.task_id)).claimed).toBe(true);
     expect((await wt(w,'get_pending_tasks')).count).toBe(0);
   });
   it('preserves one-shot tombstones on deletion and fails closed after backup recovery',async()=>{
@@ -223,7 +239,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     await connect();const m=await submit(),other=await connect('/mcp/duet'),dots=await connect('/mcp');
     for(const [route,bearer] of [['/mcp/duet',other],['/mcp',dots]]){
       expect(JSON.stringify(await tool(route,bearer,'list_missions'))).not.toContain(m.mission_id);
-      for(const name of ['get_mission_feed','stop_mission','send_directive'])expect(await tool(route,bearer,name,{mission_id:m.mission_id,text:'test'})).toMatchObject({ok:false,error:'Mission not found.'});
+      for(const name of ['get_mission_feed','stop_mission','send_directive'])expect(await tool(route,bearer,name,{mission_id:m.mission_id,...(name==='send_directive'?{text:'test'}:{})})).toMatchObject({ok:false,error:'Mission not found.'});
     }
     expect((await control('get_mission_feed',{mission_id:m.mission_id})).queue_state).toBe('pending');
     expect((await control('stop_mission',{mission_id:m.mission_id})).ok).toBe(true);
@@ -235,4 +251,128 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await control('send_directive',{mission_id:local.id,text:'fixture'})).ok).toBe(true);
     await vi.waitFor(()=>expect(engine.getSnapshot().missions.find(x=>x.id===local.id)?.chiefAgent).toBe('claude'));
   });
+  it.each([null,0,false,{},[]])('rejects a non-string mission selector without resolving another mission: %j',async selector=>{
+    const local=engine.createMission({chiefAgent:'claude',workspaceMode:'direct'});
+    for(const name of ['stop_mission','get_mission_feed','send_directive']) {
+      const result=await control(name,{mission_id:selector,...(name==='send_directive'?{text:'fixture'}:{})});
+      expect(result).toMatchObject({ok:false,error:'Mission not found.'});
+    }
+    expect(engine.getSnapshot().missions.find(m=>m.id===local.id)?.status).toBe('idle');
+    expect(approve).not.toHaveBeenCalled();
+  });
+
+  it('declines authority outside the approved audience, including where resource was omitted',async()=>{
+    for(const source of ['', '/mcp', '/mcp/worker','/mcp/duet']) {
+      const grant=await authorize(source);
+      const other=source==='/mcp/duet'?'/mcp':'/mcp/duet';
+      expect((await post('/oauth/token',new URLSearchParams({...grant,resource:base+other}))).status).toBe(400);
+    }
+    const auth=await authorize('/mcp/duet'), {resource,...same}=auth;
+    const token=await post('/oauth/token',new URLSearchParams(same));
+    expect(token.status).toBe(200);
+    expect((await rpc('/mcp/duet',token.json.access_token,'tools/list')).status).toBe(200);
+    expect((await rpc('/mcp',token.json.access_token,'tools/list')).status).toBe(401);
+    expect((await post('/oauth/token',new URLSearchParams({grant_type:'refresh_token',client_id:auth.client_id,
+      refresh_token:token.json.refresh_token,resource:base+'/mcp'}))).status).toBe(400);
+  });
+
+  it('preserves ordinary access but withholds dedicated rights from an unbound legacy Duet token',async()=>{
+    await connect();const legacy=await connect('/mcp/duet');
+    await engine.shutdown();
+    const f=path.join(dir,'dots-bridge-state.json'),state=JSON.parse(fs.readFileSync(f,'utf8'));
+    const old=state.tokens.find((t:any)=>t.accessToken===legacy);delete old.resource;delete old.role;
+    fs.writeFileSync(f,JSON.stringify(state));await start();
+    expect((await tool('/mcp/duet',legacy,'get_connection_status')).connected).toBe(true);
+    expect((await submit('legacy',legacy)).ok).toBe(false);
+  });
+
+  it.each(['chief','project','mode','roles','authorization'])('cancels a local run if consent changes: %s',async field=>{
+    engine.updateSettings({chiefAgent:'claude',missionMode:'chief',workspaceMode:'direct'});
+    const key=await connect('/mcp/duet');
+    approve.mockImplementationOnce(async()=>{
+      const cfg=engine.getSnapshot().settings;
+      if(field==='chief')engine.updateSettings({chiefAgent:'dots'});
+      if(field==='project')engine.updateSettings({projectPath:path.join(dir,'other')});
+      if(field==='mode')engine.updateSettings({missionMode:'pipeline'});
+      if(field==='roles')engine.updateSettings({pipeline:{...cfg.pipeline,reviewerAgent:'dots'}});
+      if(field==='authorization')await post('/oauth/revoke',new URLSearchParams({token:key}));
+      return true;
+    });
+    expect((await control('start_mission',{prompt:'fixture'},key)).ok).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(0);expect(runners.runCliAgent).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the selected local mission at the end of the approval dialog',async()=>{
+    const local=engine.createMission({chiefAgent:'claude',workspaceMode:'direct'});
+    approve.mockImplementationOnce(async()=>{await engine.deleteMission(local.id,false);return true;});
+    expect((await control('send_directive',{mission_id:local.id,text:'fixture'})).ok).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(0);expect(runners.runCliAgent).not.toHaveBeenCalled();
+  });
+
+  it('recovers a lost poll or claim response only for the same execution, without replay after acknowledgement',async()=>{
+    const w=await connect(),task=await submit();
+    const offered=(await wt(w,'get_pending_tasks')).tasks[0];expect(offered.status).toBe('offered');
+    await engine.shutdown();await start();
+    expect((await wt(w,'get_pending_tasks')).tasks[0]).toEqual(offered);
+    expect((await wt(w,'report_task_progress',{task_id:task.task_id,message:'too early'})).ok).toBe(false);
+    const receipt=await claim(w,task.task_id);expect(receipt.claimed).toBe(true);
+    expect(await claim(w,task.task_id)).toEqual(receipt);expect((await claim(w,task.task_id,'other-execution')).ok).toBe(false);
+    expect((await wt(w,'get_pending_tasks')).count).toBe(0);
+  });
+
+  it('never extends the short offer deadline on repeat polls',async()=>{
+    const w=await connect(),task=await submit(),first=(await wt(w,'get_pending_tasks')).tasks[0];
+    const now=vi.spyOn(Date,'now').mockReturnValue(first.acknowledge_before-1);
+    expect((await wt(w,'get_pending_tasks')).tasks[0].acknowledge_before).toBe(first.acknowledge_before);
+    now.mockReturnValue(first.acknowledge_before);
+    expect((await wt(w,'get_pending_tasks')).tasks).toEqual([]);
+    expect((await claim(w,task.task_id)).ok).toBe(false);
+    expect(engine.getSnapshot().missions[0].standalone?.phase).toBe('aborted');
+  });
+
+  it.each(['live','expired subscription','expired token','revoked','legacy'])('ordinary callback delivery requires a live exact owner: %s',async condition=>{
+    const key=await connect('/mcp'), h=await endpoint();
+    expect((await rpc('/mcp',key,'events/subscribe',{delivery:h.delivery})).json.result.id).toBeTruthy();
+    if(condition==='revoked')await post('/oauth/revoke',new URLSearchParams({token:key}));
+    else if(condition!=='live'){
+      await engine.shutdown();const f=path.join(dir,'dots-bridge-state.json'),state=JSON.parse(fs.readFileSync(f,'utf8'));
+      if(condition==='expired subscription')state.subscriptions[0].refreshBefore=new Date(0).toISOString();
+      if(condition==='expired token')state.tokens[0].expiresAt=1;
+      if(condition==='legacy')delete state.subscriptions[0].binding;
+      fs.writeFileSync(f,JSON.stringify(state));await start();
+    }
+    const bridge=(engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+    const finished=new Promise<string>(ok=>{
+      const t=bridge.dispatchTask({targetAgent:'dots',missionId:'synthetic',from:'claude',title:'fixture',prompt:'fixture body',
+        projectPath:dir,workspacePath:dir,onProgress:ok});
+      void t.promise;});
+    await finished;
+    if(condition==='live')expect(h.events[0].data.prompt).toBe('fixture body');else expect(h.events).toEqual([]);
+  });
+
+  it('rechecks every ordinary recipient after awaiting the previous callback',async()=>{
+    const first=await connect('/mcp'),second=await connect('/mcp'),third=await connect('/mcp');
+    const h=await endpoint(async()=>{await post('/oauth/revoke',new URLSearchParams({token:second}));}), stale=await endpoint(), last=await endpoint();
+    for(const [key,delivery] of [[first,h.delivery],[second,stale.delivery],[third,last.delivery]] as const){
+      expect((await rpc('/mcp',key,'events/subscribe',{delivery})).json.result.id).toBeTruthy();
+    }
+    const bridge=(engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+    const task=bridge.dispatchTask({targetAgent:'dots',from:'claude',missionId:'synthetic',
+      prompt:'fixture',title:'fixture',projectPath:dir});
+    await vi.waitFor(()=>expect(last.events).toHaveLength(1));task.abort();
+    expect(h.events).toHaveLength(1);expect(stale.events).toHaveLength(0);
+  });
+
+  it('labels standalone cloud delivery and keeps the entire approved text locally reviewable',async()=>{
+    await connect();const body='a'.repeat(1800)+' END OF SYNTHETIC PROMPT';
+    expect((await submit('review',duet,body)).ok).toBe(true);
+    const info=(approve.mock.calls as unknown as [{summary:string,standalone:boolean}][])[0][0];
+    expect(info.standalone).toBe(true);expect(info.summary).toContain(dir);expect(info.summary.endsWith(body)).toBe(true);
+    const pages=[0,1,2].map(i=>approvalPage(info.summary,i,true,'Claude Duet'));
+    expect(pages[0].message).toContain('облачному OpenAI Dots');
+    expect(pages[0].buttons).toContain('Далее');expect(pages[2].buttons).not.toContain('Далее');
+    expect(pages[2].detail).toContain('END OF SYNTHETIC PROMPT');
+    expect(pages[1].buttons).toContain('Назад');
+  });
+
 });
