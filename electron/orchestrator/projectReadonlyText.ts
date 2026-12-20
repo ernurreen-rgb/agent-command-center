@@ -1,6 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
 import { isAlias, isMap, isNode, isScalar, parseAllDocuments, visit, type Node } from 'yaml';
-import { maskJson } from './projectReadonlyJson';
+import { maskJson, type JsonMask } from './projectReadonlyJson';
 import { redactSecrets } from './driveSync';
 import { isPrivateStreamLine } from './streamPrivacy';
 import { sensitiveFieldName } from './projectReadonlyPaths';
@@ -351,25 +351,28 @@ function unescaped(s: string, needle: string) {
   }
   return false;
 }
-export function* redactedLines(text: string, clean: Clean, file?: string, partial = false): Generator<VisibleLine> {
+export function classifyJson(text: string, clean: Clean): JsonMask {
+  // Names and public strings can repeat thousands of times (e.g. lockfiles). Bound this
+  // per-document cache; every distinct candidate is still classified before disclosure.
+  const known = new Map<string, boolean>();
+  const privateString = (v: string) => {
+    const cached = known.get(v);
+    if (cached !== undefined) return cached;
+    const hide = hasLongRun(v) || isPrivateStreamLine(v) || authHeader.test(v) ||
+      hasPrivateAssignment(v) || publicText(v, clean) !== v;
+    if (v.length <= 128 && known.size < 1024) known.set(v, hide);
+    return hide;
+  };
+  return maskJson(text, sensitiveKey, privateString);
+}
+export function* redactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {
   const json = !!file && /\.json$/i.test(file);
   const toml = !!file && /\.toml$/i.test(file);
   if (json || (file && /\.ya?ml$/i.test(file))) {
     let reason: VisibleLine['withheldReason'];
     if (partial || Buffer.byteLength(text) > 2 * 1024 * 1024) reason = 'scan_limit';
     else if (json) {
-      // Names and public strings can repeat thousands of times (e.g. lockfiles). Bound this
-      // per-document cache; every distinct candidate is still classified before disclosure.
-      const known = new Map<string, boolean>();
-      const privateString = (v: string) => {
-        const cached = known.get(v);
-        if (cached !== undefined) return cached;
-        const hide = hasLongRun(v) || isPrivateStreamLine(v) || authHeader.test(v) ||
-          hasPrivateAssignment(v) || publicText(v, clean) !== v;
-        if (v.length <= 128 && known.size < 1024) known.set(v, hide);
-        return hide;
-      };
-      const result = maskJson(text, sensitiveKey, privateString);
+      const result = prepared ?? classifyJson(text, clean);
       if ('reason' in result) reason = result.reason;
       else text = result.text;
     } else {

@@ -1,3 +1,4 @@
+import { cleanOpaqueText } from './readonlyJsonPrivacy';
 import { getCloudControlToolDefs, isCloudControlTool, PAUSE_GATED_READONLY_TOOLS } from './remoteControl';
 import { redactSecrets } from './driveSync';
 import {
@@ -743,13 +744,17 @@ export class DotsBridgeServer {
     }
   }
 
+  /** Internal redaction policy only. Never include these values in a result, log or IPC to a renderer. */
+  readonlyRedactionValues(): string[] {
+    return [this.settings.duetWebhookToken, this.settings.duetWebhookUrl, this.settings.publicUrl, this.tunnelUrl,
+      this.state.duetApiKey, ...this.state.subscriptions.flatMap(s => [s.url, s.secret]),
+      ...this.state.clients.map(c => c.clientSecret), ...this.state.tokens.flatMap(t => [t.accessToken, t.refreshToken])]
+      .filter((v): v is string => !!v);
+  }
+
   /** Remove configured opaque credentials even when quoted without a recognizable prefix. */
   redactForSharing(value: string): string {
-    const secrets = [this.settings.duetWebhookToken, this.settings.duetWebhookUrl, this.settings.publicUrl, this.tunnelUrl,
-      this.state.duetApiKey, ...this.state.subscriptions.flatMap(s => [s.url, s.secret]),
-      ...this.state.clients.map(c => c.clientSecret), ...this.state.tokens.flatMap(t => [t.accessToken, t.refreshToken])];
-    for (const secret of secrets) if (secret) value = value.split(secret).join('[REDACTED]');
-    return redactSecrets(value);
+    return cleanOpaqueText(value, this.readonlyRedactionValues());
   }
 
   private loadState(): PersistedDotsState {

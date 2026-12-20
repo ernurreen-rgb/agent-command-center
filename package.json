@@ -14,6 +14,7 @@
     "build": "npm run build:electron && npm run build:bridge && npm run build:renderer",
     "dist:win": "npm run build && electron-builder --win --publish never",
     "start": "npm run build && electron .",
+    "pretest": "node scripts/bundle-readonly-json.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit"
   },

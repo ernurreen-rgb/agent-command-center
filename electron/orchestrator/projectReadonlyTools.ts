@@ -1,3 +1,4 @@
+import { prepareJsonPage, type JsonWorkerOptions } from './readonlyJsonDispatch';
 import path from 'node:path';
 import { redactSecrets } from './driveSync';
 import {
@@ -118,7 +119,7 @@ async function readBounded(p: string, id: FileId, cap: number, whole = false, gu
     await file.close();
   }
 }
-export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clean = redactSecrets, guard = noop) {
+export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clean = redactSecrets, guard = noop, jsonWorker?: JsonWorkerOptions) {
   const start = numberArg(args.start_line, 1, Number.MAX_SAFE_INTEGER), max = numberArg(args.max_lines, 2000, 2000);
   // Validation, lookup, file type, encoding and races must be indistinguishable to the caller.
   const { rel, text, size, partial } = await (async () => {
@@ -137,7 +138,9 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
   let n = 0,
     bytes = 0,
     reason: 'max_lines' | 'max_bytes' | 'scan_limit' | 'invalid_json' | 'structured_withheld' | undefined;
-  for (const line of redactedLines(text, clean, rel, partial)) {
+  const view = await prepareJsonPage(text, rel, partial, clean, guard, jsonWorker);
+  for (const line of redactedLines(text, clean, rel, partial, view.mask)) {
+    if (view.cooperative && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); guard(); }
     if (line.withheldReason) {
       reason = line.withheldReason;
       if (++n < start) continue;
@@ -165,6 +168,7 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
     out.push(safe);
     bytes += sep + Buffer.byteLength(safe);
   }
+  view.check();
   if (!reason && partial) reason = 'scan_limit';
   return {
     ok: true as const,
@@ -324,7 +328,7 @@ export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean 
     truncated: state.truncated,
   };
 }
-export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = redactSecrets, guard = noop) {
+export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = redactSecrets, guard = noop, jsonWorker?: JsonWorkerOptions) {
   const { base, match, state, relative } = scanArgs(a, clean),
     max = numberArg(a.max_results, 100, 200);
   if (typeof a.query !== 'string' || !a.query.trim() || a.query.length > 500 || /[\r\n\0]/.test(a.query))
@@ -334,6 +338,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     query = a.query,
     needle = cs ? query : query.toLowerCase();
   const matches: { path: string; line: number; text: string }[] = [];
+  let verifyLarge: (() => void) | undefined;
   let scanned = 0,
     searched = 0,
     bytes = 0,
@@ -359,7 +364,11 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
       continue;
     }
     let n = 0;
-    for (const line of redactedLines(text, clean, r)) {
+    verifyLarge?.();
+    const view = await prepareJsonPage(text, r, false, clean, guard, jsonWorker);
+    if (view.mask && !verifyLarge) verifyLarge = view.check;
+    for (const line of redactedLines(text, clean, r, false, view.mask)) {
+      if (view.cooperative && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); view.check(); }
       n++;
       if ((n & 255) === 0 && Date.now() > state.end) {
         state.truncated = true;
@@ -380,6 +389,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
       matches.push(item);
     }
   }
+  verifyLarge?.();
   return {
     ok: true as const,
     project_path: root.label,

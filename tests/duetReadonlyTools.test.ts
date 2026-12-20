@@ -1,3 +1,5 @@
+import { Worker } from 'node:worker_threads';
+import { prepareJsonPage } from '../electron/orchestrator/readonlyJsonDispatch';
 import { parseAllDocuments } from 'yaml';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -1577,6 +1579,100 @@ describe('PR 4 consent and disclosure regressions', () => {
     expect((await searchProject(root,{glob:path,query:'final-public'})).matches).toMatchObject([{path,line:n+2}]);
     expect(yaml).not.toHaveBeenCalled();
   });
+  it('dispatches large reads to a real worker, lets main-thread work run, and preserves exact privacy', async () => {
+    const file = 'inventory.json', opaque = 'fixture-local-marker', escaped = '\\u0066' + opaque.slice(1);
+    const row = ' {"label":"public edition","page":12},\n';
+    put(file, '[\n' + row.repeat(45000) + '{"note":"' + escaped + '","folder":' + JSON.stringify(dir) + ',"label":"public-tail"}\n]');
+    const rules = () => ({values:[opaque],paths:[dir]});
+    const worker = {file:path.resolve('dist-electron/bridge/readonlyJson.cjs'),privacy:rules};
+    const send = Worker.prototype.postMessage;
+    let heartbeats = 0;
+    const spy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function(this: Worker, msg, ...rest) {
+      if (typeof msg?.text !== 'string') return send.call(this, msg, ...rest);
+      expect(this.threadId).toBeGreaterThan(0);
+      // The real classifier cannot start until a separate main event-loop turn releases it.
+      setImmediate(() => { heartbeats++; send.call(this, msg, ...rest); });
+    });
+    try {
+      const read = await readProjectFile(root,{path:file,start_line:45002,max_lines:1},redactSecrets,()=>{},worker);
+      expect(read.content).toBe('{"note":[REDACTED],"folder":[REDACTED],"label":"public-tail"}');
+      expect((await searchProject(root,{glob:file,query:opaque},redactSecrets,()=>{},worker)).count).toBe(0);
+      expect(heartbeats).toBe(2);
+    } finally { spy.mockRestore(); }
+  });
+  it('bounds live JSON workers and releases their slots after cancellation without disclosing the file', async () => {
+    const data = JSON.stringify('public '.repeat(12000)), send = Worker.prototype.postMessage;
+    let entered = 0, cancel = false, ready!: () => void;
+    const busy = new Promise<void>(r => { ready = r; });
+    const spy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function(this: Worker, msg, ...rest) {
+      if (typeof msg?.text !== 'string') return send.call(this,msg,...rest);
+      if (++entered === 2) ready(); // Hold just the two test jobs at their real dispatch boundary.
+    });
+    const guard = () => { if (cancel) throw new Error('fixture revoked'); };
+    const jobs = [1,2].map(() => prepareJsonPage(data,'items.json',false,redactSecrets,guard));
+    const settled = Promise.allSettled(jobs);
+    try {
+      await busy;
+      const denied = await prepareJsonPage(data,'items.json',false,redactSecrets,()=>{});
+      expect(denied.mask).toEqual({reason:'structured_withheld'});
+    } finally {
+      cancel = true;
+      await settled;
+      spy.mockRestore();
+    }
+    expect((await settled).every(r => r.status === 'rejected')).toBe(true);
+    expect((await prepareJsonPage(data,'items.json',false,redactSecrets,()=>{})).mask).toEqual({text:data});
+  });
+  it('withholds on worker failure, unsupported cleaners or policy rotation; never retries on main', async () => {
+    const file='inventory.json', needle='public witness', data=JSON.stringify(Array(8000).fill(needle));
+    put(file,data);
+    const missing={file:path.join(temp,'missing-compiled-worker.cjs'),privacy:()=>({values:[],paths:[]})};
+    const clean=(v:string)=>v;
+    expect(await readProjectFile(root,{path:file},clean,()=>{},missing))
+      .toMatchObject({content:'[OMITTED]',truncation_reason:'structured_withheld'});
+    expect((await searchProject(root,{glob:file,query:needle},clean,()=>{},missing)).count).toBe(0);
+    expect(await readProjectFile(root,{path:file},clean))
+      .toMatchObject({content:'[OMITTED]',truncation_reason:'structured_withheld'});
+    let revisions=0;
+    await expect(prepareJsonPage(data,file,false,redactSecrets,()=>{},{
+      file:path.resolve('dist-electron/bridge/readonlyJson.cjs'),
+      privacy:()=>({values:[String(++revisions)],paths:[]}),
+    })).rejects.toThrow('Sharing changed');
+    put(file,data.slice(0,-1));
+    expect(await readProjectFile(root,{path:file})).toMatchObject({truncation_reason:'invalid_json',content:'[OMITTED]'});
+  });
+  it.each(['pause','shutdown'] as const)('stops an in-flight JSON worker at /mcp/duet on %s', async mode => {
+    put('inventory.json',JSON.stringify(Array(10000).fill('ordinary catalog row')));
+    const engine=new OrchestratorEngine(path.join(temp,'local'),process.cwd(),{onNotify(){},onSnapshotChanged(){},onStreamEvent(){}});
+    const bridge=(engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+    let ready!: (w: Worker) => void;
+    const reached = new Promise<Worker>(r => { ready = r; });
+    const send = Worker.prototype.postMessage;
+    const spy = vi.spyOn(Worker.prototype,'postMessage').mockImplementation(function(this: Worker,msg,...rest) {
+      if (typeof msg?.text === 'string') ready(this); // Hold the shipped worker. Only cancellation can end it.
+      else send.call(this,msg,...rest);
+    });
+    try {
+      engine.updateSettings({projectPath:dir}); expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
+      const port=await bridge.startServer(0), key=bridge.generateDuetApiKey();
+      const request=fetch('http://127.0.0.1:'+port+'/mcp/duet',{method:'POST',
+        headers:{Authorization:'Bearer '+key,'Content-Type':'application/json',Connection:'close'},
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_project_file',arguments:{path:'inventory.json'}}})})
+        .then(async r=>({status:r.status,body:await r.text()}),()=>({status:0,body:''}));
+      const w=await reached;
+      if (mode === 'shutdown') await engine.shutdown();
+      else engine.updateSettings({remoteControl:{...engine.getSnapshot().settings.remoteControl!,paused:true}});
+      const reply=await request;
+      expect(reply.body).not.toContain('ordinary catalog row');
+      if (mode === 'pause') {
+        expect(reply.status).toBe(200);
+        expect(JSON.parse(JSON.parse(reply.body).result.content[0].text)).toMatchObject({ok:false,paused:true});
+      } else if (reply.status === 200) {
+        expect(JSON.parse(JSON.parse(reply.body).result.content[0].text)).toMatchObject({ok:false});
+      } else expect([0,401,503]).toContain(reply.status);
+      expect(w.threadId).toBe(-1);
+    } finally {spy.mockRestore();await engine.shutdown();}
+  });
   it('distinguishes the structured byte limit from invalid JSON and the returned-text limit', async () => {
     const path = 'labels.json';
     put(path, JSON.stringify('界'.repeat(710000)));
@@ -1592,7 +1688,7 @@ describe('PR 4 consent and disclosure regressions', () => {
     expect((await searchProject(root, {query:'ordinary-fixture'})).count).toBe(0);
   });
   it('delivers the masked JSON page and searches only public TOML lines via /mcp/duet', async () => {
-    put('catalog.json', '{\r\n "password":{"value":"fixture-private"},"label":"visible-item"\r\n}');
+    put('catalog.json', '{\r\n "password":{"value":"fixture-private"},"label":"visible-item"\r\n' + ' '.repeat(70_000) + '}');
     put('catalog.toml', "api_key = '''fixture-private\nfixture-private\n'''\nlabel = 'visible-item'");
     const engine = new OrchestratorEngine(path.join(temp, 'local'), process.cwd(),
       {onNotify(){}, onSnapshotChanged(){}, onStreamEvent(){}});
