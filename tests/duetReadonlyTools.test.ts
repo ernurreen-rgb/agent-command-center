@@ -1614,6 +1614,111 @@ describe('PR 4 consent and disclosure regressions', () => {
       expect((await searchProject(root,{glob:path,query:'fixture-private'})).count).toBe(0);
     }
   });
+  // Inert documentation samples only. Check the public interfaces with the fixed classifier:
+  // same physical lines under paging, no private match, and a positively public neighbour.
+  it.each([
+    ['call', 'sample.py', ['Client(', '    api_key=', '    "fake-placeholder"),']],
+    ['default', 'sample.py', ['def f(password=', '      "fake-placeholder"):', '    pass']],
+    ['conditional', 'sample.py', ['Client(api_key=x if condition else', '    "fake-placeholder")']],
+    ['implicit call strings', 'sample.py', ['Client(', '    api_key="first"', '            "fake-placeholder",', '    enabled=True)']],
+    ['Kotlin', 'sample.kt', ['val apiKey =', '"fake-placeholder"']],
+    ['properties continuation', 'sample.properties', ['api_key = initial\\', 'fake-placeholder']],
+    ['empty properties field', 'sample.properties', ['api_key =', 'fake-placeholder']],
+    ['escaped literal', 'sample.txt', [String.raw`\"password\": \"fake-placeholder\"`]],
+    ['escaped subscript', 'sample.txt', [String.raw`os.environ[\"OPENAI_API_KEY\"] = \"fake-placeholder\"`]],
+    ['walrus', 'sample.py', ['if (password := "fake-placeholder"):', '    pass']],
+    ['Go declaration', 'sample.go', ['password := "fake-placeholder"']],
+    ['verbatim', 'sample.cs', ['var password = @"first', 'fake-placeholder";']],
+    ['interpolation', 'sample.cs', ['var apiKey = $"fake-placeholder";']],
+    ['formatted', 'sample.txt', ['var apiKey = f"fake-placeholder";']],
+    ['prefixed triple', 'sample.kt', ['val apiKey = """first', 'fake-placeholder', '"""']],
+    ['comment brackets', 'sample.toml', ['api_key = [ # ]', '"fake-placeholder",', ']']],
+    ['comment and literal brackets', 'sample.jsonc', ['{ "api_key": [ // ]', '  "`]`", "fake-placeholder"', '] }']],
+    ['backtick bracket', 'sample.js', ['const password = [`text', ']`,', '"fake-placeholder"', '];']],
+    ['trailing operator', 'sample.js', ['const password = "first" +', '"fake-placeholder";']],
+    ['leading operator', 'sample.js', ['const password = "first"', '// public comment', ' + "fake-placeholder";']],
+    ['delayed dictionary colon', 'sample.py', ['entry = {"api_key"', '    :', '    "fake-placeholder",', '    "visible": 2}']],
+    ['environment backtick', 'sample.txt', ['API_TOKEN=`start', 'fake-placeholder', '`']],
+    ['here document', 'sample.sh', ['API_TOKEN=$(cat <<EOF', 'fake-placeholder', 'EOF', ')']],
+    ['Gradle', 'build.gradle', ["password 'fake-placeholder'"]],
+    ['Docker', 'Dockerfile', ['ENV API_TOKEN fake-placeholder']],
+    ['unquoted directive scalar', 'Dockerfile', ['ENV API_TOKEN first,fake-placeholder']],
+    ['properties scalar', 'sample.properties', ['app.password = publicword,fake-placeholder']],
+  ] as [string,string,string[]][])('withholds logical field (%s) consistently', async (_,path,rows) => {
+    const tail='public_boundary = 42';
+    put(path,[...rows,tail].join('\r\n'));
+    const whole=await readProjectFile(root,{path});
+    expect(whole.content).not.toContain('fake-placeholder');
+    expect(whole.content.split('\n').at(-1)).toBe(tail);
+    const index=rows.findIndex(r=>r.includes('fake-placeholder'))+1;
+    expect((await readProjectFile(root,{path,start_line:index,max_lines:1})).content).toBe(whole.content.split('\n')[index-1]);
+    expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
+    expect((await searchProject(root,{query:tail})).matches).toMatchObject([{path,line:rows.length+1}]);
+  });
+  it.each(['toml','ini'])('keeps every value in private %s sections out of all three views',async ext=>{
+    const path='sample.'+ext, rows=['[public]', 'label = "public-before"', '[credentials]', 'entry = "fake-placeholder-a"',
+      '[auth]', 'another = "fake-placeholder-b"', '[secrets]', 'example = """', '[public]', 'fake-placeholder-c', '"""',
+      '[public.again]', 'label = "public-after"'];
+    put(path,rows.join('\n'));
+    const all=await readProjectFile(root,{path});
+    expect(all.content).not.toContain('fake-placeholder');
+    for (const [index,line] of rows.entries()) if (line.includes('fake-placeholder'))
+      expect((await readProjectFile(root,{path,start_line:index+1,max_lines:1})).content).toBe('');
+    expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
+    for (const term of ['public-before','public-after']) expect(all.content).toContain(term);
+  });
+  it('treats decoded notebook source as a unit; leaves public cells and metadata alone',async()=>{
+    const path='sample.ipynb';
+    put(path,JSON.stringify({cells:[{source:['settings["api_key"] = (\n','"fake-placeholder")\n'],label:'public-neighbour'},
+      {source:['print("public-cell")']}],nbformat:4},null,2));
+    const whole=await readProjectFile(root,{path});
+    expect(whole.content).not.toContain('fake-placeholder');
+    expect(whole.content).toContain('public-neighbour');
+    expect(whole.content).toContain('public-cell');
+    expect((await readProjectFile(root,{path,start_line:6,max_lines:2})).content).not.toContain('fake-placeholder');
+    expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
+  });
+  it('uses the same source policy inside the shipped notebook worker and for encoded JSON records',async()=>{
+    const path='large.ipynb';
+    put(path,JSON.stringify({pad:' '.repeat(70_000),cells:[
+      {source:['pass','word = "fake-placeholder"']},{source:['print("public-cell")']}]},null,2));
+    const result=await readProjectFile(root,{path});
+    expect(result.content).not.toContain('fake-placeholder');
+    expect(result.content).toContain('public-cell');
+    put('sample.json',JSON.stringify({snippet:String.raw`\"password\": \"fake-placeholder\"`,label:'public-cell'}));
+    expect((await readProjectFile(root,{path:'sample.json'})).content).not.toContain('fake-placeholder');
+    expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
+  });
+  it('yields between the first and last classified lines of a large source read and search',async()=>{
+    const path='sample.js', rows=['public_first=1',...Array(6000).fill('const entry = "public-row";'),'public_last=1'];
+    put(path,rows.join('\n'));
+    let beats=0, first=-1, last=-1;
+    let tick:NodeJS.Immediate;
+    const pulse=()=>{beats++;tick=setImmediate(pulse);};
+    const clean=(s:string)=>{if(s===rows[0])first=beats;if(s===rows.at(-1))last=beats;return s;};
+    pulse();
+    try {
+      expect((await readProjectFile(root,{path,start_line:rows.length,max_lines:1},clean)).content).toBe(rows.at(-1));
+      expect(first).toBeGreaterThanOrEqual(0); expect(last).toBeGreaterThan(first);
+      first=last=-1;
+      expect((await searchProject(root,{glob:path,query:'public_last'},clean)).count).toBe(1);
+      expect(first).toBeGreaterThanOrEqual(0); expect(last).toBeGreaterThan(first);
+    } finally {clearImmediate(tick!);}
+  });
+  it('counts only eligible, classified files and exposes no refused names or reasons',async()=>{
+    put('ordinary.txt','public witness');
+    const refused=['a.json','b.yaml','c.json','d.txt','e.json'];
+    put(refused[0],'['.repeat(513)+'"public witness"'+']'.repeat(513));
+    put(refused[1],'base: &base {label: public witness}\nitem: {<<: *base}');
+    put(refused[2],'{"note": "public witness"');
+    put(refused[3],'x'.repeat(2*1024*1024+1));
+    put(refused[4],JSON.stringify(Array(9000).fill('public witness')));
+    const missing={file:path.join(temp,'missing-worker.cjs'),privacy:()=>({values:[],paths:[]})};
+    const reply=await searchProject(root,{query:'public witness'},redactSecrets,()=>{},missing);
+    expect(reply).toMatchObject({count:1,files_searched:1,truncated:true,matches:[{path:'ordinary.txt',line:1}]});
+    for (const name of [...refused,'structured_withheld','invalid_json','scan_limit','missing-worker'])
+      expect(JSON.stringify(reply)).not.toContain(name);
+  });
   it('keeps tracking adjacent triple strings and withholds unterminated input to EOF', async () => {
     const path = 'examples.py';
     put(path, ['configure(password="""fixture-private', 'fixture-private \\""" more',

@@ -14,7 +14,7 @@ const withheld = (): JsonMask => ({ reason: 'structured_withheld' });
 const LARGE = 64 * 1024, LIMIT = 2 * 1024 * 1024;
 let active = 0;
 
-async function classifyInWorker(file: string, text: string, rules: JsonPrivacy, guard: () => void): Promise<JsonMask> {
+async function classifyInWorker(file: string, text: string, rules: JsonPrivacy, guard: () => void, notebook:boolean): Promise<JsonMask> {
   // Separate backstop from the two admitted file operations in the engine. Never enqueue file contents.
   if (active >= 2) return withheld();
   guard();
@@ -42,7 +42,7 @@ async function classifyInWorker(file: string, text: string, rules: JsonPrivacy, 
         if (!current()) return;
         if (!sent && msg === 'ready') {
           sent = true;
-          try { w.postMessage({ text, rules }); } catch { end(withheld()); }
+          try { w.postMessage({ text, rules, notebook }); } catch { end(withheld()); }
           return;
         }
         if (sent && msg && typeof msg === 'object') {
@@ -65,7 +65,7 @@ type Page = { mask?: JsonMask; cooperative: boolean; check: () => void };
 export async function prepareJsonPage(
   text: string, file: string, partial: boolean, clean: Clean, guard: () => void, options?: JsonWorkerOptions,
 ): Promise<Page> {
-  if (!/\.json$/i.test(file) || (text.length < LARGE / 4 && !partial))
+  if (!/\.(?:json|ipynb)$/i.test(file) || (text.length < LARGE / 4 && !partial))
     return { cooperative: false, check: guard };
   const bytes = Buffer.byteLength(text);
   if (!partial && bytes < LARGE) return { cooperative: false, check: guard };
@@ -78,7 +78,7 @@ export async function prepareJsonPage(
     guard();
     if (!samePrivacy(rules, runner.privacy())) throw new Error('Sharing changed.');
   };
-  const mask = await classifyInWorker(runner.file, text, rules, guard);
+  const mask = await classifyInWorker(runner.file, text, rules, guard, /\.ipynb$/i.test(file));
   check();
   return { mask, cooperative: true, check };
 }

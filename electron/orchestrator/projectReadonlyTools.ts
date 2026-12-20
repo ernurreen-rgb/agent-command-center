@@ -140,7 +140,7 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
     reason: 'max_lines' | 'max_bytes' | 'scan_limit' | 'invalid_json' | 'structured_withheld' | undefined;
   const view = await prepareJsonPage(text, rel, partial, clean, guard, jsonWorker);
   for (const line of redactedLines(text, clean, rel, partial, view.mask)) {
-    if (view.cooperative && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); guard(); }
+    if ((view.cooperative || text.length >= 64 * KiB) && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); guard(); }
     if (line.withheldReason) {
       reason = line.withheldReason;
       if (++n < start) continue;
@@ -344,7 +344,8 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     bytes = 0,
     output = 2;
   outer: for await (const r of walk(root, base, state, clean, guard)) {
-    if (!match(relative(r)) || isBinaryName(r)) continue;
+    if (!match(relative(r))) continue;
+    if (isBinaryName(r)) { state.truncated = true; continue; }
     if (++scanned > FILE_LIMITS.searchFiles) {
       state.truncated = true;
       break;
@@ -352,15 +353,16 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     let text: string;
     try {
       const { path: p, stat, id } = await checkedTarget(root, r);
-      if (stat.size > FILE_LIMITS.searchFile) continue;
+      if (stat.size > FILE_LIMITS.searchFile) { state.truncated = true; continue; }
       if (bytes + stat.size > FILE_LIMITS.searchBytes) {
         state.truncated = true;
         break;
       }
       bytes += stat.size;
       text = (await readBounded(p, id, FILE_LIMITS.searchFile, true, guard)).text;
-      searched++;
     } catch {
+      guard();
+      state.truncated = true;
       continue;
     }
     let n = 0;
@@ -369,12 +371,15 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     if (view.mask && !verifyLarge) verifyLarge = view.check;
     // A refused/failed worker is an unsearched file, not a verified absence of matches.
     // Only report the aggregate flag; neither the filename nor the cause is public.
-    if (view.mask && 'reason' in view.mask && view.mask.reason === 'structured_withheld') {
+    if (view.mask && 'reason' in view.mask) {
       state.truncated = true;
       continue;
     }
+    searched++;
     for (const line of redactedLines(text, clean, r, false, view.mask)) {
-      if (view.cooperative && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); view.check(); }
+      // Whole-document classifiers signal refusal before emitting any public lines.
+      if (line.withheldReason) { searched--; state.truncated = true; break; }
+      if ((view.cooperative || text.length >= 64 * KiB) && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); view.check(); }
       n++;
       if ((n & 255) === 0 && Date.now() > state.end) {
         state.truncated = true;

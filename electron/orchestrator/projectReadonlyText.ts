@@ -1,5 +1,6 @@
 import { stripVTControlCharacters } from 'node:util';
 import { isAlias, isMap, isNode, isScalar, parseAllDocuments, visit, type Node } from 'yaml';
+import { containsPrivateName, statementGuard } from './projectReadonlyStatements';
 import { maskJson, type JsonMask } from './projectReadonlyJson';
 import { redactSecrets } from './driveSync';
 import { isPrivateStreamLine } from './streamPrivacy';
@@ -27,6 +28,7 @@ export function publicText(raw: string, clean: Clean = redactSecrets, toml = fal
   // Every record (file lines, matches, paths, Git log subjects/decorations and status lines)
   // also loses credential-field values and URL userinfo that the shared patterns do not know.
   const record = stripVTControlCharacters(raw);
+  if ((record.includes('\\"') || record.includes("\\'")) && containsPrivateName(record,sensitiveKey)) return '[REDACTED]';
   return clean(scanAssignments(redactUriCredentials(redactAuthorization(record)), toml).text).replace(
     /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
     ''
@@ -73,7 +75,9 @@ const isIdent = (c: number) =>
 const OPENERS = '([{',
   CLOSERS = ')]}';
 /** A credential value that is still open at the end of the record (continues on next lines). */
-export type OpenValue = { quote: string; literal?: boolean } | { depth: number };
+type Group = { closers:string[]; delimiter:string; comment:boolean; invalid:boolean };
+const group = (): Group => ({closers:[],delimiter:'',comment:false,invalid:false});
+export type OpenValue = { quote: string; literal?: boolean } | { group: Group };
 // `) {` or `=> {` at the end opens a code body (a function named `auth`), not a value.
 function opensCodeBody(s: string) {
   let e = s.length;
@@ -190,18 +194,8 @@ function valueEnd(line: string, v: number, toml: boolean): { end: number; open?:
     return { end: line.length, open: { quote: c } };
   }
   if (c === '{' || c === '[') {
-    let depth = 0,
-      quote = '';
-    for (let i = v; i < line.length; i++) {
-      const ch = line[i];
-      if (quote) {
-        if (ch === '\\') i++;
-        else if (ch === quote) quote = '';
-      } else if (ch === '"' || ch === "'") quote = ch;
-      else if (OPENERS.includes(ch)) depth++;
-      else if (CLOSERS.includes(ch) && --depth === 0) return { end: i + 1 };
-    }
-    return { end: line.length, open: { depth } };
+    const g=group(), end=scanGroup(line,v,g,true);
+    return end===undefined ? {end:line.length,open:{group:g}} : {end};
   }
   let i = v;
   while (i < line.length && !valueStop.test(line[i])) i++;
@@ -391,23 +385,46 @@ type Block =
   | { kind: 'pem' | 'role'; end: RegExp }
   | { kind: 'quote'; end: string; literal?: boolean }
   | { kind: 'indent'; spaces: number }
-  | { kind: 'bracket'; depth: number };
-// Net ([{ minus )]} outside quotes, starting from `depth`.
-function bracketDepth(text: string, depth = 0) {
-  let quote = '';
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote) {
-      if (ch === '\\') i++;
-      else if (ch === quote) quote = '';
-    } else if (ch === '"' || ch === "'") quote = ch;
-    else if (OPENERS.includes(ch)) depth++;
-    else if (CLOSERS.includes(ch)) depth--;
+  | { kind: 'bracket'; group:Group };
+// Keep lexical state across physical lines. Comment or literal brackets cannot close/open
+// the surrounding field. Mismatches and excess depth never manufacture a safe suffix.
+function scanGroup(s:string, i:number, g:Group, stop=false):number|undefined {
+  if (g.invalid) return;
+  while (i<s.length) {
+    if (g.comment) {
+      const e=s.indexOf('*/',i);
+      if (e<0) return;
+      g.comment=false; i=e+2; continue;
+    }
+    if (g.delimiter) {
+      const e=quoteEnd(s,i,g.delimiter);
+      if (e===undefined) return;
+      g.delimiter=''; i=e; continue;
+    }
+    const c=s[i];
+    if (c==='#' || s.startsWith('//',i)) return;
+    if (s.startsWith('/*',i)) {g.comment=true;i+=2;continue;}
+    if (c==='"' || c==="'" || c==='\x60') {
+      g.delimiter=c!=='\x60' && s.startsWith(c.repeat(3),i)?c.repeat(3):c;
+      i+=g.delimiter.length;continue;
+    }
+    i++;
+    if (OPENERS.includes(c)) {
+      if (g.closers.length>=512) {g.invalid=true;return;}
+      g.closers.push(CLOSERS[OPENERS.indexOf(c)]);
+    } else if (CLOSERS.includes(c)) {
+      if (!stop && !g.closers.length) continue;
+      if (g.closers.pop()!==c) {g.invalid=true;return;}
+      if (stop && !g.closers.length) return i;
+    }
   }
-  return depth;
+}
+function openGroup(s:string):Block|undefined {
+  const g=group(); scanGroup(s,0,g);
+  if (g.invalid || g.closers.length || g.delimiter || g.comment) return {kind:'bracket',group:g};
 }
 const openBlock = (open: OpenValue): Block =>
-  'quote' in open ? { kind: 'quote', end: open.quote, literal:open.literal } : { kind: 'bracket', depth: open.depth };
+  'quote' in open ? { kind: 'quote', end: open.quote, literal:open.literal } : { kind: 'bracket', group:open.group };
 type VisibleLine = { text: string; searchable: boolean; tooLong?: boolean; withheldReason?: 'invalid_json' | 'scan_limit' | 'structured_withheld' };
 const withheld: VisibleLine = { text: '', searchable: false };
 const marker = (text: string): VisibleLine => ({ text, searchable: false });
@@ -427,7 +444,7 @@ function unescaped(s: string, needle: string) {
   }
   return false;
 }
-export function classifyJson(text: string, clean: Clean): JsonMask {
+export function classifyJson(text: string, clean: Clean, notebook = false): JsonMask {
   // Names and public strings can repeat thousands of times (e.g. lockfiles). Bound this
   // per-document cache; every distinct candidate is still classified before disclosure.
   const known = new Map<string, boolean>();
@@ -439,9 +456,40 @@ export function classifyJson(text: string, clean: Clean): JsonMask {
     if (v.length <= 128 && known.size < 1024) known.set(v, hide);
     return hide;
   };
-  return maskJson(text, sensitiveKey, privateString);
+  return maskJson(text, sensitiveKey, privateString, notebook ? s => /\\(?:[uxN])/i.test(s) || containsPrivateName(s, privatePythonName) : undefined);
 }
 export function* redactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {
+  const base = pythonRedactedLines(text, clean, file, partial, prepared);
+  if (!file || /\.(?:json|ipynb|ya?ml)$/i.test(file)) { yield* base; return; }
+  const source = rawLines(text), classify = statementGuard(file, sensitiveKey);
+  for (const safe of base) {
+    const record = source.next();
+    if (record.done) { yield withheld; continue; }
+    const raw = stripVTControlCharacters(record.value);
+    const {spans, opaque} = classify(raw);
+    if (!safe.searchable) { yield safe; continue; }
+    if (opaque) { yield marker('[REDACTED]'); continue; }
+    if (!spans.length) { yield safe; continue; }
+    // This overlay may remove more, never restore text that the independent privacy filter
+    // removed (including local paths, stream blocks, and the Python dict/annotation policy).
+    const first=spans[0], last=spans[spans.length-1];
+    let result='';
+    if (safe.text===raw) {
+      let i=0;
+      for (const span of spans) {
+        result+=raw.slice(i,span.start)+(span.marker?'[REDACTED]':''); i=span.end;
+      }
+      result+=raw.slice(i);
+    } else {
+      const prefix=raw.slice(0,first.start), suffix=raw.slice(last.end);
+      const beforeKey=raw.slice(0,first.key ?? first.start);
+      result=(safe.text.startsWith(prefix)?prefix:safe.text.startsWith(beforeKey)?beforeKey:'')+(spans.some(x=>x.marker)?'[REDACTED]':'')+
+        (safe.text.endsWith(suffix)?suffix:'');
+    }
+    yield {...safe,text:result,searchable:!!result.replaceAll('[REDACTED]','').trim()};
+  }
+}
+function* pythonRedactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {
   const visible = baseRedactedLines(text, clean, file, partial, prepared);
   if (!file || !/\.py[iw]?$/i.test(file)) { yield* visible; return; }
 
@@ -486,13 +534,13 @@ export function* redactedLines(text: string, clean: Clean, file?: string, partia
   }
 }
 function* baseRedactedLines(text: string, clean: Clean, file?: string, partial = false, prepared?: JsonMask): Generator<VisibleLine> {
-  const json = !!file && /\.json$/i.test(file);
+  const json = !!file && /\.(?:json|ipynb)$/i.test(file);
   const toml = !!file && /\.toml$/i.test(file);
   if (json || (file && /\.ya?ml$/i.test(file))) {
     let reason: VisibleLine['withheldReason'];
     if (partial || Buffer.byteLength(text) > 2 * 1024 * 1024) reason = 'scan_limit';
     else if (json) {
-      const result = prepared ?? classifyJson(text, clean);
+      const result = prepared ?? classifyJson(text, clean, /\.ipynb$/i.test(file!));
       if ('reason' in result) reason = result.reason;
       else text = result.text;
     } else {
@@ -535,8 +583,8 @@ function* baseRedactedLines(text: string, clean: Clean, file?: string, partial =
         }
         block = undefined; // first non-indented line is ordinary input again
       } else if (block.kind === 'bracket') {
-        block.depth = bracketDepth(value, block.depth);
-        if (block.depth <= 0) block = undefined;
+        const g=block.group;
+        if (scanGroup(value,0,g,true)!==undefined || (!g.invalid && !g.closers.length && !g.delimiter && !g.comment)) block=undefined;
         yield withheld;
         continue;
       } else {
@@ -561,7 +609,7 @@ function* baseRedactedLines(text: string, clean: Clean, file?: string, partial =
     if (env && sensitiveKey(env[1]) && !pemStart.test(env[2].replace(/^["']/, ''))) {
       const val = env[2];
       if (!tripleAt(val, 0) && /^["']/.test(val) && !unescaped(val.slice(1), val[0])) block = {kind:'quote',end:val[0]};
-      else if (/^[{[]/.test(val) && bracketDepth(val)>0) block = {kind:'bracket',depth:bracketDepth(val)};
+      else if (/^[{[]/.test(val)) block=openGroup(val);
       yield marker('[REDACTED]');
       continue;
     }
@@ -609,17 +657,16 @@ function* baseRedactedLines(text: string, clean: Clean, file?: string, partial =
       ) {
         block = { kind: 'quote', end: credential[0] };
         yield marker('[REDACTED]');
-      } else if (credential !== undefined && /^[{[]/.test(credential) && bracketDepth(credential) > 0) {
+      } else if (credential !== undefined && /^[{[]/.test(credential) && (block=openGroup(credential))) {
         // A multi-line credentials object/array is withheld until its brackets close.
-        block = { kind: 'bracket', depth: bracketDepth(credential) };
         yield marker('[REDACTED]');
       } else if (m && credential !== undefined && !/^["'\x60{[]/.test(credential)) {
         // A plain (unquoted) value runs to the end of the line: YAML/INI/env scalars hold spaces
         // and commas. Unclosed brackets keep it open; otherwise more-indented lines continue it
         // (YAML plain multi-line scalar). A code body (`auth = (req) => {`) is not withheld.
-        const depth = bracketDepth(credential);
-        if (depth > 0 && !opensCodeBody(credential)) block = { kind: 'bracket', depth };
-        else if (depth <= 0 && !/[,;]\s*$/.test(credential)) block = { kind: 'indent', spaces: indent };
+        const opened = openGroup(credential);
+        if (opened && !opensCodeBody(credential)) block = opened;
+        else if (!opened && !/[,;]\s*$/.test(credential)) block = { kind: 'indent', spaces: indent };
         const keep = stripped.slice(0, indent + value.length - m[2].length);
         yield { text: publicText(keep, clean) + '[REDACTED]', searchable: true };
       } else if (raw.length > longLine) {
