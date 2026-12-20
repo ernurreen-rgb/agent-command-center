@@ -47,7 +47,7 @@ describe('bounded Duet mission notices, loopback only', () => {
     vi.restoreAllMocks();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  function setup(subscription = false, delays = [0, 0]) {
+  function setup(subscription = false, delays = [0, 0], otherChannel = false) {
     const subscriptions = subscription
       ? [
           {
@@ -62,6 +62,7 @@ describe('bounded Duet mission notices, loopback only', () => {
           },
         ]
       : [];
+    if (otherChannel) subscriptions.push({ ...subscriptions[0], id: 's_other', channel: 'other', url: url + '/other' });
     fs.writeFileSync(
       path.join(dir, 'dots-bridge-state.json'),
       JSON.stringify({ subscriptions, tokens: [], clients: [] })
@@ -203,6 +204,38 @@ describe('bounded Duet mission notices, loopback only', () => {
     expect(calls[0].body).toContain('Approval details: Check ' + pr);
     expect(calls[0].body).not.toContain(signed);
   });
+
+  it.each(['completed', 'failed', 'aborted', 'blocked'])(
+    'delivers a Duet-origin %s transition once on the duet channel with only a short report preview', async status => {
+      setup(true, [0, 0], true);
+      const e = new OrchestratorEngine(dir, process.cwd(), { onNotify() {}, onSnapshotChanged() {}, onStreamEvent() {} });
+      try {
+        // Actual PR #3 delivery to the fake subscription, instead of contacting Duet.
+        vi.spyOn((e as any).dotsBridge, 'fireDuetWake').mockImplementation((...args: any[]) =>
+          bridge.fireDuetWake(args[0],args[1],args[2]));
+        const snap = e.getSnapshot();
+        snap.cliStatuses.codex.installed = true;
+        e.updateSettings({projectPath:dir, workspaceMode:'direct'});
+        vi.spyOn(cli, 'probeAllAuthQuotas').mockResolvedValue(snap.authQuotas);
+        vi.spyOn(e,'getMissionDiff').mockResolvedValue({isGitRepo:false,worktreePath:'',changedFiles:[],diff:'',canMerge:false});
+        let settle!: (r: runners.RunAgentResult) => void;
+        vi.spyOn(runners,'runCliAgent').mockImplementation(() => new Promise(r => { settle = r; }));
+        const {missionId} = await e.sendDirective({text:'Review',chiefAgent:'codex',source:'duet'});
+        await (e as any).handleReport({missionId,author:'codex',title:'Findings',status:status === 'blocked' ? 'blocked' : 'done',
+          summary:['First ' + signed,'Second','Third','Fourth-private'].join('\n')});
+        if (status === 'aborted') e.abortMission(missionId);
+        settle({ok:status !== 'failed',aborted:status === 'aborted',exitCode:status === 'failed'?1:0,usage:{},outputText:'not the report'});
+        await vi.waitFor(() => expect(calls).toHaveLength(1));
+        expect(calls[0].path).toBe('/event');
+        expect(JSON.parse(calls[0].body).data).toMatchObject({event:'mission_finished',channel:'duet',mission_id:missionId,
+          remote_source:'duet',title:'Review',status,last_report_summary:'First [REDACTED]\nSecond\nThird'});
+        for (const hidden of [signed,'Fourth-private','not the report']) expect(calls[0].body).not.toContain(hidden);
+        expect(e.getSnapshot().missions.find(m => m.id === missionId)?.status).toBe(status);
+        expect(await (e as any).handleGetTeamStatus(missionId)).toMatchObject({agents:expect.arrayContaining([
+          expect.objectContaining({id:'codex',availability:expect.objectContaining({last_error:status === 'failed'?'run_error':null})})])});
+      } finally { await e.shutdown(); }
+    }
+  );
 
   it.each(['direct', 'chief'])(
     'engine sends terminal %s notifications and suppresses late duplicate aborts and self-authored report wakes',

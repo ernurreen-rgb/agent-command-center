@@ -110,7 +110,7 @@ export const CLOUD_MCP_CACHE_SCOPE = 'private' as const;
  * replaces it. Duet: the pre-PR #1 default (also the stale Settings UI copy). Dots: an old UI default.
  */
 export const LEGACY_DEFAULT_PROMPT_SHA256: Record<CloudMcpAgent, readonly string[]> = {
-  duet: ['ec64e15cc34df6d2a33300f369337701281d32817d4c1d94272854ec50f463fe'],
+  duet: ['b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590', 'ec64e15cc34df6d2a33300f369337701281d32817d4c1d94272854ec50f463fe'],
   dots: ['44c9b64ab7be2b608f92d6ec4b36f59e776a14dcbd2296778b737f0c039b6bbb'],
 };
 
