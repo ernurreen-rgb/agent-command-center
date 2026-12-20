@@ -19,6 +19,7 @@ import {
 import {
   currentUserSid,
   isOwnerOnlyAcl,
+  parseScratchAcl,
   scratchBaseSpelling,
 } from '../electron/orchestrator/privateScratch';
 import {
@@ -689,15 +690,25 @@ describe('security hardening from the PR #4 review', () => {
   const linkType = win ? 'junction' : 'dir';
   // Independent Windows oracle: ask for rules with full identities through the managed API,
   // not the production raw ACE reader or a localized SDDL shorthand.
-  const aclOf = (p: string) => JSON.parse(execFileSync(path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile','-NonInteractive','-Command',
-      '$acl=[IO.Directory]::GetAccessControl($env:ACC_ACL_PATH);' +
-      '$rules=@(foreach($r in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){' +
-      '@{sid=$r.IdentityReference.Value;allow=($r.AccessControlType -eq "Allow");' +
-      'mask=[int]$r.FileSystemRights;flags=[int]$r.InheritanceFlags}});' +
-      '@{protected=$acl.AreAccessRulesProtected;rules=$rules}|ConvertTo-Json -Depth 4 -Compress'],
-    {env:{...process.env,PSModulePath:undefined,ACC_ACL_PATH:p},encoding:'utf8',windowsHide:true}).trim()) as {
-      protected:boolean; rules:{sid:string;allow:boolean;mask:number;flags:number}[] };
+  const aclOf = (p: string) => {
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      '$acl=[IO.Directory]::GetAccessControl($env:ACC_ACL_PATH)',
+      '[Console]::WriteLine([int]($acl.AreAccessRulesProtected))',
+      'foreach ($r in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {',
+      "  [Console]::WriteLine(('{0}|{1}|{2}|{3}' -f $r.IdentityReference.Value,$r.AccessControlType,[int]$r.FileSystemRights,[int]$r.InheritanceFlags))",
+      '}',
+    ].join('\n');
+    const env = {...process.env, ACC_ACL_PATH:p} as NodeJS.ProcessEnv;
+    delete env.PSModulePath;
+    const [protectedBit,...rules] = execFileSync(path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],
+      {env,encoding:'utf8',windowsHide:true}).trim().split(/\r?\n/);
+    return {protected:protectedBit==='1',rules:rules.map(row => {
+      const [sid,action,mask,flags]=row.split('|');
+      return {sid,allow:action==='Allow',mask:Number(mask),flags:Number(flags)};
+    })};
+  };
   const expectWindowsRules = (acl: ReturnType<typeof aclOf>, user: string) => {
     expect(acl.protected).toBe(true);
     expect(acl.rules.length).toBeGreaterThan(0);
@@ -1562,6 +1573,13 @@ describe('PR 4 consent and disclosure regressions', () => {
           {ok:false,error:'Project sharing changed before delivery.'});
       }
     } finally {release();run.mockRestore();await engine.shutdown();}
+  });
+  it('parses the module-free Windows ACL record format and rejects ambiguous or malformed trustees',()=>{
+    const sid = 'S-1-5-21-10-20-30-500', row = sid+'|0|3|2032127';
+    expect(isOwnerOnlyAcl(parseScratchAcl([sid,'1',row].join('\r\n')),sid)).toBe(true);
+    expect(isOwnerOnlyAcl(parseScratchAcl([sid,'0',row].join('\n')),sid)).toBe(false);
+    for(const bad of ['LA|0|3|2032127',sid+'|invalid|3|2032127'])
+      expect(()=>parseScratchAcl([sid,'1',bad].join('\n'))).toThrow();
   });
   it('6: requires the full SID of the account; matching local or foreign RIDs and aliases are not identities',()=>{
     for(const rid of [500,501]){

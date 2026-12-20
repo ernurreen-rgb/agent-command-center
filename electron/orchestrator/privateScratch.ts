@@ -66,18 +66,36 @@ export function isOwnerOnlyAcl(acl: ScratchAcl, user: string): boolean {
       a.sid === user && (a.type === 0 || a.type === 1)) &&
     acl.aces.some(a => a.type === 0 && (a.flags & 15) === 3 && a.mask === 0x1f01ff);
 }
+// Use only .NET and a small ASCII wire format. The restricted process environment deliberately
+// has no user profile or PowerShell module path. Never autoload a module to inspect permissions.
+export function parseScratchAcl(stdout: string): ScratchAcl {
+  const [owner, protection, ...rows] = stdout.trim().split(/\r?\n/);
+  const fullSid = /^S-1-\d+(?:-\d+)+$/;
+  if (!fullSid.test(owner) || !['0','1'].includes(protection)) throw new Error('Invalid Windows ACL header.');
+  const aces = rows.map(row => {
+    const fields = row.split('|');
+    if (fields.length !== 4 || !fullSid.test(fields[0]) || !fields.slice(1).every(f => /^-?\d+$/.test(f)))
+      throw new Error('Invalid Windows ACL entry.');
+    return { sid: fields[0], type: Number(fields[1]), flags: Number(fields[2]), mask: Number(fields[3]) };
+  });
+  return { owner, protected: protection === '1', aces };
+}
 async function windowsAcl(dir: string): Promise<ScratchAcl> {
   const options = toolOptions();
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    '$acl = [IO.Directory]::GetAccessControl($env:ACC_ACL_PATH)',
+    '$raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)',
+    '[Console]::WriteLine($raw.Owner.Value)',
+    '[Console]::WriteLine([int]($acl.AreAccessRulesProtected))',
+    'foreach ($a in $raw.DiscretionaryAcl) {',
+    "  [Console]::WriteLine(('{0}|{1}|{2}|{3}' -f $a.SecurityIdentifier.Value, [int]$a.AceType, [int]$a.AceFlags, $a.AccessMask))",
+    '}',
+  ].join('\n');
   const { stdout } = await run(path.win32.join(system32(), 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command',
-      '$ErrorActionPreference="Stop"; ' +
-      '$acl=[IO.Directory]::GetAccessControl($env:ACC_ACL_PATH); ' +
-      '$raw=[Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0); ' +
-      '$aces=@(foreach($a in $raw.DiscretionaryAcl){@{sid=$a.SecurityIdentifier.Value;' +
-      'type=[int]$a.AceType;flags=[int]$a.AceFlags;mask=$a.AccessMask}}); ' +
-      '@{owner=$raw.Owner.Value;protected=$acl.AreAccessRulesProtected;aces=$aces} | ConvertTo-Json -Depth 4 -Compress'],
+    ['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],
     { ...options, env: { ...options.env, ACC_ACL_PATH: dir } });
-  return JSON.parse(stdout.trim());
+  return parseScratchAcl(stdout);
 }
 let securing: Promise<unknown> = Promise.resolve();
 /**
