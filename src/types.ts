@@ -160,6 +160,9 @@ export interface DriveSyncSettings {
 }
 
 export interface RemoteControlSettings {
+  /** Exact folders explicitly shared in desktop Settings. Mission creation never grants access. */
+  readonlyProjectRoots?: string[];
+  readonlyProjectGrants?: { path: string; dev: string; ino: string; birth: string }[];
   /** Kill switch: refuse every run started from Claude Duet / OpenAI Dots. */
   paused: boolean;
   /** Ask at the desktop before a cloud-originated run starts. */
@@ -480,6 +483,7 @@ export interface CommandCenterApi {
   getSnapshot: () => Promise<OrchestratorSnapshot>;
   refreshClis: () => Promise<Record<AgentId, CliStatus>>;
   refreshQuotas: () => Promise<Record<AgentId, AgentAuthQuota>>;
+  approveReadonlyProject: (path: string) => Promise<{ ok: boolean }>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
   pickFolder: () => Promise<string | null>;
   createMission: (params?: {

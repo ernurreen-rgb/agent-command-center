@@ -33,4 +33,4 @@ await esbuild.build({
   logLevel: 'info',
 });
 
-console.log('Bundled standalone bridge scripts to', outDir);
+console.log('Bundled bridge scripts to', outDir);

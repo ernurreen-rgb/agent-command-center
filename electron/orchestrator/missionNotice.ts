@@ -4,6 +4,7 @@ import { clipVisible, type CleanText } from './streamPrivacy';
 import { ACCEPTANCE_DETAILS_SEPARATOR } from './pipeline';
 
 export const STATE_EVENTS = new Set([
+  'agent_fallback',
   'mission_finished',
   'mission_completed',
   'mission_failed',
@@ -63,6 +64,10 @@ export function missionNotice(m: Mission, event: string, fallback: string, clean
   const report = m.reports.at(-1);
   // Only the report's public summary is eligible. Clean the whole field BEFORE
   // selecting lines (multi-line keys and a token crossing the clip boundary).
+  if (event === 'agent_fallback') {
+    return {mission_id:shortPublic(m.id,140,clean),event,title:publicMissionTitle(m,clean),status:m.status,
+      last_report_summary:shortPublic(fallback,500,clean),...(m.remoteSource?{remote_source:m.remoteSource}:{})};
+  }
   if (event === 'mission_finished') {
     return { mission_id: shortPublic(m.id, 140, clean), event, title: publicMissionTitle(m, s => reportPreview(s, clean)),
       status: m.status, remote_source: m.remoteSource,

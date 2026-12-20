@@ -1,4 +1,4 @@
-import { getCloudControlToolDefs, isCloudControlTool } from './remoteControl';
+import { getCloudControlToolDefs, isCloudControlTool, PAUSE_GATED_READONLY_TOOLS } from './remoteControl';
 import { redactSecrets } from './driveSync';
 import {
   buildCloudInstructions,
@@ -58,6 +58,12 @@ export function bridgeRequestBase(host: string | undefined, port: number, public
 type BridgeResource = '/mcp' | '/mcp/duet' | '/mcp/worker';
 
 export type CloudBridgeAgent = 'dots' | 'duet';
+
+/** Per-request hooks. Neither the hooks nor the credential enter the RPC result. */
+export interface ReadonlyHttpRequest {
+  credentialValid(): boolean;
+  auditUnauthorized?: (bodyBytes: number) => Promise<void>;
+}
 
 interface RegisteredClient {
   clientId: string;
@@ -169,6 +175,7 @@ export interface DotsBridgeCallbacks {
     sourceAgent: CloudBridgeAgent;
     duetCredential: boolean;
     owner?: string;
+    readonlyHttp?: ReadonlyHttpRequest;
     name: string;
     args: Record<string, unknown>;
   }) => Promise<unknown>;
@@ -818,13 +825,24 @@ export class DotsBridgeServer {
     }
   }
 
+  /** Internal redaction policy only. Never include these values in a result, log or IPC to a renderer. */
+  readonlyRedactionValues(): string[] {
+    return [this.settings.duetWebhookToken, this.settings.duetWebhookUrl, this.settings.publicUrl, this.tunnelUrl,
+      this.state.duetApiKey, ...this.state.subscriptions.flatMap(s => [s.url, s.secret]),
+      ...this.state.clients.map(c => c.clientSecret), ...this.state.tokens.flatMap(t => [t.accessToken, t.refreshToken])]
+      .filter((v): v is string => !!v);
+  }
+
   /** Remove configured opaque credentials even when quoted without a recognizable prefix. */
   redactForSharing(value: string): string {
-    const secrets = [this.settings.duetWebhookToken, this.settings.duetWebhookUrl, this.settings.publicUrl, this.tunnelUrl,
-      this.state.duetApiKey, ...this.state.subscriptions.flatMap(s => [s.url, s.secret]),
-      ...this.state.clients.map(c => c.clientSecret), ...this.state.tokens.flatMap(t => [t.accessToken, t.refreshToken])];
-    for (const secret of secrets) if (secret) value = value.split(secret).join('[REDACTED]');
-    return redactSecrets(value);
+    return redactSecrets(this.redactOpaqueForSharing(value));
+  }
+
+  redactOpaqueForSharing(value: string): string {
+    for (const opaque of this.readonlyRedactionValues()) {
+      if (opaque) value=value.split(opaque).join('[REDACTED]');
+    }
+    return value;
   }
 
   private loadState(): PersistedDotsState {
@@ -2786,7 +2804,23 @@ export class DotsBridgeServer {
           if (!current()) {
             this.sendJson(res, 401, {error:'unauthorized'}); return;
           }
-          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential, Boolean(oauth && cloudAgent === 'dots' && (oauth.agent ?? 'dots') === 'dots'), owner, worker, binding, current);
+          const isProjectRead = msg.method === 'tools/call' && PAUSE_GATED_READONLY_TOOLS.has(String(msg.params?.name));
+          // Re-evaluate the exact presented credential (including rotation, revoke or expiry)
+          // after reading the body and again immediately before writing the response.
+          const credentialStillValid = () => duetCredential && current();
+          const readonlyHttp: ReadonlyHttpRequest | undefined = isProjectRead ? { credentialValid: credentialStillValid } : undefined;
+          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent,
+            isProjectRead ? credentialStillValid() : duetCredential,
+            Boolean(oauth && cloudAgent === 'dots' && (oauth.agent ?? 'dots') === 'dots'),
+            owner, worker, binding, current, readonlyHttp);
+          if (readonlyHttp && duetCredential && !credentialStillValid()) {
+            const denial = { error: 'unauthorized' };
+            // A failed audit sink must never replace this denial with a tool response or an error detail.
+            try { await readonlyHttp.auditUnauthorized?.(Buffer.byteLength(JSON.stringify(denial))); }
+            catch { /* even the fallback sink was unavailable */ }
+            this.sendJson(res, 401, denial);
+            return;
+          }
           if (rpcRes === null) {
             res.writeHead(202);
             res.end();
@@ -2827,7 +2861,8 @@ export class DotsBridgeServer {
     owner?: string,
     worker?: string,
     binding?: string,
-    current: () => boolean = () => false
+    current: () => boolean = () => false,
+    readonlyHttp?: ReadonlyHttpRequest
   ): Promise<unknown | null> {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg) ||
         (msg.params !== undefined && (!msg.params || typeof msg.params !== 'object' || Array.isArray(msg.params)))) {
@@ -2902,7 +2937,7 @@ export class DotsBridgeServer {
       const args = input as Record<string, unknown>;
       const result = await (worker ? (WORKER_TOOLS.includes(toolName) && this.acceptsWorker(worker) ?
         this.callbacks.onWorkerTool?.(worker, toolName, args) ?? {ok:false} : {ok:false, error:'Worker tool not available.'}) :
-        this.executeTool(toolName, args, cloudAgent, duetCredential, owner, current));
+        this.executeTool(toolName, args, cloudAgent, duetCredential, owner, current, readonlyHttp));
       return {
         jsonrpc: '2.0',
         id,
@@ -3071,7 +3106,8 @@ export class DotsBridgeServer {
     cloudAgent: CloudBridgeAgent,
     duetCredential: boolean,
     owner?: string,
-    current: () => boolean = () => false
+    current: () => boolean = () => false,
+    readonlyHttp?: ReadonlyHttpRequest
   ): Promise<unknown> {
     const tag = cloudAgent === 'duet' ? '[duet]' : '[dots]';
     const agentDisplay = cloudAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
@@ -3210,7 +3246,7 @@ export class DotsBridgeServer {
       if (!this.callbacks.onCloudControl) {
         return { ok: false, error: `Tool ${name} is not available in this ACC build.` };
       }
-      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args, current });
+      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args, current, ...(readonlyHttp ? { readonlyHttp } : {}) });
     }
 
     return { ok: false, error: `Unknown tool: ${name}` };

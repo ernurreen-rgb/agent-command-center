@@ -62,6 +62,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshClis,
   onToggleAgyMcp,
 }) => {
+  const [grantNote, setGrantNote] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const driveCfg = settings.driveSync ?? { enabled: false, rootPath: '', inboxPollSeconds: 30, fullJournal: true };
   const remoteCfg = settings.remoteControl ?? {
@@ -1159,6 +1160,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="pt-2 border-t border-[#EAEAE6] dark:border-[#2E2D2A] space-y-2">
               <div className="text-[11px] font-medium text-[#5C5B57] dark:text-[#BDBCB4]">Задачи из Claude Duet / OpenAI Dots</div>
+              <div className="space-y-1 text-[11px]">
+                <div>Папки для проверки Claude Duet (по умолчанию нет доступа)</div>
+                <div>
+                  Разрешайте только доверенный локальный проект с данными, которыми можно делиться.
+                  Рабочая копия ACC наследует доступ только от разрешённого проекта после проверки связи.
+                </div>
+                {(remoteCfg.readonlyProjectRoots ?? []).map((root) => (
+                  <div key={root} className="flex gap-2 items-center break-all">
+                    <code>{root}</code>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateSettings({
+                          remoteControl: {
+                            ...remoteCfg,
+                            readonlyProjectRoots: (remoteCfg.readonlyProjectRoots ?? []).filter(
+                              (p) => p !== root
+                            ),
+                          },
+                        })
+                      }
+                    >
+                      Убрать
+                    </button>
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  className="underline"
+                  disabled={!settings.projectPath}
+                  onClick={async () => {
+                    const result = await window.commandCenter.approveReadonlyProject(settings.projectPath).catch(() => null);
+                    setGrantNote(result?.ok ? 'Доступ подтверждён для этой папки.' : 'Не удалось подтвердить папку. Выберите её заново.');
+                  }}
+                >
+                  {(remoteCfg.readonlyProjectRoots ?? []).includes(settings.projectPath)
+                    ? 'Подтвердить папку заново' : 'Разрешить проверку выбранной папки'}: {settings.projectPath}
+                </button>
+                <div>После замены папки или обновления старого разрешения подтвердите папку заново.</div>
+                {grantNote && <div role="status">{grantNote}</div>}
+              </div>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
