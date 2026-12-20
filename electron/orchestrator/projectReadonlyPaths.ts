@@ -151,11 +151,20 @@ export function isSensitivePath(rel: string) {
       deniedNames.has(s) ||
       s.startsWith('.env') ||
       s.startsWith('id_') ||
-      s.includes('credential') ||
+      /secret|credential|token|private|kubeconfig/.test(s) ||
+      /\.(?:env|pem|key)(?:\.|$)/.test(s) ||
+      /^ssh_host_.+_key(?:\.|$)/.test(s) ||
       keyType.test(s) ||
       sensitiveFieldName(part)
     );
   });
+}
+// Content admission is stricter than name-only listing and Git checks.
+const contentType = /\.(?:ts|tsx|js|jsx|mjs|cjs|py|md|txt|css|html|json)$/i;
+const containerFile = /^(?:(?:docker|container)file(?:[.-].*)?|.+\.(?:dockerfile|containerfile)(?:\..*)?)$/i;
+export function isAllowedContent(rel:string):boolean {
+  const name=parts(rel).at(-1) ?? '';
+  return contentType.test(name) && !containerFile.test(name) && !isSensitivePath(rel);
 }
 export const skipped = (p: string) => isSensitivePath(p) || parts(p).some((s) => noisy.has(s.toLowerCase()));
 export function validateRelative(value: unknown, allowDot = true): string {

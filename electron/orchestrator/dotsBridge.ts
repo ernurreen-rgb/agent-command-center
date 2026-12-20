@@ -1,4 +1,3 @@
-import { cleanOpaqueText } from './readonlyJsonPrivacy';
 import { getCloudControlToolDefs, isCloudControlTool, PAUSE_GATED_READONLY_TOOLS } from './remoteControl';
 import { redactSecrets } from './driveSync';
 import {
@@ -761,7 +760,14 @@ export class DotsBridgeServer {
 
   /** Remove configured opaque credentials even when quoted without a recognizable prefix. */
   redactForSharing(value: string): string {
-    return cleanOpaqueText(value, this.readonlyRedactionValues());
+    return redactSecrets(this.redactOpaqueForSharing(value));
+  }
+
+  redactOpaqueForSharing(value: string): string {
+    for (const opaque of this.readonlyRedactionValues()) {
+      if (opaque) value=value.split(opaque).join('[REDACTED]');
+    }
+    return value;
   }
 
   private loadState(): PersistedDotsState {

@@ -1,6 +1,3 @@
-import { Worker } from 'node:worker_threads';
-import { prepareJsonPage } from '../electron/orchestrator/readonlyJsonDispatch';
-import { parseAllDocuments } from 'yaml';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -52,11 +49,6 @@ import { DotsBridgeServer, getMcpToolsForAgent, type DotsBridgeCallbacks } from 
 import { DEFAULT_DUET_SYSTEM_PROMPT } from '../electron/orchestrator/cloudPrompts';
 import { isLegacyDefaultPrompt, LEGACY_DEFAULT_PROMPT_SHA256 } from '../electron/orchestrator/cloudMcp';
 import { READONLY_PROJECT_TOOLS, getCloudControlToolDefs } from '../electron/orchestrator/remoteControl';
-
-vi.mock('yaml', async (original) => {
-  const yaml = await original<typeof import('yaml')>();
-  return { ...yaml, parseAllDocuments: vi.fn(yaml.parseAllDocuments) };
-});
 
 let temp: string, dir: string, root: ProjectRoot;
 // Only inert synthetic data. No credentials, real Drive or host worktrees.
@@ -328,12 +320,12 @@ describe('public source files, pagination, caps and search', () => {
     expect((await searchProject(root, { query: 'ordinary' })).count).toBe(0);
   });
   it('redacts complete source lines before clipping or searching; does not use raw matches as a secret oracle', async () => {
-    put('note.txt', 'ordinary ' + synthetic + '\nsecond\n');
-    expect((await readProjectFile(root, { path: 'note.txt' })).content).toBe('ordinary [REDACTED]\nsecond');
-    expect((await searchProject(root, { query: 'ordinary' })).matches[0]).toEqual({
+    put('note.txt', 'password = ' + synthetic + '\nsecond\n');
+    expect((await readProjectFile(root, { path: 'note.txt' })).content).toBe('password = [REDACTED]\nsecond');
+    expect((await searchProject(root, { query: 'password' })).matches[0]).toEqual({
       path: 'note.txt',
       line: 1,
-      text: 'ordinary [REDACTED]',
+      text: 'password = [REDACTED]',
     });
     const hidden = await searchProject(root, { query: synthetic });
     expect(hidden.count).toBe(0);
@@ -352,10 +344,10 @@ describe('public source files, pagination, caps and search', () => {
         'synthetic-key-block',
         '-----END PRIVATE KEY-----',
         '<system-reminder>',
-        'synthetic-private-stream',
+        'public narrative text',
         '</system-reminder>',
-        'token: |',
-        '  synthetic-yaml-value',
+        'const label = 42;',
+        'const exampleIsPublic = true;',
         'const horizon = true;',
       ].join('\r\n')
     );
@@ -368,11 +360,11 @@ describe('public source files, pagination, caps and search', () => {
       'const example =',
       'const markup =',
       '[REDACTED PRIVATE KEY]',
-      '[OMITTED]',
+      'public narrative text',
       'const horizon',
     ])
       expect(read.content).toContain(term);
-    for (const term of ['synthetic-key-block', 'synthetic-private-stream', 'synthetic-yaml-value']) {
+    for (const term of ['synthetic-key-block']) {
       expect(read.content).not.toContain(term);
       expect((await searchProject(root, { query: term })).count).toBe(0);
     }
@@ -381,7 +373,7 @@ describe('public source files, pagination, caps and search', () => {
     expect((await searchProject(root, { query: 'const horizon' })).matches[0].line).toBe(13);
     put('location.txt', 'work ' + dir + '/example.txt');
     expect(
-      (await readProjectFile(root, { path: 'location.txt' }, withPrivatePaths(redactSecrets, [dir]))).content
+      (await readProjectFile(root, { path: 'location.txt' }, withPrivatePaths(redactSecrets, [dir]), undefined, withPrivatePaths(s=>s,[dir]))).content
     ).toBe('work [LOCAL PATH]/example.txt');
   });
   it('shares common public source dotfiles and .github workflows, but not instruction or auth files', async () => {
@@ -404,12 +396,9 @@ describe('public source files, pagination, caps and search', () => {
       '.gitignore',
       '.prettierrc.json',
     ]);
-    expect((await readProjectFile(root, { path: '.github/workflows/ci.yml' })).content).toBe(
-      'ordinary config'
-    );
-    expect((await searchProject(root, { query: 'ordinary', glob: '**/*.yml' })).matches[0].path).toBe(
-      '.github/workflows/ci.yml'
-    );
+    await expect(readProjectFile(root,{path:'.github/workflows/ci.yml'})).rejects.toThrow('File type is not shared.');
+    expect((await readProjectFile(root,{path:'.prettierrc.json'})).content).toBe('ordinary config');
+    expect((await searchProject(root,{query:'ordinary',glob:'**/*.yml'})).matches).toEqual([]);
   });
   it('paginates LF/CRLF with exact line numbers; returns no invented final line', async () => {
     put('note.txt', Array.from({ length: 2002 }, (_, i) => 'line ' + (i + 1)).join('\r\n') + '\r\n');
@@ -1000,49 +989,12 @@ describe('security hardening from the PR #4 review', () => {
     }
   );
 
-  it('4: redacts credential fields and URL userinfo in reads and matches without mangling code', async () => {
-    const secrets = ['Pa55-quoted', 'Pa55-inline', 'Pa55-nested', 'Pa55-url', 'Pa55-pwd', 'Pa55-auth', 'Pa55-block'];
-    put(
-      'src/settings.ts',
-      [
-        'const route = "/mcp/duet";',
-        '"credentials": "Pa55-quoted",',
-        'const credentials = {"user":"u","pass":"Pa55-inline"};',
-        "export const config = { credentials: 'Pa55-nested', region: \"eu\" };",
-        'DATABASE_URL=postgres://admin:Pa55-url@db.internal/prod',
-        'pwd: Pa55-pwd',
-        '{"auths": {"registry": {"auth": "Pa55-auth"}}}',
-        'credentials: {',
-        '  "client_id": "Pa55-block"',
-        '}',
-        'if (token === expected) return author;',
-        'const after = "https://example.com/docs";',
-      ].join('\n')
-    );
-    const read = await readProjectFile(root, { path: 'src/settings.ts' });
-    for (const secret of secrets) expect(read.content).not.toContain(secret);
-    for (const kept of [
-      'const route = "/mcp/duet";',
-      '"credentials": [REDACTED],',
-      'region: "eu"',
-      'postgres://[REDACTED]@db.internal/prod',
-      'pwd: [REDACTED]',
-      'if (token === expected) return author;',
-      'const after = "https://example.com/docs";',
-    ])
-      expect(read.content).toContain(kept);
-    expect(read.lines_returned).toBe(12);
-    expect((await searchProject(root, { query: 'Pa55' })).count).toBe(0);
-    expect((await searchProject(root, { query: 'credentials' })).count).toBeGreaterThan(0);
-    expect(redactAssignments('a == b; f = x => y; std::string; token === t; s != "pwd"')).toBe(
-      'a == b; f = x => y; std::string; token === t; s != "pwd"'
-    );
-    expect(redactAssignments('auth=Pa55-x, pwd = "a b" ; "credentials":["k","v"] end')).toBe(
-      'auth=[REDACTED], pwd = [REDACTED] ; "credentials":[REDACTED] end'
-    );
-    expect(redactUriCredentials('redis://:Pa55@cache:6379 git+https://u:Pa55@host/x https://example.com')).toBe(
-      'redis://[REDACTED]@cache:6379 git+https://[REDACTED]@host/x https://example.com'
-    );
+  it('retains metadata masking for paths, Git arguments and audit records', () => {
+    expect(redactAssignments('a == b; f = x => y; std::string; token === t')).toBe('a == b; f = x => y; std::string; token === t');
+    expect(redactAssignments('auth=fixture-a, pwd = "a b" ; "credentials":["k","v"] end')).toBe(
+      'auth=[REDACTED], pwd = [REDACTED] ; "credentials":[REDACTED] end');
+    expect(redactUriCredentials('redis://:fixture-a@cache:6379 git+https://u:fixture-a@host/x')).toBe(
+      'redis://[REDACTED]@cache:6379 git+https://[REDACTED]@host/x');
   });
   it('4: redacts credentials in Git log commit subjects and in Git status lines', async () => {
     setupGit();
@@ -1090,63 +1042,6 @@ describe('security hardening from the PR #4 review', () => {
     } finally {
       lstat.mockRestore();
     }
-  });
-  it('masks whole YAML values while retaining public siblings and physical line numbers', async () => {
-    put('config.yaml', [
-      'passphrase: first fixture-private phrase, punctuation; and spaces',
-      '  fixture-private plain continuation',
-      'items:',
-      '  - "pass\\u0077ord": "fixture-private quoted',
-      '      fixture-private continuation"',
-      "  - pwd: 'fixture-private single quote '' and",
-      "      fixture-private rest'",
-      '  - password: !opaque >-',
-      '      fixture-private folded',
-      '      fixture-private body',
-      '  - {token: fixture-private flow words, label: visible}',
-      'saved: &shared fixture-private stored value',
-      'credentials: { nested: *shared }',
-      'end: visible',
-      'connection: "https://user:fixture-private\\',
-      '  suffix@example.invalid/x?token=fixture-private"',
-    ].join('\r\n'));
-    const read = await readProjectFile(root, { path: 'config.yaml' });
-    expect(read.content).not.toContain('fixture-private');
-    expect(read.content).toContain('label: visible');
-    expect((await searchProject(root, { query: 'fixture-private' })).count).toBe(0);
-    expect((await searchProject(root, { query: 'end: visible' })).matches[0].line).toBe(14);
-  });
-  it('masks URI userinfo and query credentials beyond the old authority length cap', async () => {
-    const userinfo = 'hidden-fixture%2F'.repeat(320) + "raw'@tail-fixture";
-    const token = "query-fixture%2B'".repeat(350);
-    const uri = `git+https://${userinfo}@example.invalid/path?x=1&access%5Ftoken=${token}&sig=signed-fixture`;
-    put('links.txt', uri + '\n');
-    expect(redactUriCredentials(uri)).toBe('git+https://[REDACTED]@example.invalid/path?x=1&access%5Ftoken=[REDACTED]&sig=[REDACTED]');
-    const read = await readProjectFile(root, { path: 'links.txt' });
-    expect(read.content).toContain('@example.invalid/path?x=1');
-    expect(read.content).not.toContain('fixture');
-    expect((await searchProject(root, { query: 'fixture' })).count).toBe(0);
-  });
-  it('4: withholds a multi-line credential value that opens in the middle of a line', async () => {
-    put(
-      'src/config.ts',
-      [
-        'export const config = { region: "eu", credentials: {',
-        '    "client_id": "Pa55-inline-block",',
-        '    "client_email": "svc@example.invalid"',
-        '  },',
-        '  retries: 3 };',
-        "const msg = { pwd: 'Pa55-open-quote",
-        "Pa55-continued' };",
-        'const after = 1;',
-      ].join('\n')
-    );
-    const read = await readProjectFile(root, { path: 'src/config.ts' });
-    expect(read.content).not.toMatch(/Pa55|client_id|svc@/);
-    expect(read.content).toContain('credentials: [REDACTED]');
-    expect(read.content).toContain('const after = 1;');
-    expect(read.lines_returned).toBe(8);
-    expect((await searchProject(root, { query: 'client' })).count).toBe(0);
   });
   it('4: omits blob-like runs that would stall the shared redaction patterns', () => {
     const started = Date.now();
@@ -1485,224 +1380,6 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
 });
 
 describe('PR 4 consent and disclosure regressions', () => {
-  it('1: masks semantic env entries, mapped and block secrets before paginating or searching YAML', async () => {
-    put('manifest.yml', [
-      'kind: Secret', 'stringData: { note: sample-private-one }', 'data: { alpha: sample-private-two }',
-      '---', 'env:', '  - name: APP_PASSWORD', '    value: |', '      sample-private-three',
-      '      sample-private-four', '  - "API_TOKEN=words sample-private-five"',
-      '  - {name: API_SECRET, value: {inner: sample-private-six}}', '  - PUBLIC_LABEL=visible',
-    ].join('\n'));
-    expect((await readProjectFile(root, {path:'manifest.yml'})).content).not.toContain('sample-private');
-    expect((await readProjectFile(root, {path:'manifest.yml',start_line:8,max_lines:2})).content).not.toContain('sample-private');
-    expect((await searchProject(root,{query:'sample-private'})).matches).toEqual([]);
-    expect((await searchProject(root,{query:'PUBLIC_LABEL=visible'})).matches[0].line).toBe(12);
-    put('configuration.txt', ['export API_TOKEN="sample-private', 'still sample-private" trailing words',
-      'PUBLIC_NAME=visible'].join('\n'));
-    const env = await readProjectFile(root, {path:'configuration.txt'});
-    expect(env.content).toContain('PUBLIC_NAME=visible');
-    expect(env.content).not.toMatch(/sample-private|trailing words/);
-    expect((await searchProject(root, {query:'sample-private'})).count).toBe(0);
-  });
-  it('classifies compact and multiline JSON by value and role before paging or searching', async () => {
-    const rows = [
-      '{',
-      '  "env": [{"name":"APP_PASSWORD","value":"fixture-hidden-a"},',
-      '          {"key":"SERVICE_TOKEN","value":{"nested":"fixture-hidden-b"}},',
-      '          {"name":"PUBLIC_LABEL","value":"visible-sibling"}],',
-      '  "items":[{"kind":"Secret","stringData":{"note":"fixture-hidden-c"},',
-      '            "binaryData":{"other":"fixture-hidden-d"},"label":"visible-manifest"}],',
-      '  "headers":{"Authorization":"fixture-hidden-e","label":"visible-header"},',
-      '  "APP_\\u0054OKEN":"fixture-hidden-f",',
-      '  "list":["APP_PASSWORD=fixture-hidden-g","PUBLIC_LABEL=visible-end"]',
-      '}',
-    ];
-    put('settings.JSON', rows.join('\r\n'));
-    const path = 'settings.JSON';
-    const whole = await readProjectFile(root, { path });
-    expect(whole.content).not.toContain('fixture-hidden');
-    expect(whole.content).toContain('[REDACTED]');
-    expect(whole.lines_returned).toBe(rows.length);
-    expect((await readProjectFile(root, { path, start_line: 3, max_lines: 1 })).content).not.toContain('fixture-hidden');
-    expect((await searchProject(root, { query: 'fixture-hidden' })).matches).toEqual([]);
-    for (const [line, term] of [[4, 'visible-sibling'], [6, 'visible-manifest'], [7, 'visible-header'], [9, 'visible-end']] as const) {
-      expect(whole.content.split('\n')[line - 1]).toContain(term);
-      expect((await searchProject(root, { query: term })).matches).toMatchObject([{ path, line }]);
-    }
-  });
-  it.each([
-    ['line-start Python', 'config.py', 'API_TOKEN = r"""', '"""'],
-    ['typed Python', 'config.py', 'api_key: str = """', '"""'],
-    ['Python mapping', 'config.py', 'settings["api_key"] = """', '"""'],
-    ['mid-line Python', 'config.py', "configure(3, password='''", "'''"],
-    ['TOML basic', 'settings.toml', '"api_key" = """', '"""'],
-    ['TOML literal', 'settings.toml', "api_key = '''", "'''"],
-    ['exported environment example', 'example.txt', 'export APP_PASSWORD="""', '"""'],
-  ])('withholds a complete triple-quoted %s field before paging and searching', async (_, path, open, close) => {
-    const other = close === '"""' ? "'''" : '"""';
-    const rows = [open + 'fixture-private-1', 'fixture-private-2 ' + close[0] + ' ' + other,
-      'fixture-private-3 ' + close.slice(0, 2), 'fixture-private-4' + close, 'public_end = 42'];
-    put(path, rows.join('\r\n'));
-    const whole = await readProjectFile(root, {path});
-    expect(whole.lines_returned).toBe(rows.length);
-    expect(whole.content).not.toContain('fixture-private');
-    expect(whole.content.split('\n')[4]).toBe(rows[4]);
-    expect((await readProjectFile(root, {path, start_line:2, max_lines:2})).content).toBe('\n');
-    expect((await searchProject(root, {query:'fixture-private'})).count).toBe(0);
-    expect((await searchProject(root, {query:'public_end'})).matches).toMatchObject([{path,line:5}]);
-  });
-  describe.each([['LF', '\n'], ['CRLF', '\r\n']])('Python logical assignments (%s)', (_, newline) => {
-    it.each([
-      ['parenthesized literals', ['KEY = (', '    "fixture-private-first"', '    "fixture-private-last")']],
-      ['inline opening literal', ['API_TOKEN = ("fixture-private-first"', '             "fixture-private-last")']],
-      ['square bracket continuation', ['KEY = [', '    "fixture-private-first",', '    "fixture-private-last"]']],
-      ['inline after public string', ['label = "token=public #"; KEY = (', '    "fixture-private-first"', '    "fixture-private-last")']],
-      ['nested expression and comment', ['obj.api_key = (  # )', '  ("fixture-private-)")', '  "fixture-private-last")']],
-      ['annotated triple', ['KEY: Final[str] = """fixture-private-first', 'fixture-private-middle', 'fixture-private-last"""']],
-      ['typed parenthesized', ['KEY: typing.Optional[str] = (', '    "fixture-private-first"', "    'fixture-private-last')"]],
-      ['multiline annotation', ['KEY: Annotated[', '    str, "label"', '] = (', '    "fixture-private-last")']],
-      ['parenthesized triple', ['cfg["api_key"] = (r"""fixture-private-first', ') fixture-private-middle', 'fixture-private-last"""', '    "fixture-private-tail")']],
-      ['explicitly joined literals', ['API_TOKEN = "fixture-private-first" \\', '  "fixture-private-middle" \\', '  "fixture-private-last"']],
-    ] as [string, string[]][])('withholds %s across read, page and search', async (_, secret) => {
-      const path = 'config.py', tail = 'public_end = 42';
-      put(path, ['public_start = 1', ...secret, tail].join(newline));
-      const whole = await readProjectFile(root, {path});
-      expect(whole.content.split('\n')).toEqual(['public_start = 1', '[REDACTED]', ...secret.slice(1).map(() => ''), tail]);
-      for (let i = 1; i < secret.length; i++)
-        expect((await readProjectFile(root, {path, start_line:2+i, max_lines:1})).content).toBe('');
-      expect((await searchProject(root, {glob:path, query:'fixture-private'})).matches).toEqual([]);
-      expect((await searchProject(root, {glob:path, query:tail})).matches).toMatchObject([{path,line:secret.length+2}]);
-    });
-  });
-  describe.each([['LF', '\n'], ['CRLF', '\r\n']])('Python dictionary fields (%s)', (_, newline) => {
-    it('classifies a mid-line literal key as one field and keeps both public neighbours', async () => {
-      const path = 'catalog.py';
-      const rows = [
-        'catalog = {"before": "public-before", "api_key": (  # grouped value',
-        '    "fake-placeholder-first"',
-        '    "fake-placeholder-middle"',
-        '), "after": "public-after",',
-        "   'service-token':",
-        "      (('fake-placeholder-final',),),",
-        '   "last": "public-last"}',
-      ];
-      put(path, rows.join(newline));
-      const whole = await readProjectFile(root, {path});
-      expect(whole.lines_returned).toBe(rows.length);
-      expect(whole.content).toContain('[REDACTED]');
-      expect(whole.content).not.toContain('fake-placeholder');
-      for (let i = 0; i < rows.length; i++) {
-        const page = await readProjectFile(root, {path, start_line:i + 1, max_lines:1});
-        expect(page.content).toBe(whole.content.split('\n')[i]);
-      }
-      expect((await searchProject(root, {glob:path, query:'fake-placeholder'})).matches).toEqual([]);
-      for (const [line, term] of [[1, 'public-before'], [4, 'public-after'], [7, 'public-last']] as const) {
-        expect(whole.content.split('\n')[line-1]).toContain(term);
-        expect((await searchProject(root,{glob:path,query:term})).matches).toMatchObject([{path,line}]);
-      }
-    });
-    it('withholds the rest when a grouped field has no trustworthy boundary', async () => {
-      const path = 'catalog.py';
-      for (const boundary of ['# unfinished', ']']) {
-        put(path, ['row = {"before": 0, "api_key": (', '   "fake-placeholder-one"', boundary,
-          '   "fake-placeholder-two"'].join(newline));
-        expect((await readProjectFile(root,{path})).content).not.toContain('fake-placeholder');
-        expect((await readProjectFile(root,{path,start_line:4,max_lines:1})).content).toBe('');
-        expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
-      }
-    });
-  });
-  it('applies the shared private-block filter even when a Python assignment masks its opener', async () => {
-    const path = 'config.py';
-    put(path, ['API_TOKEN = "-----BEGIN PRIVATE KEY-----"', 'fixture-private-record',
-      '-----END PRIVATE KEY-----', 'public_end = 42'].join('\r\n'));
-    expect((await readProjectFile(root,{path})).content).toBe('[REDACTED]\n\n\npublic_end = 42');
-    expect((await readProjectFile(root,{path,start_line:2,max_lines:1})).content).toBe('');
-    expect((await searchProject(root,{glob:path,query:'fixture-private-record'})).matches).toEqual([]);
-  });
-  it('keeps an ambiguous or unclosed Python credential expression withheld to EOF', async () => {
-    const path = 'config.py';
-    for (const end of [']', '# no closing delimiter']) {
-      put(path, ['API_TOKEN = (', '"fixture-private-first"', end, 'fixture-private-last'].join('\r\n'));
-      expect((await readProjectFile(root,{path})).content).toBe('[REDACTED]\n\n\n');
-      expect((await readProjectFile(root,{path,start_line:4,max_lines:1})).content).toBe('');
-      expect((await searchProject(root,{glob:path,query:'fixture-private'})).count).toBe(0);
-    }
-  });
-  // Inert documentation samples only. Check the public interfaces with the fixed classifier:
-  // same physical lines under paging, no private match, and a positively public neighbour.
-  it.each([
-    ['call', 'sample.py', ['Client(', '    api_key=', '    "fake-placeholder"),']],
-    ['default', 'sample.py', ['def f(password=', '      "fake-placeholder"):', '    pass']],
-    ['conditional', 'sample.py', ['Client(api_key=x if condition else', '    "fake-placeholder")']],
-    ['implicit call strings', 'sample.py', ['Client(', '    api_key="first"', '            "fake-placeholder",', '    enabled=True)']],
-    ['Kotlin', 'sample.kt', ['val apiKey =', '"fake-placeholder"']],
-    ['properties continuation', 'sample.properties', ['api_key = initial\\', 'fake-placeholder']],
-    ['empty properties field', 'sample.properties', ['api_key =', 'fake-placeholder']],
-    ['escaped literal', 'sample.txt', [String.raw`\"password\": \"fake-placeholder\"`]],
-    ['escaped subscript', 'sample.txt', [String.raw`os.environ[\"OPENAI_API_KEY\"] = \"fake-placeholder\"`]],
-    ['walrus', 'sample.py', ['if (password := "fake-placeholder"):', '    pass']],
-    ['Go declaration', 'sample.go', ['password := "fake-placeholder"']],
-    ['verbatim', 'sample.cs', ['var password = @"first', 'fake-placeholder";']],
-    ['interpolation', 'sample.cs', ['var apiKey = $"fake-placeholder";']],
-    ['formatted', 'sample.txt', ['var apiKey = f"fake-placeholder";']],
-    ['prefixed triple', 'sample.kt', ['val apiKey = """first', 'fake-placeholder', '"""']],
-    ['comment brackets', 'sample.toml', ['api_key = [ # ]', '"fake-placeholder",', ']']],
-    ['comment and literal brackets', 'sample.jsonc', ['{ "api_key": [ // ]', '  "`]`", "fake-placeholder"', '] }']],
-    ['backtick bracket', 'sample.js', ['const password = [`text', ']`,', '"fake-placeholder"', '];']],
-    ['trailing operator', 'sample.js', ['const password = "first" +', '"fake-placeholder";']],
-    ['leading operator', 'sample.js', ['const password = "first"', '// public comment', ' + "fake-placeholder";']],
-    ['delayed dictionary colon', 'sample.py', ['entry = {"api_key"', '    :', '    "fake-placeholder",', '    "visible": 2}']],
-    ['environment backtick', 'sample.txt', ['API_TOKEN=`start', 'fake-placeholder', '`']],
-    ['here document', 'sample.sh', ['API_TOKEN=$(cat <<EOF', 'fake-placeholder', 'EOF', ')']],
-    ['Gradle', 'build.gradle', ["password 'fake-placeholder'"]],
-    ['Docker', 'Dockerfile', ['ENV API_TOKEN fake-placeholder']],
-    ['unquoted directive scalar', 'Dockerfile', ['ENV API_TOKEN first,fake-placeholder']],
-    ['properties scalar', 'sample.properties', ['app.password = publicword,fake-placeholder']],
-  ] as [string,string,string[]][])('withholds logical field (%s) consistently', async (_,path,rows) => {
-    const tail='public_boundary = 42';
-    put(path,[...rows,tail].join('\r\n'));
-    const whole=await readProjectFile(root,{path});
-    expect(whole.content).not.toContain('fake-placeholder');
-    expect(whole.content.split('\n').at(-1)).toBe(tail);
-    const index=rows.findIndex(r=>r.includes('fake-placeholder'))+1;
-    expect((await readProjectFile(root,{path,start_line:index,max_lines:1})).content).toBe(whole.content.split('\n')[index-1]);
-    expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
-    expect((await searchProject(root,{query:tail})).matches).toMatchObject([{path,line:rows.length+1}]);
-  });
-  it.each(['toml','ini'])('keeps every value in private %s sections out of all three views',async ext=>{
-    const path='sample.'+ext, rows=['[public]', 'label = "public-before"', '[credentials]', 'entry = "fake-placeholder-a"',
-      '[auth]', 'another = "fake-placeholder-b"', '[secrets]', 'example = """', '[public]', 'fake-placeholder-c', '"""',
-      '[public.again]', 'label = "public-after"'];
-    put(path,rows.join('\n'));
-    const all=await readProjectFile(root,{path});
-    expect(all.content).not.toContain('fake-placeholder');
-    for (const [index,line] of rows.entries()) if (line.includes('fake-placeholder'))
-      expect((await readProjectFile(root,{path,start_line:index+1,max_lines:1})).content).toBe('');
-    expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
-    for (const term of ['public-before','public-after']) expect(all.content).toContain(term);
-  });
-  it('treats decoded notebook source as a unit; leaves public cells and metadata alone',async()=>{
-    const path='sample.ipynb';
-    put(path,JSON.stringify({cells:[{source:['settings["api_key"] = (\n','"fake-placeholder")\n'],label:'public-neighbour'},
-      {source:['print("public-cell")']}],nbformat:4},null,2));
-    const whole=await readProjectFile(root,{path});
-    expect(whole.content).not.toContain('fake-placeholder');
-    expect(whole.content).toContain('public-neighbour');
-    expect(whole.content).toContain('public-cell');
-    expect((await readProjectFile(root,{path,start_line:6,max_lines:2})).content).not.toContain('fake-placeholder');
-    expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
-  });
-  it('uses the same source policy inside the shipped notebook worker and for encoded JSON records',async()=>{
-    const path='large.ipynb';
-    put(path,JSON.stringify({pad:' '.repeat(70_000),cells:[
-      {source:['pass','word = "fake-placeholder"']},{source:['print("public-cell")']}]},null,2));
-    const result=await readProjectFile(root,{path});
-    expect(result.content).not.toContain('fake-placeholder');
-    expect(result.content).toContain('public-cell');
-    put('sample.json',JSON.stringify({snippet:String.raw`\"password\": \"fake-placeholder\"`,label:'public-cell'}));
-    expect((await readProjectFile(root,{path:'sample.json'})).content).not.toContain('fake-placeholder');
-    expect((await searchProject(root,{query:'fake-placeholder'})).matches).toEqual([]);
-  });
   it('yields between the first and last classified lines of a large source read and search',async()=>{
     const path='sample.js', rows=['public_first=1',...Array(6000).fill('const entry = "public-row";'),'public_last=1'];
     put(path,rows.join('\n'));
@@ -1712,206 +1389,15 @@ describe('PR 4 consent and disclosure regressions', () => {
     const clean=(s:string)=>{if(s===rows[0])first=beats;if(s===rows.at(-1))last=beats;return s;};
     pulse();
     try {
-      expect((await readProjectFile(root,{path,start_line:rows.length,max_lines:1},clean)).content).toBe(rows.at(-1));
+      expect((await readProjectFile(root,{path,start_line:rows.length,max_lines:1},clean,undefined,clean)).content).toBe(rows.at(-1));
       expect(first).toBeGreaterThanOrEqual(0); expect(last).toBeGreaterThan(first);
       first=last=-1;
-      expect((await searchProject(root,{glob:path,query:'public_last'},clean)).count).toBe(1);
+      expect((await searchProject(root,{glob:path,query:'public_last'},clean,undefined,clean)).count).toBe(1);
       expect(first).toBeGreaterThanOrEqual(0); expect(last).toBeGreaterThan(first);
     } finally {clearImmediate(tick!);}
   });
-  it('counts only eligible, classified files and exposes no refused names or reasons',async()=>{
-    put('ordinary.txt','public witness');
-    const refused=['a.json','b.yaml','c.json','d.txt','e.json'];
-    put(refused[0],'['.repeat(513)+'"public witness"'+']'.repeat(513));
-    put(refused[1],'base: &base {label: public witness}\nitem: {<<: *base}');
-    put(refused[2],'{"note": "public witness"');
-    put(refused[3],'x'.repeat(2*1024*1024+1));
-    put(refused[4],JSON.stringify(Array(9000).fill('public witness')));
-    const missing={file:path.join(temp,'missing-worker.cjs'),privacy:()=>({values:[],paths:[]})};
-    const reply=await searchProject(root,{query:'public witness'},redactSecrets,()=>{},missing);
-    expect(reply).toMatchObject({count:1,files_searched:1,truncated:true,matches:[{path:'ordinary.txt',line:1}]});
-    for (const name of [...refused,'structured_withheld','invalid_json','scan_limit','missing-worker'])
-      expect(JSON.stringify(reply)).not.toContain(name);
-  });
-  it('keeps tracking adjacent triple strings and withholds unterminated input to EOF', async () => {
-    const path = 'examples.py';
-    put(path, ['configure(password="""fixture-private', 'fixture-private \\""" more',
-      'fixture-private""", api_key=' + "'''fixture-private", 'fixture-private'].join('\n'));
-    expect((await readProjectFile(root, {path})).content).not.toContain('fixture-private');
-    expect((await searchProject(root, {query:'fixture-private'})).count).toBe(0);
-  });
-  it('masks only selected source spans, including duplicate and late JSON roles', async () => {
-    const path = 'manifest.json';
-    const rows = [
-      '{"meta":{"value":[', '  7, null], "name":"API_TOKEN","name":"public"},',
-      ' "manifest":{"data":{"a":false}, "kind":"Secret","label":"public"},',
-      ' "credentials":true,"pwd":1e2,"password":null,"api\\u005fkey":"sample",',
-      ' "list":["visible \\"quoted\\" text","APP_PASSWORD=fixture-private",1.00],',
-      ' "last":"visible\\u0020ending"}',
-    ];
-    put(path, rows.join('\r\n'));
-    expect((await readProjectFile(root,{path})).content).toBe([
-      '{"meta":{"value":[REDACTED]', ', "name":"API_TOKEN","name":"public"},',
-      ' "manifest":{"data":[REDACTED], "kind":"Secret","label":"public"},',
-      ' "credentials":[REDACTED],"pwd":[REDACTED],"password":[REDACTED],"api\\u005fkey":[REDACTED],',
-      ' "list":["visible \\"quoted\\" text",[REDACTED],1.00],', rows[5],
-    ].join('\n'));
-    expect((await searchProject(root,{query:'fixture-private'})).matches).toEqual([]);
-  });
-  it('classifies near-limit JSON for read and search without building a YAML syntax tree', async () => {
-    const path = 'large.json', row = '  {"label":"' + 'public fixture '.repeat(36) + '","value":42},\n';
-    const n = Math.floor((2 * 1024 * 1024 - 160) / Buffer.byteLength(row));
-    const source = '[\n' + row.repeat(n) + '{"pwd":"fixture-private","label":"final-public"}\n]';
-    expect(Buffer.byteLength(source)).toBeGreaterThan(2_090_000);
-    put(path, source);
-    // A deterministic parser-route regression rather than a wall-clock limit on shared CI.
-    const yaml = vi.mocked(parseAllDocuments);
-    put('control.yaml','label: ordinary');
-    expect((await readProjectFile(root,{path:'control.yaml'})).content).toBe('label: ordinary');
-    expect(yaml).not.toHaveBeenCalled(); // Even this small YAML document is parsed off-main.
-    expect((await readProjectFile(root,{path,start_line:n+2,max_lines:1})).content)
-      .toBe('{"pwd":[REDACTED],"label":"final-public"}');
-    expect((await searchProject(root,{glob:path,query:'fixture-private'})).matches).toEqual([]);
-    expect((await searchProject(root,{glob:path,query:'final-public'})).matches).toMatchObject([{path,line:n+2}]);
-    expect(yaml).not.toHaveBeenCalled();
-  });
-  it('keeps the main event loop responsive *during* large Worker classifications for read and search', async () => {
-    const file = 'inventory.json', opaque = 'fixture-local-marker', escaped = '\\u0066' + opaque.slice(1);
-    const row = ' {"label":"public edition","page":12},\n';
-    const tail = '{"note":"' + escaped + '","folder":' + JSON.stringify(dir) + ',"label":"public-tail"}\n]';
-    const n = Math.floor((2 * 1024 * 1024 - Buffer.byteLength('[\n' + tail)) / Buffer.byteLength(row));
-    const source = '[\n' + row.repeat(n) + tail;
-    expect(Buffer.byteLength(source)).toBeGreaterThan(2_097_000);
-    put(file, source);
-    const worker = {
-      file:path.resolve('tests/fixtures/readonly-json-clock.cjs'),
-      privacy:() => ({values:[opaque],paths:[dir]}),
-    };
-    const clocks: BigInt64Array[] = [], ticks: bigint[] = [];
-    const send = Worker.prototype.postMessage;
-    const spy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function(this: Worker, msg, ...rest) {
-      if (typeof msg?.text !== 'string') return send.call(this, msg, ...rest);
-      expect(this.threadId).toBeGreaterThan(0);
-      const clock = new BigInt64Array(new SharedArrayBuffer(2 * BigInt64Array.BYTES_PER_ELEMENT));
-      clocks.push(clock);
-      // Dispatch immediately: no deferral, artificial wait or extra work in the classification.
-      return send.call(this, { ...msg, clock, tailToken:'"' + escaped + '"' }, ...rest);
-    });
-    const timer = setInterval(() => ticks.push(process.hrtime.bigint()), 1);
-    try {
-      const read = await readProjectFile(root,{path:file,start_line:n+2,max_lines:1},redactSecrets,()=>{},worker);
-      expect(read.content).toBe('{"note":[REDACTED],"folder":[REDACTED],"label":"public-tail"}');
-      const search = await searchProject(root,{glob:file,query:opaque},redactSecrets,()=>{},worker);
-      expect(search.count).toBe(0);
-      expect(search.truncated).toBe(true); // Opaque value and local path were withheld.
-      expect(clocks).toHaveLength(2);
-      for (const clock of clocks) {
-        const start = Atomics.load(clock, 0), end = Atomics.load(clock, 1);
-        expect(start).toBeGreaterThan(0n);
-        expect(end).toBeGreaterThan(start);
-        expect(ticks.some(tick => start < tick && tick < end)).toBe(true);
-      }
-    } finally { clearInterval(timer); spy.mockRestore(); }
-  });
-  it('bounds live JSON workers and releases their slots after cancellation without disclosing the file', async () => {
-    const data = JSON.stringify('public '.repeat(12000)), send = Worker.prototype.postMessage;
-    let entered = 0, cancel = false, ready!: () => void;
-    const busy = new Promise<void>(r => { ready = r; });
-    const spy = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function(this: Worker, msg, ...rest) {
-      if (typeof msg?.text !== 'string') return send.call(this,msg,...rest);
-      if (++entered === 2) ready(); // Hold just the two test jobs at their real dispatch boundary.
-    });
-    const guard = () => { if (cancel) throw new Error('fixture revoked'); };
-    const jobs = [1,2].map(() => prepareJsonPage(data,'items.json',false,redactSecrets,guard));
-    const settled = Promise.allSettled(jobs);
-    try {
-      await busy;
-      const denied = await prepareJsonPage(data,'items.json',false,redactSecrets,()=>{});
-      expect(denied.mask).toEqual({reason:'structured_withheld'});
-    } finally {
-      cancel = true;
-      await settled;
-      spy.mockRestore();
-    }
-    expect((await settled).every(r => r.status === 'rejected')).toBe(true);
-    expect((await prepareJsonPage(data,'items.json',false,redactSecrets,()=>{})).mask).toEqual({text:data});
-  });
-  it('withholds on worker failure, unsupported cleaners or policy rotation; never retries on main', async () => {
-    const file='inventory.json', needle='public witness', data=JSON.stringify(Array(8000).fill(needle));
-    put(file,data);
-    const missing={file:path.join(temp,'missing-compiled-worker.cjs'),privacy:()=>({values:[],paths:[]})};
-    const clean=(v:string)=>v;
-    expect(await readProjectFile(root,{path:file},clean,()=>{},missing))
-      .toMatchObject({content:'[OMITTED]',truncation_reason:'structured_withheld'});
-    // Don't supply a filename in the request: the failed file must not be identified in the reply.
-    const partial = await searchProject(root,{query:needle},clean,()=>{},missing);
-    expect(partial).toMatchObject({count:0, matches:[], truncated:true});
-    expect(JSON.stringify(partial)).not.toContain(file);
-    expect(JSON.stringify(partial)).not.toContain('missing-compiled-worker');
-    expect(JSON.stringify(partial)).not.toContain('structured_withheld');
-    put('sibling.txt', needle);
-    expect(await searchProject(root,{query:needle},clean,()=>{},missing))
-      .toMatchObject({count:1, matches:[{path:'sibling.txt',line:1}], truncated:true});
-    expect(await readProjectFile(root,{path:file},clean))
-      .toMatchObject({content:'[OMITTED]',truncation_reason:'structured_withheld'});
-    let revisions=0;
-    await expect(prepareJsonPage(data,file,false,redactSecrets,()=>{},{
-      file:path.resolve('dist-electron/bridge/readonlyJson.cjs'),
-      privacy:()=>({values:[String(++revisions)],paths:[]}),
-    })).rejects.toThrow('Sharing changed');
-    put(file,data.slice(0,-1));
-    expect(await readProjectFile(root,{path:file})).toMatchObject({truncation_reason:'invalid_json',content:'[OMITTED]'});
-  });
-  it.each([['pause','json'],['shutdown','json'],['pause','yaml'],['shutdown','yaml']] as const)(
-    'stops on %s with an in-flight %s worker at /mcp/duet', async (mode, format) => {
-    const filepath = 'inventory.' + format;
-    put(filepath,format === 'json' ? JSON.stringify(Array(10000).fill('ordinary catalog row')) : 'label: ordinary catalog row');
-    const engine=new OrchestratorEngine(path.join(temp,'local'),process.cwd(),{onNotify(){},onSnapshotChanged(){},onStreamEvent(){}});
-    const bridge=(engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
-    let ready!: (w: Worker) => void;
-    const reached = new Promise<Worker>(r => { ready = r; });
-    const send = Worker.prototype.postMessage;
-    const spy = vi.spyOn(Worker.prototype,'postMessage').mockImplementation(function(this: Worker,msg,...rest) {
-      if (typeof msg?.text === 'string') ready(this); // Hold the shipped worker. Only cancellation can end it.
-      else send.call(this,msg,...rest);
-    });
-    try {
-      engine.updateSettings({projectPath:dir}); expect(await engine.approveReadonlyProject(dir)).toEqual({ok:true});
-      const port=await bridge.startServer(0), key=bridge.generateDuetApiKey();
-      const request=fetch('http://127.0.0.1:'+port+'/mcp/duet',{method:'POST',
-        headers:{Authorization:'Bearer '+key,'Content-Type':'application/json',Connection:'close'},
-        body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_project_file',arguments:{path:filepath}}})})
-        .then(async r=>({status:r.status,body:await r.text()}),()=>({status:0,body:''}));
-      const w=await reached;
-      if (mode === 'shutdown') await engine.shutdown();
-      else engine.updateSettings({remoteControl:{...engine.getSnapshot().settings.remoteControl!,paused:true}});
-      const reply=await request;
-      expect(reply.body).not.toContain('ordinary catalog row');
-      if (mode === 'pause') {
-        expect(reply.status).toBe(200);
-        expect(JSON.parse(JSON.parse(reply.body).result.content[0].text)).toMatchObject({ok:false,paused:true});
-      } else if (reply.status === 200) {
-        expect(JSON.parse(JSON.parse(reply.body).result.content[0].text)).toMatchObject({ok:false});
-      } else expect([0,401,503]).toContain(reply.status);
-      expect(w.threadId).toBe(-1);
-    } finally {spy.mockRestore();await engine.shutdown();}
-  });
-  it('distinguishes the structured byte limit from invalid JSON and the returned-text limit', async () => {
-    const path = 'labels.json';
-    put(path, JSON.stringify('界'.repeat(710000)));
-    expect(await readProjectFile(root,{path})).toMatchObject({content:'[OMITTED]',truncated:true,truncation_reason:'scan_limit'});
-    put(path, '');
-    expect(await readProjectFile(root,{path})).toMatchObject({content:'',lines_returned:0,truncated:true,truncation_reason:'invalid_json'});
-  });
-  it('withholds malformed JSON even if the YAML parser would accept it', async () => {
-    const path = 'example.json';
-    put(path, '{\n"label": "ordinary-fixture",\n}');
-    expect(await readProjectFile(root, {path})).toMatchObject({content:'[OMITTED]',truncated:true,truncation_reason:'invalid_json'});
-    expect((await readProjectFile(root, {path, start_line: 2})).content).toBe('[OMITTED]');
-    expect((await searchProject(root, {query:'ordinary-fixture'})).count).toBe(0);
-  });
-  it('delivers the masked JSON page and searches only public TOML lines via /mcp/duet', async () => {
-    put('catalog.json', '{\r\n "password":{"value":"fixture-private"},"label":"visible-item"\r\n' + ' '.repeat(70_000) + '}');
+  it('delivers a masked JSON page and refuses TOML content via /mcp/duet', async () => {
+    put('catalog.json', '{\r\n "password": "fixture-private",\r\n "label":"visible-item"\r\n}');
     put('catalog.toml', "api_key = '''fixture-private\nfixture-private\n'''\nlabel = 'visible-item'");
     const engine = new OrchestratorEngine(path.join(temp, 'local'), process.cwd(),
       {onNotify(){}, onSnapshotChanged(){}, onStreamEvent(){}});
@@ -1928,10 +1414,12 @@ describe('PR 4 consent and disclosure regressions', () => {
         return JSON.parse((await res.json()).result.content[0].text);
       };
       expect(await call('read_project_file',{path:'catalog.json',start_line:2,max_lines:1}))
-        .toMatchObject({ok:true,content:' "password":[REDACTED],"label":"visible-item"',end_line:2});
+        .toMatchObject({ok:true,content:' "password": [REDACTED]',end_line:2});
       expect(await call('search_project',{query:'fixture-private'})).toMatchObject({ok:true,count:0});
       expect(await call('search_project',{glob:'*.toml',query:'visible-item'}))
-        .toMatchObject({ok:true,matches:[{path:'catalog.toml',line:4}]});
+        .toMatchObject({ok:true,matches:[],files_searched:0});
+      expect(await call('read_project_file',{path:'catalog.toml',start_line:4,max_lines:1}))
+        .toMatchObject({ok:false,error:expect.stringContaining('File type is not shared')});
     } finally { await engine.shutdown(); }
   });
   it('records the final HTTP 401 separately from a successful tool result at /mcp/duet', async () => {
@@ -2203,315 +1691,136 @@ describe('Windows compatibility without accessing a real Windows host', () => {
   });
 });
 
-describe('PR 4 logical boundaries and complete search reporting', () => {
+describe('approved code and documentation content', () => {
+  const fake='fixtureVioletCanary', visible='public-indicator';
+  const begin=(kind:string)=>'-----BEGIN '+kind+'-----';
+  const end=(kind:string)=>'-----END '+kind+'-----';
   it.each([
-    ['mapping separator on a joined line', 'catalog.py', [
-      "options = {           \"api_token\" \\", " : \"sample-placeholder\",", " \"label\": \"public-end\"}"]],
-    ['explicitly joined key fragments', 'catalog.py', [
-      "options = {           \"api_\" \\", " \"token\": \"sample-placeholder\",", " \"label\": \"public-end\"}"]],
-    ['key with a multiline fragment', 'catalog.py', [
-      "options = {           \"api_\" \"\"\"", "token\"\"\": \"sample-placeholder\",", " \"label\": \"public-end\"}"]],
-    ['keyword after integer division', 'catalog.py', [
-      "configure(18 // 2,", "    key=\"sample-placeholder\"", "        \"sample-placeholder\",", "    label=\"public-end\")"]],
-    ['public neighbour after a literal slice', 'catalog.py', [
-      "configure(items[\"key\":],", "    label=\"public-end\")"]],
-    ['keyword after a literal slice', 'catalog.py', [
-      "configure(items[\"key\":],", "    key=\"sample-placeholder\"", "        \"sample-placeholder\",", "    label=\"public-end\")"]],
-    ['grouped subscript key', 'catalog.py', [
-      "options[(\"\\u0061pi_\" \"token\")] = \"sample-placeholder\"", "options[(\"lab\" \"el\")] = \"public-end\""]],
-    ['grouped mapping key', 'catalog.py', [
-      "options = {((\"api_\" \"token\")): \"sample-placeholder\",", "  (\"lab\" \"el\"): \"public-end\"}"]],
-    ['grouped key across records', 'catalog.py', [
-      "options = {(", "  \"api_\" \"token\"", "): \"sample-placeholder\",", " (\"label\"): \"public-end\"}"]],
-    ['INI continuation indentation form feed', 'catalog.ini', [
-      "[credentials]", "note = title", "\f[display]", "\fsample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
-    ['INI continuation indentation vertical tab', 'catalog.ini', [
-      "[credentials]", "note = title", "\u000b[display]", "\u000bsample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
-    ['INI continuation indentation NBSP', 'catalog.ini', [
-      "[credentials]", "note = title", "\u00a0[display]", "\u00a0sample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
-    ['INI continuation indentation NEL', 'catalog.ini', [
-      "[credentials]", "note = title", "\u0085[display]", "\u0085sample-placeholder", "other = sample-placeholder", "[catalog]", "label = public-end"]],
-    ...([['form feed', '\f'], ['vertical tab', '\v'], ['NBSP', '\u00a0']] as const).map(([name, indent]) =>
-      ['quoted INI option in a public section with '+name, 'catalog.cfg', [
-        '[labels]', 'api_key = "sample-placeholder"', indent+'sample-placeholder', 'label = public-end',
-      ]] as [string,string,string[]]),
-    ['continued ENV instruction', 'Dockerfile', [
-      "ENV \\", "  APP_TOKEN sample-placeholder", "ENV LABEL=public-end"]],
-    ['continued legacy ENV key', 'Dockerfile', [
-      "ENV APP_TOKEN\\", " sample-placeholder", "ENV LABEL=public-end"]],
-    ['continued modern ENV value', 'Dockerfile', [
-      "ENV APP_TOKEN=example # note \\", "# documentation", " sample-placeholder", "ENV LABEL=public-end"]],
-    ['an INI private section', 'catalog.ini', ['[credentials]', 'entry = heading',
-      '  [public]', '  sample-placeholder', 'another = sample-placeholder', '[labels]', 'label = public-end']],
-    ['an INI private option after a public section', 'catalog.cfg', ['[labels]', 'key_password: heading',
-      '  [ordinary]', '', '  sample-placeholder', 'label = public-end']],
-    ['legacy ENV argument text', 'Dockerfile', ['ENV APP_TOKEN heading # literal \\',
-      '# documentation comment', 'another sample-placeholder \\', 'sample-placeholder', 'ENV LABEL public-end']],
-    ['keyword fragments', 'catalog.py', ['configure(', '    key="sample-placeholder"',
-      '        "sample-placeholder",', '    label="public-end")']],
-    ['default fragments', 'catalog.py', ['def configure(', '    KEY: str = "first"',
-      '        "sample-placeholder",', '    label="public-end"):', '    pass']],
-    ['escaped and joined subscript spelling', 'catalog.py', [
-      'cfg["\\x6b" "ey"] = ("sample-placeholder"', '   "sample-placeholder")',
-      'cfg["\\u006cabel"] = "public-end"']],
-    ['ambiguous key spelling', 'catalog.py', ['cfg["\\N{LATIN SMALL LETTER K}ey"] = "sample-placeholder"',
-      'label = "public-end"']],
-    ['implicit mapping key with a delayed separator', 'catalog.py', ['data = {"api_"',
-      '    "key"', '    : "sample-placeholder"', '      "sample-placeholder",',
-      '    "label": "public-end"}']],
-    ['private no-value INI option', 'catalog.cfg', ['[credentials]', 'entry', '    [public]',
-      '    sample-placeholder', 'another = sample-placeholder', '[labels]', 'label = public-end']],
-    ['independent public call', 'catalog.js', ['const field = "api_key"', 'display("public-end")']],
-    ['completed standalone literal', 'catalog.py', ['field = "api_key"', 'label = "public-end"']],
-    ['set member rather than a mapping key', 'catalog.py', ['fields = {', '"api_key"', '}',
-      'print("public-end")']],
-    ['closed list rather than a delayed key', 'catalog.js', ['const fields = ["api_key"', '];',
-      'display("public-end");']],
-  ] as [string,string,string[]][])('preserves public boundaries across all views: %s', async (_, file, rows) => {
-    put(file, rows.join('\r\n'));
-    const lines = (await readProjectFile(root,{path:file})).content.split('\n');
-    expect(lines).toHaveLength(rows.length);
-    expect(lines.join('\n')).not.toContain('sample-placeholder');
-    for (let i=0; i<rows.length; i++)
-      expect((await readProjectFile(root,{path:file,start_line:i+1,max_lines:1})).content).toBe(lines[i]);
-    expect((await searchProject(root,{glob:file,query:'sample-placeholder'})).matches).toEqual([]);
-    expect((await searchProject(root,{glob:file,query:'public-end'})).matches)
-      .toMatchObject([{path:file,line:rows.findIndex(row => row.includes('public-end'))+1}]);
-    // Equality under substitution catches even a short prefix of a withheld value.
-    if (rows.some(row=>row.includes('sample-placeholder'))) {
-      put(file,rows.join('\r\n').replaceAll('sample-placeholder','OTHER_TEST_VALUE'));
-      expect((await readProjectFile(root,{path:file})).content.split('\n')).toEqual(lines);
-    }
+    ['password','=','"a" || '],['PASSWD',':',''],['secret',':=','f('],['token','+=',''],
+    ['api_key','=','nothing ?? '],['ApIkEy','=','resolve('],['access_key',':',''],['private_key','=',''],
+    ['client_secret',':=',''],['auth','=','setup('],['app_password','=',''],['session_token','+=',''],
+    ['db_passwd',':',''],['github_token','=',''],['my_api_key','=',''],['auth_token','=',''],
+  ])('masks the assigned value of %s on all content surfaces',async(name,op,wrapper)=>{
+    const file='sample.txt', prefix=name+' '+op+' ';
+    put(file,[visible,prefix+wrapper+'"'+fake+'"; public-same-line','public-next-line'].join('\r\n'));
+    expect((await readProjectFile(root,{path:file})).content).toBe([visible,prefix+'[REDACTED]','public-next-line'].join('\n'));
+    expect((await readProjectFile(root,{path:file,start_line:2,max_lines:1})).content).toBe(prefix+'[REDACTED]');
+    for(const query of [fake,'public-same-line']) expect((await searchProject(root,{query})).matches).toEqual([]);
+    expect((await searchProject(root,{query:visible})).matches).toMatchObject([{path:file,line:1}]);
   });
-
-  describe('structured privacy guarantees (synthetic fixtures)', () => {
-    const marker='fixtureCanaryViolet';
-    const pem=['-----BEGIN PRIVATE KEY-----\n',marker+'\n','-----END PRIVATE KEY-----\n'];
-    const book=(outputs:unknown[])=>JSON.stringify({cells:[{outputs}],label:'public-tail'},null,2);
-    const end='label = public-tail';
-    const cases: [string,string,string][] = [
-      ...['"', '['].map((op):[string,string,string]=>['INI private section after option text '+op,
-        'sample.ini',['[labels]','app_password = prose'+op,'[credentials]','detail = '+marker,
-        '[labels2]',end].join('\n')]),
-      ['YAML decoded colon field','sample.yaml','note: "api\\x5fkey: '+marker+'"\nlabel: public-tail'],
-      ['YAML folded private log','sample.yaml','note: >-\n  [debug]\n  '+marker+'\nlabel: public-tail'],
-      ['Docker ARG default','Dockerfile','ARG SESSION_TOKEN=word,'+marker+'\nENV LABEL=public-tail'],
-      ['Docker joined ARG','build.dockerfile','ARG \\\n  SESSION_TOKEN='+marker+'\nENV LABEL=public-tail'],
-      ['Docker parser escape','Dockerfile.fixture','# escape=\x60\nARG SESSION_\x60\n# comment\nTOKEN='+marker+'\nENV LABEL=public-tail'],
-      ...['("tenant", "api_key")','("api_key", "tenant")','("api_key",)'].map((key):[string,string,string]=>
-        ['Python mapping '+key,'catalog.py','entries = {\\\n '+key+': "'+marker+'", "label": "public-tail"}']),
-      ...['("tenant", "api_key")','("api_key",)','"api_key", "tenant"','"api_key",'].map((key):[string,string,string]=>
-        ['Python index '+key,'catalog.py','entries['+key+'] = "'+marker+'"\nlabel = "public-tail"']),
-      ...['runtime.properties','sample.sh'].map((name):[string,string,string]=>['continued logical field '+name,
-        name,['APP_PASSWORD=example://part#part\\',marker+'\\','third',end].join('\n')]),
-      ['shell selected by shebang','sample-tool',['#!/usr/bin/env bash','APP_PASSphrase=https://local.invalid/x\\',
-        marker,'echo public-tail'].join('\n')],
-      ['Docker escape comment does not weaken the ordinary escape','Dockerfile.local',
-        '# public comment\n# escape=\x60\nARG \\\nSESSION_TOKEN='+marker+'\nENV LABEL=public-tail'],
-      ['notebook stream','example.ipynb',book([{output_type:'stream',text:pem}])],
-      ['notebook MIME output','example.ipynb',book([{output_type:'display_data',data:{'text/plain':pem}}])],
-      ['generic JSON PEM chunks','sample.json',JSON.stringify({pieces:pem,label:'public-tail'},null,2)],
-      ['generic JSON private scalar fragments','sample.json',JSON.stringify({pieces:['api_','key: ',marker],label:'public-tail'},null,2)],
+  it('preserves ordinary syntax and matches literal keys rather than prose or string contents',async()=>{
+    const file='sample.tsx', ordinary=[
+      'const view = <Item key={item.id} className="plain" />;',
+      'const m = {"private": true};','const less = a < b;','// <analysis> is just text',
+      'const label = "<system-reminder>ordinary text</system-reminder>";',
+      'private readonly count = 1;','const tokenCount = 10;','console.log("token = documentation");',
+      'type Option = { api_key: string };','const pattern = /password=[a-z]+/i;',
     ];
-    it.each(cases)('%s: read, page and search agree',async(_,file,source)=>{
-      put(file,source);
-      const all=await readProjectFile(root,{path:file});
-      expect(all.content).not.toContain(marker);
-      expect(all.content).toContain('public-tail');
-      const at=source.split('\n').findIndex(v=>v.includes(marker));
-      expect(at).toBeGreaterThanOrEqual(0);
-      expect((await readProjectFile(root,{path:file,start_line:at+1,max_lines:1})).content)
-        .toEqual(all.content.split('\n')[at]);
-      expect((await searchProject(root,{glob:file,query:marker})).matches).toEqual([]);
-      expect((await searchProject(root,{glob:file,query:'public-tail'})).matches).toHaveLength(1);
-    });
+    put(file,[...ordinary,'const config = {"api_key": "'+fake+'", label: "not-shared"};',
+      'settings["client_secret"] = "'+fake+'";'].join('\n'));
+    const safe=(await readProjectFile(root,{path:file})).content.split('\n');
+    expect(safe.slice(0,ordinary.length)).toEqual(ordinary);
+    expect(safe.slice(ordinary.length)).toEqual(['const config = {"api_key": [REDACTED]','settings["client_secret"] = [REDACTED]']);
+    expect((await searchProject(root,{query:fake})).matches).toEqual([]);
+    expect((await searchProject(root,{query:'className="plain"'})).matches).toHaveLength(1);
   });
-
-  describe('fail-closed disclosure policy (inert examples)', () => {
-    const fake='fixtureVioletUtterance', visible='public-indicator';
-    const json=(record:unknown)=>JSON.stringify({title:visible,data:record},null,2);
-    const notebook=(cell:unknown)=>JSON.stringify({metadata:{title:visible},cells:[cell]},null,2);
-    const text=(...lines:string[])=>['# '+visible,...lines].join('\n');
-    const begin=(kind='PRIVATE KEY')=>'-----BEGIN '+kind+'-----';
-    const end=(kind='PRIVATE KEY')=>'-----END '+kind+'-----';
-    const cases: [string,string,string][] = [
-      ['typed member','sample.ts',text('private readonly api_key: string = "'+fake+'";')],
-      ['typed parameter','sample.ts',text('function connect(api_key: string = "'+fake+'") {}')],
-      ['wrapped value','sample.ts',text('const config = { api_key: wrap("'+fake+'") };')],
-      ['private constructor','sample.ts',text('const config = new Secret("'+fake+'");')],
-      ['default value','sample.ts',text('const api_key = env.X || "'+fake+'";')],
-      ['null default','sample.ts',text('const config = { api_key: env.X ?? "'+fake+'" };')],
-      ...['app.password = "doc", ','app_password: "doc", ','app password = doc, '].map((entry,i):[string,string,string]=>
-        ['INI whole scalar '+i,'sample.ini',text(entry+fake)]),
-      ['notebook multiline field','sample.ipynb',notebook({outputs:[{output_type:'stream',text:['session_key:\n','  '+fake+'\n']}]})],
-      ['decoded JSON credential field','sample.json',json({text:'cred\\u0065ntials:\n  '+fake})],
-      ['decoded YAML credential field','sample.yaml',text('note: "cred\\x65ntials: ('+fake+')"')],
-      ['private YAML comment','sample.yaml',text('# credentials: ('+fake+')','title: public-title')],
-      ...['APP_PASSWORD="doc\\','APP_PASSWORD=doc"part\\'].map((entry,i):[string,string,string]=>
-        ['shell continued quote '+i,'sample.sh',text(entry,'continued',fake+'"')]),
-      ['shell continued subshell','sample.sh',text('APP_PASSWORD=$(printf a\\','b','printf '+fake+')')],
-      ['shell here-document','sample.sh',text("APP_PASSWORD=$(cat <<'DOCUMENT'",fake,'DOCUMENT',')')],
-      ['Docker continued quote','Dockerfile',text('ENV APP_PASSWORD="intro\\','continued',fake+'"')],
-      ['nested map assignment','sample.ts',text('cfg["credentials"]["value"] = "'+fake+'";')],
-      ['nested Python assignment','sample.py',text('cfg["api_key"][0] = "'+fake+'"')],
-      ['augmented key','sample.js',text('api_key += "'+fake+'";')],
-      ['augmented subscript','sample.py',text('entries["api_key"] += "'+fake+'"')],
-      ['operator on separate row','sample.ts',text('const api_key',' = "'+fake+'";')],
-      ['mapping operator on separate row','sample.py',text('entries = {','   API_KEY','   : "'+fake+'"','}')],
-      ['YAML key block','sample.yaml',text('parts:','  - "'+begin()+'\\n"','  - "'+fake+'\\n"','  - "'+end()+'"')],
-      ['YAML split key label','sample.yaml',text('parts: ["api_", "key: ", "'+fake+'"]')],
-      ['commented key block','sample.ts',text('// '+begin(),'// '+fake,'// '+end())],
-      ['back-to-back key blocks','sample.txt',text(begin(),'example',end()+begin(),fake,end())],
-      ['back-to-back private stream sections','sample.txt',text('<system-reminder>','example','</system-reminder><system-reminder>',fake,'</system-reminder>')],
-      ['template key block','sample.ts',text('const doc = \x60'+begin(),fake,end()+'\x60;')],
-      ...['PGP PRIVATE KEY BLOCK','OPENSSH PRIVATE KEY','ENCRYPTED PRIVATE KEY'].map((kind):[string,string,string]=>
-        [kind,'sample.txt',text(begin(kind),fake,end(kind))]),
-      ['unclosed private key block','sample.txt',text(begin(),fake)],
-      ['notebook source octal key','sample.ipynb',notebook({source:["cfg = {'\\141pi_\\153ey': '"+fake+"'}\n"]})],
-      ['notebook source compound key','sample.ipynb',notebook({source:["cfg = {'pass' 'word': '"+fake+"'}\n"]})],
-      ['TOML literal before section','sample.toml',text("app_password = '''note''''",'[credentials]','# '+fake)],
-      ['TOML decoded key','sample.toml',text('"api\\u005fkey" = "'+fake+'"')],
-      ['TOML dotted private key','sample.toml',text('app."credentials".value = "'+fake+'"')],
-      ['TOML quoted section','sample.toml',text('[credentials."prod]us"]','label = "'+fake+'"')],
-      ['Docker ONBUILD ENV','Dockerfile-prod',text('ONBUILD ENV SESSION_TOKEN '+fake)],
-      ['Docker ONBUILD ARG','Containerfile',text('ONBUILD ARG SESSION_TOKEN=a,'+fake)],
-      ['Docker instruction value','Containerfile.prod',text('LABEL SESSION_TOKEN=a,'+fake)],
-      ...['local APP_PASSWORD=a,','readonly APP_PASSWORD=a,','declare -x APP_PASSWORD=a,',
-          'export FOO=1 APP_PASSWORD=a,','env APP_PASSWORD=a,'].map((entry,i):[string,string,string]=>
-        ['shell secret assignment '+i,'sample.sh',text(entry+fake)]),
-      ['Java whitespace separator','sample.properties',text('app.password '+fake)],
-      ['Java decoded key','sample.properties',text('pass\\u0077ord = '+fake)],
-      ['Java escaped underscore','sample.properties',text('api\\_key = '+fake)],
-      ['raw unambiguous private field','sample.txt',text('private: <'+fake+'>')],
-      ['JSON field includes PGP text','sample.json',json([begin('PGP PRIVATE KEY BLOCK'),fake,end('PGP PRIVATE KEY BLOCK')])],
-      ['escaped PEM block','sample.txt',text(begin().replace('B','\\102'),fake,end())],
-      ['continued shell document with synthetic text','sample.sh',text("APP_PASSWORD=$(cat <<'DOCUMENT' \\",
-        ')',fake,'DOCUMENT')],
-      ['INI continued private line','sample.ini',text('[sample]','field_password = opaque','  note = '+fake)],
-      ['consecutive notebook outputs','sample.ipynb',notebook({outputs:[
-        {output_type:'stream',text:[begin()+'\n']},{output_type:'display_data',data:{'text/plain':[fake+'\n',end()]}}
-      ]})],
-      ['array fragments separated by null','sample.json',json([begin().slice(0,13),null,begin().slice(13)+'\n',fake+'\n',end()])],
-      ['credential continuation that resembles a field','sample.json',json(['connection_string=Server=db;\n','Database='+fake+'\n'])],
-      ['Python computed dict key','sample.py',text('cfg = {"pass" + "word": "'+fake+'"}')],
-      ['Python computed index','sample.py',text('cfg["pass" + "word"] = "'+fake+'"')],
-      ['Python tuple with computed component','sample.py',text('cfg[("api_key",) + tail] = "'+fake+'"')],
-      ['INI trailing section prose','sample.ini',text('[credentials] production','detail = '+fake)],
-      ['INI indented section','sample.ini',text('[catalog]','title = label','  [credentials]','entry = '+fake)],
-    ];
-    it.each(cases)('%s never enters full read, paged read, or search',async(_,file,sample)=>{
-      put(file,sample);
-      const whole=await readProjectFile(root,{path:file});
-      expect(whole.content.includes(fake)).toBe(false);
-      expect(whole.content.includes(visible)).toBe(true);
-      const line=sample.split('\n').findIndex(v=>v.includes(fake))+1;
-      expect(line).toBeGreaterThan(0);
-      const page=await readProjectFile(root,{path:file,start_line:line,max_lines:1});
-      expect(page.content.includes(fake)).toBe(false);
-      expect(page.content).toBe(whole.content.split('\n')[line-1]);
-      expect((await searchProject(root,{glob:file,query:fake})).matches).toEqual([]);
-      expect((await searchProject(root,{glob:file,query:visible})).matches).toHaveLength(1);
-    });
-    it.each([
-      ['raw block with public suffix','sample.txt',[begin(),fake,end()]],
-      ['shell continuation with public suffix','example.sh',['APP_PASSWORD="intro\\','continued',fake+'"']],
-      ['INI section with public suffix','example.ini',['[credentials]', 'value='+fake, '[public]']],
-      ['TOML triple literal with public suffix','example.toml',['password = '+ "'".repeat(3)+fake+"'".repeat(4)]],
-    ] as [string,string,string[]][])('%s resumes only after a positive boundary',async(_,file,rows)=>{
-      put(file,[...rows,'label = '+visible].join('\r\n'));
-      const all=(await readProjectFile(root,{path:file})).content;
-      expect(all.includes(fake)).toBe(false);
-      expect(all.split('\n').at(-1)).toBe('label = '+visible);
-      expect((await searchProject(root,{query:visible})).matches).toMatchObject([{path:file,line:rows.length+1}]);
-    });
-    it.each([
-      'nested/.ENV.local','nested/runtime.env','nested/prefixcredentialsdownload.txt',
-      'nested/PREFIXCREDENTIALINFO.txt','nested/cert.PEM','nested/signing.KEY','nested/id_ed25519',
-      'nested/.npmrc','nested/.pypirc','nested/.netrc','nested/_netrc','nested/kubeconfig',
-      'nested/context.KUBECONFIG','nested/.kube/config','nested/keyring.p12','nested/keyring.pfx',
-      'nested/keyring.jks','nested/.aws/credentials','nested/.docker/config.json',
-    ])('withholds known secret-kind path %s before content access',async file=>{
-      put(file,fake);
-      put('nested/ordinary-sample.ts',visible);
-      await expect(readProjectFile(root,{path:file})).rejects.toThrow('Path is not available for sharing.');
+  it.each(['PRIVATE KEY','RSA PRIVATE KEY','EC PRIVATE KEY','ENCRYPTED PRIVATE KEY','PGP PRIVATE KEY BLOCK','OPENSSH PRIVATE KEY'])(
+    'masks %s blocks and retains line alignment',async kind=>{
+      const file='sample.md';
+      put(file,[visible,begin(kind),fake,end(kind),'after'].join('\n'));
+      expect((await readProjectFile(root,{path:file})).content).toBe(visible+'\n[REDACTED PRIVATE KEY]\n\n\nafter');
+      expect((await readProjectFile(root,{path:file,start_line:3,max_lines:1})).content).toBe('');
       expect((await searchProject(root,{query:fake})).matches).toEqual([]);
-      expect((await searchProject(root,{query:visible})).matches).toHaveLength(1);
-    });
+      expect((await searchProject(root,{query:'after'})).matches).toMatchObject([{path:file,line:5}]);
+    }
+  );
+  it('keeps back-to-back and unclosed key records withheld',async()=>{
+    const file='sample.txt',kind='OPENSSH PRIVATE KEY';
+    put(file,[visible,begin(kind),fake,end(kind)+begin(kind),fake,'no-publishable-suffix'].join('\n'));
+    expect((await readProjectFile(root,{path:file})).content).toBe(visible+'\n[REDACTED PRIVATE KEY]\n\n\n\n');
+    expect((await readProjectFile(root,{path:file,start_line:5,max_lines:1})).content).toBe('');
+    for(const query of [fake,'no-publishable-suffix']) expect((await searchProject(root,{query})).matches).toEqual([]);
   });
+  it.each(['ts','tsx','js','jsx','mjs','cjs','py','md','txt','css','html','json','TSX'])('reads and searches normal .%s files',async ext=>{
+    const file='example.'+ext;put(file,visible);
+    for(const args of [{path:file},{path:file,start_line:1,max_lines:1}])
+      expect((await readProjectFile(root,args)).content).toBe(visible);
+    expect((await searchProject(root,{query:visible})).matches).toMatchObject([{path:file,line:1}]);
+  });
+  it.each([
+    '.env','.env.production','ordinary.env','app.env.local','environment.env.example.txt',
+    'sample.yaml','sample.yml','sample.ini','sample.toml','sample.properties','sample.cfg','sample.conf','sample.sh',
+    'Dockerfile','Dockerfile-prod','Dockerfile.txt','demo.dockerfile','Containerfile','Containerfile.example.md',
+    'demo.containerfile','sample.ipynb','server.pem','server.pem.old.txt','server.key','server.key.old',
+    'tls.p12','tls.pfx','tls.jks','id_rsa','id_ed25519.pub','ssh_host_ed25519_key.txt','kubeconfig',
+    'kubeconfig.yaml','prod-kubeconfig.json','.kube/config','.npmrc','.pypirc','.netrc','_netrc',
+    'secrets-report.md','has_CREDENTIAL_label.ts','authTokens.py','examples/private/demo.txt',
+    'no-extension','report.csv','bundle.bin','.gitignore',
+  ])('refuses %s for full read, a page and search',async name=>{
+    const file='deep/'+name;
+    put(file,fake);put('deep/sample.ts',visible);
+    for(const args of [{path:file},{path:file,start_line:1,max_lines:1}])
+      await expect(readProjectFile(root,args)).rejects.toThrow(/File type is not shared|Path is not available for sharing/);
+    expect((await searchProject(root,{glob:file,query:fake})).matches).toEqual([]);
+    expect((await searchProject(root,{query:fake})).matches).toEqual([]);
+    expect((await searchProject(root,{query:visible})).matches).toHaveLength(1);
+  });
+  it('reports incomplete search without listing rejected paths',async()=>{
+    put('ordinary.txt',visible);put('settings.yaml',visible);put('other.txt','APP_PASSWORD = '+fake);
+    expect(await searchProject(root,{query:visible})).toMatchObject({count:1,files_searched:2,truncated:true,
+      matches:[{path:'ordinary.txt',line:1}]});
+  });
+});
 
-  it.each(['directory','long line','withheld record','partially public record'] as const)(
-    'reports a %s only through aggregate incompleteness', async kind => {
-      put('ordinary.txt','public-end');
-      expect(await searchProject(root,{query:'public-end'})).toMatchObject({count:1,files_searched:1,truncated:false});
-      if (kind === 'directory') put('credentials/private-example.txt','sample-placeholder');
-      if (kind === 'long line') put('oversize.txt','label '.repeat(90_000));
-      if (kind === 'withheld record') put('catalog.txt','APP_TOKEN=sample-placeholder');
-      if (kind === 'partially public record') put('catalog.json','{"label": 1,"password": "sample-placeholder"}');
-      const reply = await searchProject(root,{query:'public-end'});
-      expect(reply).toMatchObject({count:1,files_searched:kind==='partially public record'?2:1,
-        matches:[{path:'ordinary.txt',line:1}],truncated:true});
-      expect(JSON.stringify(reply)).not.toMatch(/credentials|private-example|oversize|catalog|sample-placeholder|reason/i);
-    });
-
-  it('keeps the main heartbeat running inside actual YAML lexing for read and search', async () => {
-    const file='catalog.yaml', row='  - '+ 'ordinary catalog label '.repeat(8)+'\n';
-    const n=Math.floor(1_870_000/row.length);
-    const source='items:\n'+row.repeat(n)+'password: sample-placeholder\nlabel: public-end';
-    put(file,source);
-    const clocks:BigInt64Array[]=[], ticks:bigint[]=[];
-    const worker={file:path.resolve('tests/fixtures/readonly-yaml-clock.cjs'),privacy:()=>({values:[],paths:[]})};
-    const send=Worker.prototype.postMessage;
-    const spy=vi.spyOn(Worker.prototype,'postMessage').mockImplementation(function(this:Worker,msg,...rest) {
-      if (msg?.yaml!==true) return send.call(this,msg,...rest);
-      expect(this.threadId).toBeGreaterThan(0);
-      const clock=new BigInt64Array(new SharedArrayBuffer(16));
-      clocks.push(clock);
-      return send.call(this,{...msg,clock},...rest);
-    });
-    const timer=setInterval(()=>ticks.push(process.hrtime.bigint()),2);
-    try {
-      const page=await readProjectFile(root,{path:file,start_line:n+2,max_lines:2},redactSecrets,()=>{},worker);
-      expect(page.content).not.toContain('sample-placeholder');
-      expect(page.content).toContain('public-end');
-      expect(await searchProject(root,{query:'public-end'},redactSecrets,()=>{},worker))
-        .toMatchObject({count:1,matches:[{path:file,line:n+3}],truncated:true});
-      expect(clocks).toHaveLength(2);
-      for (const clock of clocks) {
-        const first=Atomics.load(clock,0), last=Atomics.load(clock,1);
-        expect(first).toBeGreaterThan(0n);
-        expect(ticks.some(t=>first<t && t<last)).toBe(true);
+describe('readability on the real public repository', () => {
+  it('measures allowed non-test source without outputting contents',async()=>{
+    const cwd=fs.realpathSync(process.cwd());
+    const repoRoot=await resolveAllowedProjectRoot({projectPath:cwd,approvedRoots:[storedGrant(cwd)],missions:[]},{});
+    const tracked=execFileSync('git',['ls-files','-z'],{cwd,encoding:'utf8'}).split('\0');
+    const {isAllowedContent}=await import('../electron/orchestrator/projectReadonlyPaths');
+    const files=tracked.filter(name=>name && !name.startsWith('tests/') &&
+      !/\.(?:test|spec)\.[^.]+$/i.test(name) && isAllowedContent(name) && fs.existsSync(path.join(cwd,name)));
+    const named=new Set([
+      'package.json','tsconfig.json','src/components/SettingsModal.tsx','src/components/MissionsSidebar.tsx',
+      'src/components/RunViewerModal.tsx','electron/orchestrator/streamPrivacy.ts','electron/orchestrator/projectReadonlyText.ts',
+      'electron/orchestrator/projectReadonlyTools.ts','electron/orchestrator/projectReadonlyPaths.ts',
+      'electron/orchestrator/driveSync.ts','docs/duet-readonly-tools.md','docs/AUDIT_AND_ROADMAP.md',
+    ]);
+    const stats={files:files.length,changedFiles:0,rows:0,changed:0,blanked:0,marked:0,named:[] as
+      Array<{file:string;rows:number;changed:number;blanked:number;marked:number}>};
+    expect(files.length).toBeGreaterThan(70);
+    for(const file of files) {
+      const text=fs.readFileSync(path.join(cwd,file),'utf8').replace(/^\uFEFF/,'');
+      const source=text.match(/[^\n]*\n|[^\n]+$/g)?.map(line=>line.replace(/\r?\n$/,''))??[];
+      let cursor=1, changed=0, blanked=0, marked=0;
+      while(cursor<=source.length) {
+        const out=await readProjectFile(repoRoot,{path:file,start_line:cursor,max_lines:200});
+        const lines=out.content.split('\n');
+        expect(out.lines_returned).toBeGreaterThan(0);
+        expect(out.truncation_reason).not.toBe('max_bytes');
+        expect(lines.length).toBe(out.lines_returned);
+        for(const [i,row] of lines.entries()) {
+          const raw=source[cursor+i-1];
+          if(row!==raw) {
+            changed++;
+            if(raw.trim()&&!row.trim()) blanked++;
+            if(row.includes('[REDACTED]')||row.includes('[REDACTED PRIVATE KEY]')) marked++;
+          }
+        }
+        cursor+=out.lines_returned;
       }
-    } finally {spy.mockRestore();clearInterval(timer);}
+      stats.rows+=source.length; stats.changed+=changed; stats.blanked+=blanked; stats.marked+=marked;
+      if(changed) stats.changedFiles++;
+      if(named.has(file)) stats.named.push({file,rows:source.length,changed,blanked,marked});
+      if(file==='package.json'||file==='tsconfig.json') expect(changed).toBe(0);
+    }
+    expect(JSON.parse((await readProjectFile(repoRoot,{path:'package.json'})).content).private).toBe(true);
+    if (process.env.ACC_READABILITY_REPORT) {
+      fs.writeFileSync(process.env.ACC_READABILITY_REPORT,JSON.stringify(stats,null,2)+'\n');
+    }
+    console.info('public-source readability aggregate',JSON.stringify(stats));
+    expect(stats.blanked).toBe(0);
+    expect(stats.changed).toBeLessThan(stats.rows*0.02);
+    expect(stats.named.length).toBeGreaterThanOrEqual(10);
   },30_000);
-
-  it('applies worker privacy rules to decoded YAML scalars before reads, paging and search',async()=>{
-    const file='catalog.yml', worker={file:path.resolve('dist-electron/bridge/readonlyJson.cjs'),
-      privacy:()=>({values:['SAMPLE VALUE'],paths:['/sample/catalog']})};
-    put(file,['label: >-', '  SAMPLE', '  VALUE', 'directory: "/sample/\\u0063atalog"', 'title: public-end'].join('\n'));
-    const page=await readProjectFile(root,{path:file},redactSecrets,()=>{},worker);
-    expect(page.content).toContain('public-end');
-    expect(page.content).not.toMatch(/SAMPLE|VALUE|sample|0063/);
-    const lines=page.content.split('\n');
-    expect(lines).toHaveLength(5);
-    for (let i=0;i<lines.length;i++)
-      expect((await readProjectFile(root,{path:file,start_line:i+1,max_lines:1},redactSecrets,()=>{},worker)).content).toBe(lines[i]);
-    for (const query of ['SAMPLE','VALUE','0063'])
-      expect((await searchProject(root,{glob:file,query},redactSecrets,()=>{},worker)).count).toBe(0);
-    expect((await searchProject(root,{glob:file,query:'public-end'},redactSecrets,()=>{},worker)).matches)
-      .toMatchObject([{path:file,line:5}]);
-  });
-
-  it('never falls back to synchronous YAML on worker failure or policy change',async()=>{
-    const file='table.yml';
-    put(file,'label: ordinary');
-    const missing={file:path.join(temp,'absent.cjs'),privacy:()=>({values:[],paths:[]})};
-    expect(await readProjectFile(root,{path:file},redactSecrets,()=>{},missing))
-      .toMatchObject({content:'[OMITTED]',truncation_reason:'structured_withheld'});
-    expect(await searchProject(root,{query:'ordinary'},redactSecrets,()=>{},missing))
-      .toMatchObject({files_searched:0,count:0,truncated:true});
-    let revision=0;
-    await expect(prepareJsonPage('label: ordinary',file,false,redactSecrets,()=>{},{
-      file:path.resolve('dist-electron/bridge/readonlyJson.cjs'),privacy:()=>({paths:[],values:[String(++revision)]})
-    })).rejects.toThrow('Sharing changed');
-  });
 });

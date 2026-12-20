@@ -142,7 +142,6 @@ export class OrchestratorEngine {
   private readonly runLogger: RunLogger;
   private readonly projectChecks = new ProjectCheckRunner();
   private readonly readonlyAuditDir: string;
-  private readonly jsonWorkerFile: string;
   private activeFileReads = 0;
   private readonly pendingProjectReads = new Set<Promise<unknown>>();
   private readonlyPolicyVersion = 0;
@@ -166,7 +165,6 @@ export class OrchestratorEngine {
       if (!this.isShutdown) this.emitSnapshot();
     });
     this.runLogger.configure(this.store.getSettings().driveSync);
-    this.jsonWorkerFile = path.join(bridgeResourcesDir ?? path.join(appRootDir, 'dist-electron', 'bridge'), 'readonlyJson.cjs');
     const preferredMcp = bridgeResourcesDir
       ? path.join(bridgeResourcesDir, 'mcpServer.mjs')
       : path.join(appRootDir, 'dist-electron', 'bridge', 'mcpServer.mjs');
@@ -739,19 +737,27 @@ export class OrchestratorEngine {
         else if (this.activeFileReads >= 2)
           result = { ok: false, busy: true, error: 'File check capacity reached.' };
         else {
-          const jsonWorker = {
-            file: this.jsonWorkerFile,
-            privacy: () => ({ values: [this.bridge.token, ...this.dotsBridge.readonlyRedactionValues()],
-              paths: [...new Set([os.homedir(), ...privateRoots, ...context().privateTrees, root!.dir])] }),
+          // Refuse content prepared before a sharing policy rotation.
+          const privacy = () => JSON.stringify([
+            this.bridge.token, this.dotsBridge.readonlyRedactionValues(), context().privateTrees,
+          ]);
+          const policyAtStart=privacy();
+          const fileGuard=()=> {
+            guard();
+            if (privacy()!==policyAtStart) throw new Error('Sharing changed.');
           };
+          const cleanContent=withPrivatePaths(
+            value=>this.dotsBridge.redactOpaqueForSharing(value.split(this.bridge.token).join('[REDACTED]')),
+            [os.homedir(), ...privateRoots, root.dir],
+          );
           this.activeFileReads++;
           try {
             result =
               name === 'read_project_file'
-                ? await readProjectFile(root, args, clean, guard, jsonWorker)
+                ? await readProjectFile(root, args, clean, fileGuard, cleanContent)
                 : name === 'list_project_files'
                   ? await listProjectFiles(root, args, clean, guard)
-                  : await searchProject(root, args, clean, guard, jsonWorker);
+                  : await searchProject(root, args, clean, fileGuard, cleanContent);
           } finally {
             this.activeFileReads--;
           }

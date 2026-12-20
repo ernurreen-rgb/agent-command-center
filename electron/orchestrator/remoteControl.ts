@@ -63,7 +63,7 @@ function readonlyDefs() {
   return [
     def(
       'read_project_file',
-      'Read redacted UTF-8 lines from an explicitly shared local project (Duet credential required).',
+      'Read allowed code and documentation as masked UTF-8 lines from an explicitly shared local project (Duet credential required).',
       { path: p, start_line: max(1, Number.MAX_SAFE_INTEGER), max_lines: max(2000, 2000) },
       ['path']
     ),
@@ -74,7 +74,7 @@ function readonlyDefs() {
     ),
     def(
       'search_project',
-      'Find literal text in redacted files. Regex is disabled.',
+      'Find literal text in allowed code and documentation after masking. Regex is disabled.',
       {
         query: { type: 'string', minLength: 1, maxLength: 500 },
         path: p,

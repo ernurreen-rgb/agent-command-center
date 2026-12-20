@@ -1,4 +1,4 @@
-import { prepareJsonPage, type JsonWorkerOptions } from './readonlyJsonDispatch';
+import { projectContent } from './projectFileContent';
 import path from 'node:path';
 import { redactSecrets } from './driveSync';
 import {
@@ -7,14 +7,14 @@ import {
   readPinnedDir,
   reject,
   skipped,
-  isBinaryName,
+  isAllowedContent,
   validateRelative,
   PublicError,
   type FileId,
   type ProjectRoot,
   type RootRef,
 } from './projectReadonlyPaths';
-import { clipBytes, publicText, rawLines, redactedLines, type Clean } from './projectReadonlyText';
+import { clipBytes, publicText, rawLines, type Clean } from './projectReadonlyText';
 import { isUnlinkedRegular } from './localAudit';
 export { clipBytes, publicText, type Clean } from './projectReadonlyText';
 export { resolveAllowedProjectRoot, isSensitivePath } from './projectReadonlyPaths';
@@ -63,11 +63,12 @@ function booleanArg(v: unknown) {
   return v === true;
 }
 const noop = () => {};
+const identity:Clean=s=>s;
 const unavailable = 'Path is not available for sharing.';
 export class FileUnavailable extends PublicError {
   readonly localReason: string;
-  constructor(cause: unknown) {
-    super(unavailable);
+  constructor(cause: unknown, message = unavailable) {
+    super(message);
     const code = (cause as NodeJS.ErrnoException | null)?.code;
     this.localReason = cause instanceof PublicError ? cause.message :
       typeof code === 'string' && /^E[A-Z0-9]{1,20}$/.test(code) ? code : 'Read failed.';
@@ -119,34 +120,31 @@ async function readBounded(p: string, id: FileId, cap: number, whole = false, gu
     await file.close();
   }
 }
-export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clean = redactSecrets, guard = noop, jsonWorker?: JsonWorkerOptions) {
+export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clean = redactSecrets, guard = noop, cleanContent: Clean = identity) {
   const start = numberArg(args.start_line, 1, Number.MAX_SAFE_INTEGER), max = numberArg(args.max_lines, 2000, 2000);
-  // Validation, lookup, file type, encoding and races must be indistinguishable to the caller.
+  // Lexical refusals do not reveal file existence. Lookup, encoding and races
+  // remain indistinguishable for every admitted name.
   const { rel, text, size, partial } = await (async () => {
     try {
       guard();
       const rel = validateRelative(args.path, false);
-      if (isBinaryName(rel)) reject('Binary files are not shared.');
+      if (!isAllowedContent(rel)) {
+        const message='File type is not shared. Only approved code and documentation types are readable.';
+        throw new FileUnavailable(new PublicError(message),message);
+      }
       if (!publicName(rel, clean)) reject(unavailable);
       const target = await checkedTarget(root, rel);
       guard();
       return { rel, ...(await readBounded(target.path, target.id, FILE_LIMITS.read, false, guard)) };
-    } catch (e) { throw new FileUnavailable(e); }
+    } catch (e) { throw e instanceof FileUnavailable ? e : new FileUnavailable(e); }
   })();
   guard();
   const out: string[] = [];
   let n = 0,
     bytes = 0,
-    reason: 'max_lines' | 'max_bytes' | 'scan_limit' | 'invalid_json' | 'structured_withheld' | undefined;
-  const view = await prepareJsonPage(text, rel, partial, clean, guard, jsonWorker);
-  for (const line of redactedLines(text, clean, rel, partial, view.mask, view.blocks)) {
-    if ((view.cooperative || text.length >= 64 * KiB) && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); guard(); }
-    if (line.withheldReason) {
-      reason = line.withheldReason;
-      if (++n < start) continue;
-      if (line.text) out.push(line.text);
-      break;
-    }
+    reason: 'max_lines' | 'max_bytes' | 'scan_limit' | undefined;
+  for (const line of projectContent(text,rel,cleanContent)) {
+    if (text.length >= 64 * KiB && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); guard(); }
     if (++n < start) continue;
     if (out.length === max) {
       reason = 'max_lines';
@@ -168,7 +166,7 @@ export async function readProjectFile(root: ProjectRoot, args: Args, clean: Clea
     out.push(safe);
     bytes += sep + Buffer.byteLength(safe);
   }
-  view.check();
+  guard();
   if (!reason && partial) reason = 'scan_limit';
   return {
     ok: true as const,
@@ -333,7 +331,7 @@ export async function listProjectFiles(root: ProjectRoot, a: Args, clean: Clean 
     truncated: state.truncated,
   };
 }
-export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = redactSecrets, guard = noop, jsonWorker?: JsonWorkerOptions) {
+export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = redactSecrets, guard = noop, cleanContent: Clean = identity) {
   const { base, match, state, relative } = scanArgs(a, clean, true),
     max = numberArg(a.max_results, 100, 200);
   if (typeof a.query !== 'string' || !a.query.trim() || a.query.length > 500 || /[\r\n\0]/.test(a.query))
@@ -343,14 +341,13 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
     query = a.query,
     needle = cs ? query : query.toLowerCase();
   const matches: { path: string; line: number; text: string }[] = [];
-  let verifyLarge: (() => void) | undefined;
   let scanned = 0,
     searched = 0,
     bytes = 0,
     output = 2;
   outer: for await (const r of walk(root, base, state, clean, guard)) {
     if (!match(relative(r))) continue;
-    if (isBinaryName(r)) { state.truncated = true; continue; }
+    if (!isAllowedContent(r)) { state.truncated = true; continue; }
     if (++scanned > FILE_LIMITS.searchFiles) {
       state.truncated = true;
       break;
@@ -371,27 +368,16 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
       continue;
     }
     let n = 0;
-    verifyLarge?.();
-    const view = await prepareJsonPage(text, r, false, clean, guard, jsonWorker);
-    if (view.mask && !verifyLarge) verifyLarge = view.check;
-    // A refused/failed worker is an unsearched file, not a verified absence of matches.
-    // Only report the aggregate flag; neither the filename nor the cause is public.
-    if (view.mask && 'reason' in view.mask) {
-      state.truncated = true;
-      continue;
-    }
     // The public boolean is aggregate only; never return skipped names, reasons or counts.
     // Compare aligned physical records as well as flags: a classified record may retain
     // a searchable public neighbour while part of its original content was withheld.
     const original = rawLines(text);
     let counted = false;
     if (!text.length) { searched++; counted = true; }
-    for (const line of redactedLines(text, clean, r, false, view.mask, view.blocks)) {
-      // Whole-document classifiers signal refusal before emitting any public lines.
-      if (line.withheldReason) { if (counted) searched--; state.truncated = true; break; }
+    for (const line of projectContent(text,r,cleanContent)) {
       const raw = original.next();
       if (!line.searchable || raw.done || line.text !== raw.value) state.truncated = true;
-      if ((view.cooperative || text.length >= 64 * KiB) && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); view.check(); }
+      if (text.length >= 64 * KiB && n && (n & 255) === 0) { await new Promise<void>(r => setImmediate(r)); guard(); }
       n++;
       if ((n & 255) === 0 && Date.now() > state.end) {
         state.truncated = true;
@@ -413,7 +399,7 @@ export async function searchProject(root: ProjectRoot, a: Args, clean: Clean = r
       matches.push(item);
     }
   }
-  verifyLarge?.();
+  guard();
   return {
     ok: true as const,
     project_path: root.label,
