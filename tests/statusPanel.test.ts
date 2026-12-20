@@ -29,22 +29,6 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acc-panel-'));
     vi.stubEnv('HOME', dir);
     vi.stubEnv('USERPROFILE', dir);
-    fs.writeFileSync(
-      path.join(dir, 'dots-bridge-state.json'),
-      JSON.stringify({
-        clients: [],
-        subscriptions: [],
-        tokens: [
-          {
-            agent: 'dots',
-            accessToken: access,
-            refreshToken: 'refresh-fixture',
-            expiresAt: Date.now() + 60000,
-          },
-          { agent: 'dots', accessToken: expired, refreshToken: 'old-fixture', expiresAt: Date.now() - 60000 },
-        ],
-      })
-    );
     e = new OrchestratorEngine(dir, process.cwd(), {
       onNotify() {},
       onStreamEvent() {},
@@ -104,6 +88,13 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
     const other = e.createMission({ title: 'Older mission' });
     other.updatedAt = '2000-01-01T00:00:00.000Z';
     base = 'http://127.0.0.1:' + (await b.startServer(0));
+    const fixture = b as unknown as {state:{tokens: Array<{agent: string; role: string; resource: string;
+      accessToken: string; refreshToken: string; expiresAt: number}>}};
+    const boundGrant = { agent: 'dots', role: 'general', resource: base + '/mcp' };
+    fixture.state.tokens.push(
+      { ...boundGrant, accessToken: access, refreshToken: 'refresh-fixture', expiresAt: Date.now() + 60000 },
+      { ...boundGrant, accessToken: expired, refreshToken: 'old-fixture', expiresAt: Date.now() - 60000 },
+    );
     key = e.generateDuetApiKey().apiKey;
   });
   afterEach(async () => {

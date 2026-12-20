@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createMissionWorktree,
   getWorktreeDiff,
@@ -16,10 +16,14 @@ function git(cwd: string, args: string[]): string {
 
 describe('Git worktree safe merge and conflict rollback', () => {
   let repoDir: string;
+  let home: string;
   let createdWorktreePath: string | undefined;
   let createdBranch: string | undefined;
 
   beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'acc-wt-home-'));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
     repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acc-git-test-'));
     git(repoDir, ['init', '-b', 'main']);
     git(repoDir, ['config', 'user.email', 'test@acc.local']);
@@ -36,6 +40,32 @@ describe('Git worktree safe merge and conflict rollback', () => {
       createdBranch = undefined;
     }
     fs.rmSync(repoDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    fs.rmSync(home, {recursive:true, force:true});
+  });
+
+  it('never adopts an existing branch, even when no worktree occupies it', async () => {
+    git(repoDir, ['branch', 'cc/mission-mprior']);
+    await expect(createMissionWorktree(repoDir, 'm_prior')).rejects.toThrow();
+    expect(git(repoDir, ['branch', '--list', 'cc/mission-mprior'])).toContain('cc/mission-mprior');
+    expect(git(repoDir, ['worktree', 'list', '--porcelain']).match(/^worktree /gm)).toHaveLength(1);
+  });
+
+  it('does not adopt an existing directory or erase its contents at cleanup', async () => {
+    const old = path.join(home,'.agent-command-center','worktrees',path.basename(repoDir),'mission-mlegacy');
+    fs.mkdirSync(old,{recursive:true});fs.writeFileSync(path.join(old,'draft'),'keep');
+    await expect(createMissionWorktree(repoDir,'m_legacy')).rejects.toThrow();
+    expect((await removeMissionWorktree(repoDir,old,'cc/mission-mlegacy')).ok).toBe(false);
+    expect(fs.readFileSync(path.join(old,'draft'),'utf8')).toBe('keep');
+  });
+
+  it('retains ignored owner files on non-forced cleanup', async () => {
+    const wt=await createMissionWorktree(repoDir,'m_ignored');
+    fs.appendFileSync(path.join(repoDir,'.git','info','exclude'),'\nprivate-local\n');
+    fs.writeFileSync(path.join(wt.worktreePath,'private-local'),'keep');
+    expect(git(wt.worktreePath,['check-ignore','private-local'])).toBe('private-local');
+    expect((await removeMissionWorktree(repoDir,wt.worktreePath,wt.branch)).ok).toBe(false);
+    expect(fs.readFileSync(path.join(wt.worktreePath,'private-local'),'utf8')).toBe('keep');
   });
 
   it('excludes later main commits from both an untouched and a changed mission', async () => {

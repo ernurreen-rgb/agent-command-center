@@ -17,6 +17,7 @@ import { statusPage, loginPage, type PanelData } from './statusPanel';
 import { prStatusTool } from './prStatus';
 import { reportPreview, STATE_EVENTS, shortPublic } from './missionNotice';
 import crypto from 'node:crypto';
+import { WORKER_SCOPE, WORKER_TOOLS } from './standalone';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -33,12 +34,36 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+// Only a configured public authority or the exact bound loopback listener is valid.
+// Forwarding headers do not establish a bridge's OAuth issuer or resource.
+export function bridgeRequestBase(host: string | undefined, port: number, publicBase: string): string | undefined {
+  const authority = host?.toLowerCase();
+  if (!authority || port <= 0) return;
+  const localPort = port === 80 ? '' : ':' + port;
+  const loopback = ['127.0.0.1', 'localhost'].find(name =>
+    authority === name + ':' + port || (port === 80 && authority === name));
+  if (publicBase) {
+    try {
+      const publicUrl = new URL(publicBase);
+      if (!['https:', 'http:'].includes(publicUrl.protocol)) return;
+      const defaultPort = publicUrl.protocol === 'https:' ? ':443' : ':80';
+      if (loopback || authority === publicUrl.host ||
+          (!publicUrl.port && authority === publicUrl.hostname + defaultPort)) return publicBase;
+    } catch { return; }
+  } else if (loopback) {
+    return 'http://' + loopback + localPort;
+  }
+}
+
+type BridgeResource = '/mcp' | '/mcp/duet' | '/mcp/worker';
+
 export type CloudBridgeAgent = 'dots' | 'duet';
 
 interface RegisteredClient {
   clientId: string;
   clientSecret?: string;
   clientName: string;
+  role?: 'worker' | 'general';
   redirectUris: string[];
   agent?: CloudBridgeAgent | 'any';
   createdAt: string;
@@ -51,12 +76,15 @@ interface AuthCodeRecord {
   codeChallenge?: string;
   codeChallengeMethod?: string;
   scope: string;
-  resource?: string;
-  agent?: CloudBridgeAgent | 'any';
+  resource: string;
+  role: 'worker' | 'general';
+  agent: CloudBridgeAgent;
   expiresAt: number;
 }
 
 interface StoredToken {
+  resource?: string;
+  role?: 'worker' | 'general';
   accessToken: string;
   refreshToken: string;
   clientId: string;
@@ -69,6 +97,12 @@ interface StoredToken {
 interface StoredSubscription {
   id: string;
   agent?: CloudBridgeAgent;
+  /** Was this subscription registered with a credential dedicated to its endpoint? */
+  scoped?: boolean;
+  /** Opaque exact access grant, not the bearer. Worker hints never contain task content. */
+  worker?: string;
+  owner?: string;
+  binding?: string; // Exact live access grant that registered this ordinary callback.
   eventName: string;
   channel: string;
   url: string;
@@ -78,6 +112,7 @@ interface StoredSubscription {
 }
 
 interface PersistedDotsState {
+  bridgeAddress?: string;
   clients: RegisteredClient[];
   tokens: StoredToken[];
   subscriptions: StoredSubscription[];
@@ -97,11 +132,15 @@ export interface DotsTaskRecord {
   workspacePath: string;
   createdAt: string;
   status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'aborted';
+  workerOnly?: boolean;
   progressLines: string[];
   response?: string;
 }
 
 export interface DotsBridgeCallbacks {
+  onWorkerTool?: (worker: string, name: string, args: Record<string, unknown>) => unknown;
+  workerUsed?: (worker: string) => boolean;
+  standaloneBusy?: () => boolean;
   onGetStatusPanel?: () => PanelData | Promise<PanelData>;
   onWakeAttempt?: (safeLine: string) => void;
   onStatusChanged: () => void;
@@ -109,6 +148,7 @@ export interface DotsBridgeCallbacks {
   onGetPrStatus?: (args: Record<string, unknown>) => Promise<unknown>;
   onGetProjectDiff: () => Promise<unknown>;
   onDelegateLocal: (payload: {
+    current?: () => boolean;
     sourceAgent?: CloudBridgeAgent;
     targetAgent: AgentId;
     taskTitle: string;
@@ -125,8 +165,10 @@ export interface DotsBridgeCallbacks {
   }) => Promise<{ ok: boolean; reportId: string }>;
   /** Mission/approval/memory control tools for cloud agents (see remoteControl.ts). */
   onCloudControl?: (payload: {
+    current?: () => boolean;
     sourceAgent: CloudBridgeAgent;
     duetCredential: boolean;
+    owner?: string;
     name: string;
     args: Record<string, unknown>;
   }) => Promise<unknown>;
@@ -141,6 +183,7 @@ export interface DotsBridgeCallbacks {
     redirectUri: string;
     scope: string;
     targetAgent?: CloudBridgeAgent | 'any';
+    resource?: string;
   }) => Promise<boolean>;
 }
 
@@ -254,7 +297,7 @@ function inferCloudAgentFromMetadata(opts: {
 }): CloudBridgeAgent | 'any' {
   const res = (opts.resource || '').toLowerCase();
   if (res.includes('/mcp/duet')) return 'duet';
-  if (/\/mcp\/?$/.test(res)) return 'dots';
+  if (/\/mcp(?:\/worker)?\/?$/.test(res)) return 'dots';
 
   const uris = [...(opts.redirectUris ?? []), ...(opts.redirectUri ? [opts.redirectUri] : [])];
   for (const raw of uris) {
@@ -379,6 +422,30 @@ function normalizeNgrokDomain(raw: string | undefined): string {
     return new URL(withProto).hostname.toLowerCase();
   } catch {
     return s.replace(/^https?:\/\//i, '').split('/')[0].trim().toLowerCase();
+  }
+}
+
+// Only adopt an HTTPS origin on this listener. Local status can list unrelated tunnels.
+function matchingNgrokUrl(payload: unknown, port: number, domain: string, expected?: string): string | undefined {
+  const entries = (payload as {tunnels?: unknown} | null)?.tunnels;
+  if (port <= 0 || !Array.isArray(entries)) return;
+  for (const entry of entries) {
+    const raw = entry?.public_url;
+    const target = entry?.config?.addr;
+    if (typeof raw !== 'string' || raw !== raw.trim() || typeof target !== 'string') continue;
+    const listener = target.replace(/^http:\/\//i, '').replace(/\/$/, '').toLowerCase();
+    if (listener !== '127.0.0.1:' + port && listener !== 'localhost:' + port) continue;
+    // Check the raw shape before URL parsing can discard empty query, userinfo
+    // or a normalized path. Reject authority aliases except the default port.
+    const authority = /^https:\/\/([^/?#@\\\s]+)\/?$/i.exec(raw)?.[1]?.toLowerCase();
+    if (!authority) continue;
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash ||
+          url.pathname !== '/' || (authority !== url.host && authority !== url.host + ':443') ||
+          (domain && url.hostname.toLowerCase() !== domain) || (expected && url.origin !== expected)) continue;
+      return url.origin;
+    } catch { /* invalid tunnel entry */ }
   }
 }
 
@@ -517,14 +584,16 @@ export function getMcpToolsForAgent(agent: CloudBridgeAgent) {
     },
     {
       name: 'delegate_to_local_agent',
-      description:
-        'Delegate a local repository coding, review, or testing task directly to a local AI harness running on the user desktop (claude, codex, or antigravity) via Agent Command Center.',
+      description: agent === 'duet'
+        ? 'Delegate to a local ACC agent, or use dots to enqueue a standalone cloud worker. For dots, returns mission_id immediately; follow get_mission_feed. Model selection is not supported.'
+        : 'Delegate a local repository coding, review, or testing task directly to a local AI harness running on the user desktop (claude, codex, or antigravity) via Agent Command Center.',
       inputSchema: {
         type: 'object',
         properties: {
-          target_agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
+          target_agent: { type: 'string', enum: agent === 'duet' ? ['claude', 'codex', 'antigravity', 'dots'] : ['claude', 'codex', 'antigravity'] },
+          ...(agent === 'duet' ? {request_id:{type:'string', description:'For a Dots task, reuse this ID on retries.'}} : {}),
           task_title: { type: 'string', description: 'Short 3-8 word task title' },
-          prompt: { type: 'string', description: 'Detailed instructions for the local agent' },
+          prompt: { type: 'string', description: 'Detailed instructions for the selected agent' },
         },
         required: ['target_agent', 'task_title', 'prompt'],
       },
@@ -633,7 +702,10 @@ export class DotsBridgeServer {
   private state: PersistedDotsState;
   private authCodes = new Map<string, AuthCodeRecord>();
   private server: http.Server | null = null;
+  private serverStarting?: Promise<number>;
   private runningPort = 0;
+  private addressEpoch = 0;
+  private tunnelConfigEpoch = 0;
   private settings: DotsBridgeSettings;
 
   private tunnelProc: ChildProcess | null = null;
@@ -643,14 +715,17 @@ export class DotsBridgeServer {
   private lastActivityAt?: string;
   private duetLastActivityAt?: string;
   private manualTunnelStop = false;
+  private tunnelRequested = false;
   private isShuttingDown = false;
-  private tunnelStarting = false;
+  private tunnelStart?: {epoch: number};
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
+  private static readonly reconnectDelays = [5_000, 10_000, 20_000, 30_000] as const;
+  private static readonly manualRetryLimit = 3;
   private lastPreferredProvider?: 'ngrok' | 'cloudflared' | 'ssh';
 
   /** Only one desktop consent dialog at a time; short cooldown after a denial/timeout. */
-  private consentPending = false;
+  private consentPending?: { agent: CloudBridgeAgent; clientId: string; cancelled: boolean };
   private readonly panelSessions = new PanelSessions();
   private readonly wakeAbort = new AbortController();
   private readonly wakeInFlight = new Set<string>();
@@ -760,6 +835,7 @@ export class DotsBridgeServer {
       const raw = fs.readFileSync(this.statePath, 'utf8').replace(/^\uFEFF/, '');
       const parsed = JSON.parse(raw) as Partial<PersistedDotsState>;
       return {
+        bridgeAddress: typeof parsed.bridgeAddress === 'string' ? parsed.bridgeAddress : undefined,
         clients: Array.isArray(parsed.clients) ? parsed.clients : [],
         tokens: Array.isArray(parsed.tokens) ? parsed.tokens : [],
         subscriptions: Array.isArray(parsed.subscriptions) ? parsed.subscriptions : [],
@@ -772,80 +848,131 @@ export class DotsBridgeServer {
 
   private saveState(): void {
     try {
-      fs.writeFileSync(this.statePath, JSON.stringify(this.state, null, 2), 'utf8');
+      const tmp = this.statePath + '.' + crypto.randomUUID() + '.tmp';
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), {mode:0o600,flag:'wx',flush:true});
+        fs.renameSync(tmp, this.statePath);
+      } finally { fs.rmSync(tmp, {force:true}); }
     } catch {
-      // ignore
+      throw new Error('Cannot persist bridge authorization state.');
     }
   }
 
   async applySettings(next: DotsBridgeSettings): Promise<void> {
     const portChanged = next.port !== this.settings.port;
     const wasEnabled = this.settings.enabled;
+    const wasAutoStart = Boolean(this.settings.autoStartTunnel);
+    const wasWaiting = this.waitingForStaticTunnel();
+    const routeChanged = next.publicUrl?.trim() !== this.settings.publicUrl?.trim() ||
+      normalizeNgrokDomain(next.ngrokDomain) !== normalizeNgrokDomain(this.settings.ngrokDomain);
+    const restartOnNewPort = portChanged && next.enabled && !next.publicUrl?.trim() &&
+      !this.manualTunnelStop && Boolean(this.tunnelUrl || this.tunnelProc || this.startingTunnel() ||
+        this.reconnectTimer || (wasAutoStart && this.tunnelRequested));
+    const preferred = routeChanged ? undefined : this.lastPreferredProvider;
     this.settings = { ...next };
+    if (wasWaiting !== this.waitingForStaticTunnel()) this.clearTransientGrants();
 
-    if (!this.settings.enabled) {
-      this.stopTunnel();
+    if (routeChanged || portChanged || !next.enabled) {
+      this.tunnelConfigEpoch++;
+      this.tunnelRequested = false;
+      this.reconnectAttempts = 0;
+      this.lastPreferredProvider = undefined;
+      this.clearReconnectTimer();
+    } else if (wasAutoStart && !next.autoStartTunnel) {
+      // A compatible launch may finish, but do not continue the old retry chain.
+      this.tunnelRequested = false;
+      this.reconnectAttempts = 0;
+      this.clearReconnectTimer();
+    }
+    const epoch = this.tunnelConfigEpoch;
+
+    if (!next.enabled) {
       this.stopServer();
+      this.stopTunnel(false);
+      this.recordBridgeAddress(routeChanged);
       this.callbacks.onStatusChanged();
       return;
     }
 
+    if (routeChanged || portChanged) this.stopTunnel(false);
+    this.recordBridgeAddress();
+
     if (!wasEnabled || portChanged || !this.server) {
       this.stopServer();
-      await this.startServer(this.settings.port || 47821);
+      await this.startServer(next.port || 47821);
+    }
+    if (restartOnNewPort && epoch === this.tunnelConfigEpoch && this.runningPort && !this.isShuttingDown) {
+      // The old attempt may still be awaiting provider status. Its epoch can no
+      // longer publish a URL or clear the new attempt's lock.
+      void this.startTunnel(preferred);
     }
     this.callbacks.onStatusChanged();
   }
 
   async startServer(preferredPort: number): Promise<number> {
     if (this.server && this.runningPort > 0) return this.runningPort;
+    if (this.serverStarting) return this.serverStarting;
 
-    this.server = http.createServer((req, res) => {
+    const srv = http.createServer((req, res) => {
       void this.handleHttp(req, res);
     });
-    this.server.requestTimeout = 0;
-    this.server.headersTimeout = 0;
-    this.server.setTimeout(0);
+    this.server = srv;
+    srv.requestTimeout = 0;
+    srv.headersTimeout = 0;
+    srv.setTimeout(0);
 
     const tryListen = (port: number) =>
       new Promise<number>((resolve, reject) => {
-        const srv = this.server!;
-        const onErr = (err: Error) => {
+        const clean = () => {
           srv.removeListener('listening', onListen);
-          reject(err);
-        };
-        const onListen = () => {
           srv.removeListener('error', onErr);
+          srv.removeListener('close', onClose);
+        };
+        const onErr = (err: Error) => { clean(); reject(err); };
+        const onClose = () => onErr(new Error('Bridge listener stopped.'));
+        const onListen = () => {
+          clean();
           const addr = srv.address();
           resolve(addr && typeof addr === 'object' ? addr.port : port);
         };
         srv.once('error', onErr);
         srv.once('listening', onListen);
+        srv.once('close', onClose);
         srv.listen(port, '127.0.0.1');
       });
 
-    try {
-      this.runningPort = await tryListen(preferredPort);
-    } catch {
-      this.runningPort = await tryListen(0);
-    }
-    this.callbacks.onStatusChanged();
-    return this.runningPort;
+    const opening = (async () => {
+      let port: number;
+      try {
+        port = await tryListen(preferredPort);
+      } catch {
+        if (this.server !== srv) return 0;
+        try { port = await tryListen(0); }
+        catch (error) { if (this.server !== srv) return 0; throw error; }
+      }
+      if (this.server !== srv) return 0;
+      this.runningPort = port;
+      this.recordBridgeAddress();
+      this.callbacks.onStatusChanged();
+      return port;
+    })();
+    this.serverStarting = opening;
+    try { return await opening; }
+    finally { if (this.serverStarting === opening) this.serverStarting = undefined; }
   }
 
   stopServer(): void {
-    if (this.server) {
-      try {
-        this.server.close();
-        // close() only stops accepting new connections; drop keep-alive ones too,
-        // so a disabled bridge stops answering requests arriving via an open tunnel socket.
-        this.server.closeAllConnections();
-      } catch {
-        // ignore
-      }
-      this.server = null;
-      this.runningPort = 0;
-    }
+    const srv = this.server;
+    if (!srv) return;
+    this.server = null;
+    this.serverStarting = undefined;
+    this.runningPort = 0;
+    this.clearTransientGrants();
+    try {
+      srv.close();
+      // close() only stops accepting new connections; drop keep-alive too.
+      srv.closeAllConnections();
+    } catch { /* already closed */ }
   }
 
   shutdown(): void {
@@ -868,85 +995,152 @@ export class DotsBridgeServer {
     }
   }
 
+  private startingTunnel(): boolean {
+    return this.tunnelStart?.epoch === this.tunnelConfigEpoch;
+  }
+
+  private canRecoverTunnel(epoch = this.tunnelConfigEpoch): boolean {
+    return epoch === this.tunnelConfigEpoch && !this.isShuttingDown && !this.manualTunnelStop &&
+      this.settings.enabled && (this.settings.autoStartTunnel || this.tunnelRequested) &&
+      !this.settings.publicUrl?.trim();
+  }
+
   private scheduleTunnelReconnect(): void {
-    if (
-      this.isShuttingDown ||
-      this.manualTunnelStop ||
-      this.tunnelStarting ||
-      !this.settings.enabled ||
-      !this.settings.autoStartTunnel ||
-      Boolean(this.settings.publicUrl?.trim())
-    ) {
+    const epoch = this.tunnelConfigEpoch;
+    if (!this.canRecoverTunnel(epoch) || this.startingTunnel() || this.tunnelUrl || this.reconnectTimer) return;
+    if (!this.settings.autoStartTunnel && this.reconnectAttempts >= DotsBridgeServer.manualRetryLimit) {
+      this.tunnelRequested = false;
+      this.callbacks.onStatusChanged();
       return;
     }
-    if (this.reconnectTimer) return;
-    const delays = [5_000, 10_000, 20_000, 30_000];
+    const delays = DotsBridgeServer.reconnectDelays;
     const delayMs = delays[Math.min(this.reconnectAttempts, delays.length - 1)];
-    this.reconnectAttempts += 1;
+    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, delays.length);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (
-        this.isShuttingDown ||
-        this.manualTunnelStop ||
-        !this.settings.enabled ||
-        !this.settings.autoStartTunnel ||
-        this.tunnelUrl
-      ) {
-        return;
-      }
-      void this.startTunnel(this.lastPreferredProvider);
+      if (this.canRecoverTunnel(epoch) && !this.tunnelUrl) void this.startTunnel(this.lastPreferredProvider, true);
     }, delayMs);
+    this.reconnectTimer.unref();
     this.callbacks.onStatusChanged();
   }
 
-  /** Called on OS wake-from-sleep: verifies active tunnel and restarts if dropped. */
+  /** Called on OS wake-from-sleep: verifies the same tunnel or starts a guarded retry. */
   handleSystemResume(): void {
-    if (
-      this.isShuttingDown ||
-      this.manualTunnelStop ||
-      !this.settings.enabled ||
-      !this.settings.autoStartTunnel ||
-      Boolean(this.settings.publicUrl?.trim())
-    ) {
-      return;
-    }
+    const epoch = this.tunnelConfigEpoch;
+    if (!this.canRecoverTunnel(epoch) || this.startingTunnel()) return;
     this.clearReconnectTimer();
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
-      if (this.isShuttingDown || this.manualTunnelStop || !this.settings.enabled) return;
-      // SSH sockets go stale across OS sleep; check ngrok 4040 API or restart cleanly
-      if (!this.tunnelProc || this.tunnelProc.exitCode !== null || this.tunnelProvider === 'ssh') {
-        await this.startTunnel(this.lastPreferredProvider);
+      if (!this.canRecoverTunnel(epoch)) return;
+      const proc = this.tunnelProc;
+      // SSH sockets go stale across sleep; ngrok health needs our active URL.
+      if (!proc || proc.exitCode !== null || this.tunnelProvider === 'ssh') {
+        await this.startTunnel(this.lastPreferredProvider, true);
         return;
       }
       if (this.tunnelProvider === 'ngrok') {
+        const expected = this.tunnelUrl;
+        const domain = normalizeNgrokDomain(this.settings.ngrokDomain);
+        const port = this.runningPort;
         try {
-          const resp = await fetch('http://127.0.0.1:4040/api/tunnels');
+          const resp = await fetch('http://127.0.0.1:4040/api/tunnels', {signal: AbortSignal.timeout(1500)});
           if (resp.ok) {
-            const data = (await resp.json()) as { tunnels?: Array<{ public_url?: string }> };
-            if (data.tunnels && data.tunnels.length > 0) return;
+            if (expected && matchingNgrokUrl(await resp.json(), port, domain, expected)) return;
           }
         } catch {
           // ngrok API down after sleep -> restart
         }
-        await this.startTunnel('ngrok');
+        if (this.canRecoverTunnel(epoch) && this.tunnelProc === proc) await this.startTunnel('ngrok', true);
       }
     }, 4_000);
+    this.reconnectTimer.unref();
   }
 
-  getEffectivePublicUrl(req?: http.IncomingMessage): string {
-    const manual = (this.settings.publicUrl || '').trim().replace(/\/+$/, '');
-    if (this.tunnelUrl) return this.tunnelUrl.replace(/\/+$/, '');
-    if (manual) return manual;
-    if (req) {
-      const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-      const xfHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-      if (xfHost) {
-        const proto = xfProto || (xfHost.includes('localhost') || xfHost.startsWith('127.') ? 'http' : 'https');
-        return `${proto}://${xfHost}`.replace(/\/+$/, '');
-      }
+  private configuredBase(): string {
+    try {
+      const u = new URL((this.tunnelUrl || this.settings.publicUrl || '').trim());
+      if (['https:', 'http:'].includes(u.protocol) && !u.username && !u.password && !u.search && !u.hash)
+        return u.origin + u.pathname.replace(/\/+$/, '');
+    } catch { /* no valid configured address */ }
+    return '';
+  }
+
+  getEffectivePublicUrl(): string {
+    return this.configuredBase() || bridgeRequestBase(
+      '127.0.0.1:' + this.runningPort, this.runningPort, ''
+    ) || '';
+  }
+
+  // An explicitly configured static tunnel has an identity even while its transport
+  // is down. Never infer this identity from a request, forwarding header, or old grant.
+  private pendingStaticBase(): string {
+    if (this.tunnelUrl || this.settings.publicUrl?.trim() || this.manualTunnelStop) return '';
+    const domain = normalizeNgrokDomain(this.settings.ngrokDomain);
+    return domain && /^[a-z0-9.-]+$/.test(domain) ? 'https://' + domain : '';
+  }
+
+  waitingForStaticTunnel(): boolean {
+    return Boolean(this.pendingStaticBase());
+  }
+
+  private resourceMatches(resource: string | undefined, endpoint: BridgeResource): boolean {
+    const pending = this.pendingStaticBase();
+    if (pending) return resource === pending + endpoint;
+    const base = this.getEffectivePublicUrl();
+    if (base && resource === base + endpoint) return true;
+    // The two standard names are equivalent only on the actual local listener.
+    if (this.configuredBase()) return false;
+    const local = bridgeRequestBase('localhost:' + this.runningPort, this.runningPort, '');
+    return !!local && resource === local + endpoint;
+  }
+
+  private generalResource(t: Pick<StoredToken, 'resource' | 'agent'>, agent?: CloudBridgeAgent): boolean {
+    return ((!agent || agent === 'dots') && (t.agent === undefined || t.agent === 'dots' || t.agent === 'any') &&
+      this.resourceMatches(t.resource, '/mcp')) ||
+      ((!agent || agent === 'duet') && (t.agent === 'duet' || t.agent === 'any') &&
+      this.resourceMatches(t.resource, '/mcp/duet'));
+  }
+
+  private recordBridgeAddress(checkOfflineConfig = false): void {
+    if (this.isShuttingDown || (!this.runningPort && !checkOfflineConfig)) return;
+    const address = (this.pendingStaticBase() || this.getEffectivePublicUrl()) || undefined;
+    if (this.state.bridgeAddress === address) return;
+    if (this.state.bridgeAddress) {
+      // Persist revocation so reverting the URL won't restore previous grants.
+      this.clearTransientGrants();
+      this.state.tokens = [];
+      this.state.subscriptions = [];
+    } else {
+      // Older records without a verifiable resource must reconnect.
+      this.state.tokens = this.state.tokens.filter(t => t.scope === WORKER_SCOPE
+        ? this.resourceMatches(t.resource, '/mcp/worker') : this.generalResource(t));
     }
-    return this.runningPort > 0 ? `http://127.0.0.1:${this.runningPort}` : '';
+    this.state.bridgeAddress = address;
+    this.saveState();
+  }
+
+  private clearTransientGrants(): void {
+    this.addressEpoch++;
+    if (this.consentPending) this.consentPending.cancelled = true;
+    this.authCodes.clear();
+    this.panelSessions.clear();
+  }
+
+  private setTunnelUrl(url: string): void {
+    const wasWaiting = this.waitingForStaticTunnel();
+    this.tunnelUrl = url.replace(/\/+$/, '');
+    if (wasWaiting !== this.waitingForStaticTunnel()) this.clearTransientGrants();
+    this.recordBridgeAddress();
+  }
+
+  // Only the authenticated phone panel uses forwarded metadata for cookie origin.
+  // This is intentionally not available to MCP, OAuth or grant validation.
+  private statusPanelBase(req: http.IncomingMessage): string {
+    const configured = this.configuredBase();
+    if (configured) return configured;
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    return host ? (proto || 'http') + '://' + host : this.getEffectivePublicUrl();
   }
 
   /**
@@ -961,7 +1155,7 @@ export class DotsBridgeServer {
 
   getStatus(): DotsBridgeStatus {
     const localUrl = this.runningPort > 0 ? `http://127.0.0.1:${this.runningPort}` : '';
-    const pub = this.getEffectivePublicUrl();
+    const pub = this.pendingStaticBase() || this.getEffectivePublicUrl();
     let statusPanelUrl = '';
     try {
       const u = new URL(pub);
@@ -979,7 +1173,7 @@ export class DotsBridgeServer {
         ? 'custom'
         : undefined;
 
-    const allSubs = this.state.subscriptions.map((s) => ({
+    const allSubs = this.state.subscriptions.filter(s => this.deliverable(s, s.agent ?? 'dots')).map((s) => ({
       id: s.id,
       agent: (s.agent ?? 'dots') as CloudBridgeAgent,
       eventName: s.eventName,
@@ -990,13 +1184,10 @@ export class DotsBridgeServer {
     const dotsSubs = allSubs.filter((s) => s.agent === 'dots');
     const duetSubs = allSubs.filter((s) => s.agent === 'duet');
     const nowMs = Date.now();
-    const validTokens = this.state.tokens.filter((t) => t.expiresAt > nowMs);
-    const dotsTokensCount = validTokens.filter(
-      (t) => (t.agent ?? 'dots') === 'dots' || t.agent === 'any'
-    ).length;
-    const duetTokensCount = validTokens.filter(
-      (t) => t.agent === 'duet' || t.agent === 'any'
-    ).length;
+    const validTokens = !this.runningPort || this.waitingForStaticTunnel() ? [] : this.state.tokens.filter(t =>
+      t.scope !== WORKER_SCOPE && t.expiresAt > nowMs && this.generalResource(t));
+    const dotsTokensCount = validTokens.filter(t => this.generalResource(t, 'dots')).length;
+    const duetTokensCount = validTokens.filter(t => this.generalResource(t, 'duet')).length;
     const allTasks = Array.from(this.tasks.values());
 
     return {
@@ -1058,35 +1249,57 @@ export class DotsBridgeServer {
   }
 
   async startTunnel(
-    preferred?: 'ngrok' | 'cloudflared' | 'ssh'
+    preferred?: 'ngrok' | 'cloudflared' | 'ssh',
+    recovering = false
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
+    if (this.startingTunnel() || this.isShuttingDown || !this.settings.enabled) {
+      return {ok:false, error:'Tunnel is already starting or the bridge is disabled.'};
+    }
+    const start = {epoch: this.tunnelConfigEpoch};
     this.clearReconnectTimer();
-    this.manualTunnelStop = false;
-    this.tunnelStarting = true;
+    if (!recovering) {
+      this.manualTunnelStop = false;
+      this.tunnelRequested = true;
+      this.reconnectAttempts = 0;
+    }
+    this.lastPreferredProvider = preferred;
+    this.tunnelStart = start;
+    let result: { ok: boolean; publicUrl?: string; error?: string } | undefined;
     try {
-      return await this.startTunnelInternal(preferred);
+      result = await this.startTunnelInternal(start.epoch, preferred);
+      return result;
     } finally {
-      this.tunnelStarting = false;
+      if (this.tunnelStart === start) {
+        this.tunnelStart = undefined;
+        if (start.epoch === this.tunnelConfigEpoch) {
+          if (result?.ok) this.reconnectAttempts = 0;
+          else if (result?.ok === false) this.scheduleTunnelReconnect();
+        }
+      }
     }
   }
 
   private async startTunnelInternal(
+    epoch: number,
     preferred?: 'ngrok' | 'cloudflared' | 'ssh'
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
+    const cancelled = () => epoch !== this.tunnelConfigEpoch || this.isShuttingDown;
+    const stopped = {ok:false, error:'Tunnel configuration changed or stopped.'};
     if (!this.server || !this.runningPort) {
       await this.startServer(this.settings.port || 47821);
     }
+    if (cancelled() || !this.runningPort) return stopped;
     this.stopTunnel(false);
     this.tunnelError = undefined;
 
+    const cleanDomain = normalizeNgrokDomain(this.settings.ngrokDomain);
+    const staticOnly = Boolean(cleanDomain) && (preferred === undefined || preferred === 'ngrok');
     const ngrokExe = findTunnelExecutable('ngrok');
-    const cfExe = findTunnelExecutable('cloudflared');
-    const sshExe = findTunnelExecutable('ssh');
-    const ngrokReady = Boolean(
-      ngrokExe && (hasNgrokAuthtoken() || Boolean(normalizeNgrokDomain(this.settings.ngrokDomain)))
-    );
+    const cfExe = staticOnly ? null : findTunnelExecutable('cloudflared');
+    const sshExe = staticOnly ? null : findTunnelExecutable('ssh');
+    const ngrokReady = Boolean(ngrokExe && (cleanDomain || hasNgrokAuthtoken()));
     const choice: 'ngrok' | 'cloudflared' | 'ssh' | null =
-      preferred === 'ssh'
+      staticOnly ? (ngrokExe ? 'ngrok' : null) : preferred === 'ssh'
         ? sshExe
           ? 'ssh'
           : cfExe
@@ -1121,14 +1334,15 @@ export class DotsBridgeServer {
                     : null;
 
     if (!choice) {
-      this.tunnelError = 'Не найден ngrok, ssh или cloudflared. Установи ngrok или вставь свой HTTPS URL.';
+      this.tunnelError = staticOnly ? 'Для заданного домена нужен ngrok. Другой туннель не запускается.' :
+        'Не найден ngrok, ssh или cloudflared. Установи ngrok или вставь свой HTTPS URL.';
       this.callbacks.onStatusChanged();
       return { ok: false, error: this.tunnelError };
     }
 
     if (choice === 'ngrok' && ngrokExe) {
-      const args = ['http', `127.0.0.1:${this.runningPort}`, '--log=stdout'];
-      const cleanDomain = normalizeNgrokDomain(this.settings.ngrokDomain);
+      const listenerPort = this.runningPort;
+      const args = ['http', '127.0.0.1:' + listenerPort, '--log=stdout'];
       if (cleanDomain) {
         args.push(`--domain=${cleanDomain}`);
       }
@@ -1145,30 +1359,29 @@ export class DotsBridgeServer {
       proc.stderr?.on('data', (d) => {
         stderrBuf += d.toString('utf8');
       });
-      proc.on('exit', () => {
+      const onStopped = () => {
         if (this.tunnelProc === proc) {
           this.tunnelProc = null;
-          this.tunnelUrl = '';
+          this.setTunnelUrl('');
           this.callbacks.onStatusChanged();
           this.scheduleTunnelReconnect();
         }
-      });
+      };
+      proc.once('exit', onStopped);
+      proc.once('error', onStopped);
 
       const deadline = Date.now() + 14_000;
       while (Date.now() < deadline) {
-        if (proc.exitCode !== null) break;
+        if (cancelled()) return stopped;
+        if (this.tunnelProc !== proc || proc.exitCode !== null) break;
         try {
-          const resp = await fetch('http://127.0.0.1:4040/api/tunnels');
+          const resp = await fetch('http://127.0.0.1:4040/api/tunnels', {signal: AbortSignal.timeout(1500)});
           if (resp.ok) {
-            const data = (await resp.json()) as {
-              tunnels?: Array<{ public_url?: string; proto?: string }>;
-            };
-            const httpsTunnel =
-              data.tunnels?.find((t) => t.public_url?.startsWith('https://')) ?? data.tunnels?.[0];
-            if (httpsTunnel?.public_url) {
-              this.tunnelUrl = httpsTunnel.public_url.replace(/\/+$/, '');
+            const url = matchingNgrokUrl(await resp.json(), listenerPort, cleanDomain);
+            if (cancelled()) return stopped;
+            if (url && this.tunnelProc === proc) {
+              this.setTunnelUrl(url);
               this.tunnelError = undefined;
-              this.reconnectAttempts = 0;
               this.lastPreferredProvider = 'ngrok';
               this.callbacks.onStatusChanged();
               return { ok: true, publicUrl: this.tunnelUrl };
@@ -1180,12 +1393,13 @@ export class DotsBridgeServer {
         await new Promise((r) => setTimeout(r, 350));
       }
 
+      if (cancelled()) return stopped;
       const hint = stderrBuf.includes('authtoken') || stderrBuf.includes('ERR_NGROK_4018')
         ? 'Нужен бесплатный authtoken ngrok (dashboard.ngrok.com) — вставь его ниже.'
         : stderrBuf.trim().slice(0, 220) || 'Не удалось поднять туннель ngrok.';
       this.stopTunnel(false);
-      if (!preferred && cfExe) {
-        return this.startTunnelInternal('cloudflared');
+      if (!staticOnly && !preferred && cfExe) {
+        return this.startTunnelInternal(epoch, 'cloudflared');
       }
       this.tunnelError = hint;
       this.callbacks.onStatusChanged();
@@ -1209,33 +1423,35 @@ export class DotsBridgeServer {
       };
       proc.stdout?.on('data', onOut);
       proc.stderr?.on('data', onOut);
-      proc.on('exit', () => {
+      const onStopped = () => {
         if (this.tunnelProc === proc) {
           this.tunnelProc = null;
-          this.tunnelUrl = '';
+          this.setTunnelUrl('');
           this.callbacks.onStatusChanged();
           this.scheduleTunnelReconnect();
         }
-      });
+      };
+      proc.once('exit', onStopped);
+      proc.once('error', onStopped);
 
       const deadline = Date.now() + 22_000;
-      while (Date.now() < deadline && !foundUrl && proc.exitCode === null) {
+      while (!cancelled() && Date.now() < deadline && !foundUrl && this.tunnelProc === proc && proc.exitCode === null) {
         await new Promise((r) => setTimeout(r, 300));
       }
-      if (foundUrl) {
-        this.tunnelUrl = foundUrl;
+      if (cancelled()) return stopped;
+      if (foundUrl && this.tunnelProc === proc) {
+        this.setTunnelUrl(foundUrl);
         this.tunnelError = undefined;
-        this.reconnectAttempts = 0;
         this.lastPreferredProvider = 'cloudflared';
         this.callbacks.onStatusChanged();
         return { ok: true, publicUrl: this.tunnelUrl };
       }
       this.stopTunnel(false);
       if (!preferred && ngrokReady) {
-        return this.startTunnelInternal('ngrok');
+        return this.startTunnelInternal(epoch, 'ngrok');
       }
       if (!preferred && sshExe) {
-        return this.startTunnelInternal('ssh');
+        return this.startTunnelInternal(epoch, 'ssh');
       }
       this.tunnelError = cfLog.includes('429')
         ? 'Cloudflare временно ограничил бесплатные туннели (429). Вставь бесплатный ngrok token ниже — он работает стабильно.'
@@ -1284,30 +1500,32 @@ export class DotsBridgeServer {
       };
       proc.stdout?.on('data', onOut);
       proc.stderr?.on('data', onOut);
-      proc.on('exit', () => {
+      const onStopped = () => {
         if (this.tunnelProc === proc) {
           this.tunnelProc = null;
-          this.tunnelUrl = '';
+          this.setTunnelUrl('');
           this.callbacks.onStatusChanged();
           this.scheduleTunnelReconnect();
         }
-      });
+      };
+      proc.once('exit', onStopped);
+      proc.once('error', onStopped);
 
       const deadline = Date.now() + 18_000;
-      while (Date.now() < deadline && !foundUrl && proc.exitCode === null) {
+      while (!cancelled() && Date.now() < deadline && !foundUrl && this.tunnelProc === proc && proc.exitCode === null) {
         await new Promise((r) => setTimeout(r, 250));
       }
-      if (foundUrl) {
-        this.tunnelUrl = foundUrl.replace(/\/+$/, '');
+      if (cancelled()) return stopped;
+      if (foundUrl && this.tunnelProc === proc) {
+        this.setTunnelUrl(foundUrl);
         this.tunnelError = undefined;
-        this.reconnectAttempts = 0;
         this.lastPreferredProvider = 'ssh';
         this.callbacks.onStatusChanged();
         return { ok: true, publicUrl: this.tunnelUrl };
       }
       this.stopTunnel(false);
       if (!preferred && cfExe) {
-        return this.startTunnelInternal('cloudflared');
+        return this.startTunnelInternal(epoch, 'cloudflared');
       }
       this.tunnelError = sshLog.trim().slice(-200) || 'Не удалось поднять SSH-туннель pinggy.io.';
       this.callbacks.onStatusChanged();
@@ -1320,6 +1538,9 @@ export class DotsBridgeServer {
   stopTunnel(byUser = false): void {
     this.clearReconnectTimer();
     if (byUser) {
+      this.tunnelConfigEpoch++;
+      this.tunnelRequested = false;
+      this.reconnectAttempts = 0;
       this.manualTunnelStop = true;
     }
     if (this.tunnelProc && this.tunnelProc.exitCode === null) {
@@ -1330,7 +1551,7 @@ export class DotsBridgeServer {
       }
     }
     this.tunnelProc = null;
-    this.tunnelUrl = '';
+    this.setTunnelUrl('');
     this.tunnelProvider = undefined;
     this.callbacks.onStatusChanged();
   }
@@ -1350,21 +1571,107 @@ export class DotsBridgeServer {
   }
 
   revokeAllConnections(scope: 'all' | 'dots' | 'duet' = 'all'): void {
+    const pending = this.consentPending;
+    if (pending && (scope === 'all' || pending.agent === scope)) pending.cancelled = true;
     if (scope === 'all') {
-      this.state = { clients: [], tokens: [], subscriptions: [] };
+      this.state = { bridgeAddress: this.state.bridgeAddress, clients: [], tokens: [], subscriptions: [] };
       this.authCodes.clear();
-    } else if (scope === 'dots') {
-      this.state.clients = this.state.clients.filter((c) => (c.agent ?? 'dots') !== 'dots');
-      this.state.tokens = this.state.tokens.filter((t) => (t.agent ?? 'dots') !== 'dots');
-      this.state.subscriptions = this.state.subscriptions.filter((s) => (s.agent ?? 'dots') !== 'dots');
-    } else if (scope === 'duet') {
-      this.state.clients = this.state.clients.filter((c) => c.agent !== 'duet');
-      this.state.tokens = this.state.tokens.filter((t) => t.agent !== 'duet');
-      this.state.subscriptions = this.state.subscriptions.filter((s) => s.agent !== 'duet');
-      delete this.state.duetApiKey;
+    } else {
+      const other = scope === 'dots' ? 'duet' : 'dots';
+      // Registration names/redirects are display hints, not the approved audience.
+      // Drop shared or ambiguous legacy grants on either selective disconnect.
+      this.state.tokens = this.state.tokens.filter(t => {
+        if (t.agent !== other) return false;
+        if (!t.resource) return true; // Old but explicitly single-agent, never 'any'.
+        try {
+          const route = new URL(t.resource).pathname;
+          return other === 'duet' ? route.endsWith('/mcp/duet') : /\/mcp(?:\/worker)?$/.test(route);
+        } catch { return false; }
+      });
+      for (const [code, grant] of this.authCodes) {
+        if (grant.agent !== other) this.authCodes.delete(code);
+      }
+      const keep = new Set(this.state.tokens.map(t => t.clientId));
+      for (const grant of this.authCodes.values()) keep.add(grant.clientId);
+      if (pending?.agent === other && !pending.cancelled) keep.add(pending.clientId);
+      this.state.clients = this.state.clients.filter(c => keep.has(c.clientId));
+      this.state.subscriptions = this.state.subscriptions.filter(s =>
+        (s.agent ?? 'dots') === other && (s.worker ? this.retainsWorkerLease(s.worker) : this.liveCallback(s.binding, other)));
+      if (scope === 'duet') delete this.state.duetApiKey;
     }
     this.saveState();
     this.callbacks.onStatusChanged();
+  }
+
+  hasReverseDelegation(): boolean {
+    return Array.from(this.tasks.values()).some(t => t.targetAgent === 'duet' && t.from === 'dots' && this.waiters.has(t.id));
+  }
+
+  private fingerprint(t: StoredToken): string { return credentialBinding('oauth', t.accessToken).fingerprint; }
+
+  private dedicatedDuet(t: StoredToken): boolean {
+    return t.agent === 'duet' && t.role === 'general' && t.scope !== WORKER_SCOPE &&
+      this.resourceMatches(t.resource, '/mcp/duet') &&
+      this.state.clients.some(c => c.clientId === t.clientId && c.role === 'general');
+  }
+
+  private liveCallback(binding: string | undefined, agent: CloudBridgeAgent): boolean {
+    if (!binding) return false; // Old unbound subscriptions must reconnect.
+    if (binding.startsWith('key:')) return agent === 'duet' && this.validOwner(binding);
+    return this.state.tokens.some(t => t.scope !== WORKER_SCOPE && t.expiresAt > Date.now() &&
+      this.generalResource(t, agent) &&
+      binding === 'oauth:' + this.fingerprint(t));
+  }
+
+  private deliverable(sub: StoredSubscription, agent: CloudBridgeAgent): boolean {
+    return !this.isShuttingDown && !this.waitingForStaticTunnel() && !sub.worker && this.state.subscriptions.includes(sub) &&
+      (sub.agent ?? 'dots') === agent && Date.parse(sub.refreshBefore) > Date.now() &&
+      this.liveCallback(sub.binding, agent);
+  }
+
+  validOwner(owner?: string): boolean {
+    if (!owner) return false;
+    if (owner.startsWith('key:')) return !!this.state.duetApiKey &&
+      owner === 'key:' + credentialBinding('duet', this.state.duetApiKey).fingerprint;
+    return this.state.tokens.some(t => this.dedicatedDuet(t) &&
+      t.expiresAt > Date.now() && owner === 'oauth:' + this.fingerprint(t));
+  }
+
+  private workerGrant(t: StoredToken): boolean {
+    return t.agent === 'dots' && t.role === 'worker' && this.resourceMatches(t.resource, '/mcp/worker') && t.scope === WORKER_SCOPE && t.expiresAt > Date.now() &&
+      this.state.clients.some(c => c.clientId === t.clientId && c.role === 'worker') &&
+      !this.state.tokens.some(other => other.clientId === t.clientId && other.scope !== WORKER_SCOPE);
+  }
+
+  acceptsWorker(worker: string): boolean {
+    return !!this.server && this.settings.enabled && !this.waitingForStaticTunnel() && this.retainsWorkerLease(worker);
+  }
+
+  /** A suspended static route may retain a lease, but it is never an authenticated transport. */
+  retainsWorkerLease(worker: string): boolean {
+    return !this.isShuttingDown && this.settings.requireOAuth &&
+      (this.waitingForStaticTunnel() || (!!this.server && this.settings.enabled)) &&
+      this.state.tokens.some(t => this.workerGrant(t) && this.fingerprint(t) === worker);
+  }
+
+  inviteWorker(): string | undefined {
+    const usable = this.state.tokens.filter(t => this.workerGrant(t)).map(t => this.fingerprint(t))
+      .filter(w => !this.callbacks.workerUsed?.(w));
+    return usable.length === 1 && this.acceptsWorker(usable[0]) ? usable[0] : undefined;
+  }
+
+  /** Only a wake hint goes over the callback. Only an authenticated claim_task acknowledges execution. */
+  async wakeWorker(worker: string, current: () => boolean): Promise<void> {
+    const sub = this.state.subscriptions.find(s => s.worker === worker && s.eventName === 'app.message.created' &&
+      Date.parse(s.refreshBefore) > Date.now());
+    if (!sub || !this.acceptsWorker(worker) || !current()) return;
+    const eventId = 'evt_' + crypto.randomUUID(), ts = Math.floor(Date.now() / 1000);
+    const body = JSON.stringify({eventId, name: 'app.message.created', timestamp: new Date().toISOString(),
+      data: {channel: sub.channel, message: 'Poll get_pending_tasks on the worker connection.'}, cursor: null});
+    try {
+      await postWebhookJson(sub.url, {'webhook-id': eventId, 'webhook-timestamp': String(ts),
+        'webhook-signature': signStandardWebhook(sub.secret, eventId, ts, body), 'X-MCP-Subscription-Id': sub.id}, body, 1500);
+    } catch { /* Poll remains authoritative; the durable scheduler bounds retries. */ }
   }
 
   dispatchTask(params: {
@@ -1377,6 +1684,7 @@ export class DotsBridgeServer {
     projectPath: string;
     /** Where the local agents work for this mission (its worktree); defaults to projectPath. */
     workspacePath?: string;
+    workerOnly?: boolean;
     receiptOnly?: boolean;
     onProgress?: (line: string) => void;
   }): {
@@ -1387,6 +1695,10 @@ export class DotsBridgeServer {
     dismiss: () => void;
   } {
     const targetAgent: CloudBridgeAgent = params.targetAgent ?? 'dots';
+    if (params.workerOnly || ((targetAgent === 'dots' || (targetAgent === 'duet' && params.from === 'dots'))
+        && this.callbacks.standaloneBusy?.())) {
+      return {taskId: '', promise: Promise.resolve({ok:false, outputText:'', errorText:'Dots slot is reserved.'}), abort:()=>{}, dismiss:()=>{}};
+    }
     const prefix = targetAgent === 'duet' ? 'duet' : 'dot';
     const taskId = `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
     const record: DotsTaskRecord = {
@@ -1400,6 +1712,7 @@ export class DotsBridgeServer {
       workspacePath: params.workspacePath || params.projectPath,
       createdAt: new Date().toISOString(),
       status: 'pending',
+      workerOnly: params.workerOnly,
       progressLines: [],
     };
     this.tasks.set(taskId, record);
@@ -1443,7 +1756,7 @@ export class DotsBridgeServer {
   ): Promise<void> {
     const tag = task.targetAgent === 'duet' ? '[duet]' : '[dots]';
     const subs = this.state.subscriptions.filter(
-      (s) => s.eventName === 'app.message.created' && (s.agent ?? 'dots') === task.targetAgent
+      (s) => s.eventName === 'app.message.created' && this.deliverable(s, task.targetAgent)
     );
     if (subs.length === 0) {
       // Optional outbound wake-up webhook for Claude Duet (e.g. Claude Code Routine /fire trigger)
@@ -1546,6 +1859,7 @@ export class DotsBridgeServer {
     const timestamp = new Date().toISOString();
     let delivered = 0;
     for (const sub of subs) {
+      if (!this.deliverable(sub, task.targetAgent)) continue;
       const payload = {
         eventId,
         name: 'app.message.created',
@@ -1628,7 +1942,7 @@ export class DotsBridgeServer {
     // independently of Host/forwarded headers; do not grant this exception to anonymous local MCP.
     if (req && req.headers['x-forwarded-host'] && this.panelHttps(req)) {
       try {
-        if (new URL(this.getEffectivePublicUrl(req)).origin.toLowerCase() === origin) return true;
+        if (new URL(this.statusPanelBase(req)).origin.toLowerCase() === origin) return true;
       } catch {
         return false;
       }
@@ -1739,7 +2053,7 @@ export class DotsBridgeServer {
   private panelCredential(raw: string): Binding | undefined {
     if (!raw || raw.length > 2048) return undefined;
     if (this.state.duetApiKey && safeEqual(this.state.duetApiKey, raw)) return credentialBinding('duet', raw);
-    if (this.state.tokens.some((t) => t.expiresAt > Date.now() && safeEqual(t.accessToken, raw)))
+    if (this.state.tokens.some((t) => t.scope !== WORKER_SCOPE && this.generalResource(t) && t.expiresAt > Date.now() && safeEqual(t.accessToken, raw)))
       return credentialBinding('oauth', raw);
   }
 
@@ -1748,7 +2062,7 @@ export class DotsBridgeServer {
       safeEqual(credentialBinding(binding.kind, token).fingerprint, binding.fingerprint);
     return binding.kind === 'duet'
       ? !!this.state.duetApiKey && matches(this.state.duetApiKey)
-      : this.state.tokens.some((t) => t.expiresAt > Date.now() && matches(t.accessToken));
+      : this.state.tokens.some((t) => t.scope !== WORKER_SCOPE && this.generalResource(t) && t.expiresAt > Date.now() && matches(t.accessToken));
   };
 
   private async handleStatus(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
@@ -1795,7 +2109,7 @@ export class DotsBridgeServer {
     const loopbackPeer = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer);
     const required =
       this.settings.requireOAuth || this.isPubliclyExposed() || forwarded || !loopbackHost || !loopbackPeer;
-    const external = this.getEffectivePublicUrl(req);
+    const external = this.statusPanelBase(req);
     const localRequest = !forwarded && loopbackHost && loopbackPeer;
     const secure = this.panelHttps(req) || (!localRequest && external.startsWith('https://'));
     let origin: string;
@@ -1855,6 +2169,9 @@ export class DotsBridgeServer {
     const bearer = /^Bearer\s+([^\s]+)$/i.exec(String(req.headers.authorization || ''))?.[1] || '';
     const binding =
       this.panelCredential(bearer) || this.panelCredential(String(req.headers['x-api-key'] || '').trim());
+    if (this.state.tokens.some(t => t.scope === WORKER_SCOPE && safeEqual(t.accessToken, bearer))) {
+      unauthorized(); return;
+    }
     const session = this.panelSessions.valid(req.headers.cookie, origin, secure, this.activePanelBinding);
     if (required && !binding && !session) {
       unauthorized();
@@ -1889,6 +2206,18 @@ export class DotsBridgeServer {
       this.sendJson(res, 400, { error: 'invalid_url' });
       return;
     }
+    const addressEpoch = this.addressEpoch;
+    const origin = bridgeRequestBase(req.headers.host, this.runningPort, this.configuredBase());
+    if (!origin) {
+      this.sendJson(res, 403, { error: 'forbidden_host' });
+      return;
+    }
+    // Do not authorize either the suspended public grants or temporary loopback
+    // grants before the tunnel actually reports its address. Host checks stay live.
+    if (this.waitingForStaticTunnel()) {
+      this.sendJson(res, 503, {error:'tunnel_unavailable'});
+      return;
+    }
     if (['/status', '/status/', '/api/status', '/status/auth'].includes(reqUrl.pathname)) {
       try {
         await this.handleStatus(req, res, reqUrl);
@@ -1898,6 +2227,7 @@ export class DotsBridgeServer {
       }
       return;
     }
+    const addressCurrent = () => !this.isShuttingDown && this.addressEpoch === addressEpoch;
     this.setCorsHeaders(req, res);
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     if (!this.isOriginAllowed(originHeader)) {
@@ -1911,7 +2241,6 @@ export class DotsBridgeServer {
     }
 
     const pathname = reqUrl.pathname;
-    const origin = this.getEffectivePublicUrl(req);
 
     try {
       // Health check
@@ -1934,14 +2263,15 @@ export class DotsBridgeServer {
         req.method === 'GET' &&
         (pathname === '/.well-known/oauth-protected-resource' ||
           pathname === '/.well-known/oauth-protected-resource/mcp' ||
+          pathname === '/.well-known/oauth-protected-resource/mcp/worker' ||
           pathname === '/.well-known/oauth-protected-resource/mcp/duet')
       ) {
         const isDuetMeta = pathname.endsWith('/mcp/duet');
         this.sendJson(res, 200, {
-          resource: isDuetMeta ? `${origin}/mcp/duet` : `${origin}/mcp`,
+          resource: pathname.endsWith('/worker') ? origin + '/mcp/worker' : isDuetMeta ? `${origin}/mcp/duet` : `${origin}/mcp`,
           authorization_servers: [origin],
           bearer_methods_supported: ['header'],
-          scopes_supported: ['mcp:tools', 'mcp:events', 'offline_access'],
+          scopes_supported: pathname.endsWith('/worker') ? [WORKER_SCOPE] : ['mcp:tools', 'mcp:events', 'offline_access'],
         });
         return;
       }
@@ -1951,6 +2281,8 @@ export class DotsBridgeServer {
         req.method === 'GET' &&
         (pathname === '/.well-known/oauth-authorization-server' ||
           pathname === '/.well-known/oauth-authorization-server/mcp' ||
+          pathname === '/.well-known/oauth-authorization-server/mcp/worker' ||
+          pathname === '/.well-known/openid-configuration/mcp/worker' ||
           pathname === '/.well-known/oauth-authorization-server/mcp/duet' ||
           pathname === '/.well-known/openid-configuration' ||
           pathname === '/.well-known/openid-configuration/mcp' ||
@@ -1966,7 +2298,7 @@ export class DotsBridgeServer {
           grant_types_supported: ['authorization_code', 'refresh_token'],
           code_challenge_methods_supported: ['S256'],
           token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
-          scopes_supported: ['mcp:tools', 'mcp:events', 'offline_access'],
+          scopes_supported: pathname.endsWith('/worker') ? [WORKER_SCOPE] : ['mcp:tools', 'mcp:events', 'offline_access'],
         });
         return;
       }
@@ -2035,8 +2367,8 @@ export class DotsBridgeServer {
           const state = reqUrl.searchParams.get('state') || '';
           const codeChallenge = reqUrl.searchParams.get('code_challenge') || '';
           const codeChallengeMethod = reqUrl.searchParams.get('code_challenge_method') || 'S256';
-          const scope = reqUrl.searchParams.get('scope') || 'mcp:tools mcp:events offline_access';
           const resource = reqUrl.searchParams.get('resource') || '';
+          const scope = resource === origin + '/mcp/worker' ? WORKER_SCOPE : reqUrl.searchParams.get('scope') || 'mcp:tools mcp:events offline_access';
 
           // Never redirect to an unvalidated redirect_uri: show the error here instead.
           const checked = this.validateAuthorizeClient(clientId, redirectUri);
@@ -2048,11 +2380,13 @@ export class DotsBridgeServer {
             this.sendHtmlError(res, 400, 'Требуется PKCE (code_challenge_method=S256).');
             return;
           }
-          const targetAgent = inferCloudAgentFromMetadata({
-            resource,
-            redirectUri,
-            clientName: checked.client.clientName,
-          });
+          // An omitted resource selects only ordinary Dots. Branding is not authority.
+          const audience = resource || origin + '/mcp';
+          if (![origin + '/mcp', origin + '/mcp/duet', origin + '/mcp/worker'].includes(audience) ||
+              (scope === WORKER_SCOPE && audience !== origin + '/mcp/worker')) {
+            this.sendHtmlError(res, 400, 'Неизвестный ресурс или область доступа.'); return;
+          }
+          const targetAgent = audience === origin + '/mcp/duet' ? 'duet' : 'dots';
           const agentBrand = targetAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
           const clientName = checked.client.clientName || agentBrand;
 
@@ -2114,8 +2448,8 @@ export class DotsBridgeServer {
           const clientId = form.get('client_id') || '';
           const codeChallenge = form.get('code_challenge') || '';
           const codeChallengeMethod = form.get('code_challenge_method') || 'S256';
-          const scope = form.get('scope') || 'mcp:tools mcp:events offline_access';
           const resource = form.get('resource') || '';
+          const scope = resource === origin + '/mcp/worker' ? WORKER_SCOPE : form.get('scope') || 'mcp:tools mcp:events offline_access';
 
           const checked = this.validateAuthorizeClient(clientId, redirectUri);
           if ('error' in checked) {
@@ -2127,11 +2461,13 @@ export class DotsBridgeServer {
             return;
           }
 
-          const targetAgent = inferCloudAgentFromMetadata({
-            resource,
-            redirectUri,
-            clientName: checked.client.clientName,
-          });
+          // An omitted resource selects only ordinary Dots. Branding is not authority.
+          const audience = resource || origin + '/mcp';
+          if (![origin + '/mcp', origin + '/mcp/duet', origin + '/mcp/worker'].includes(audience) ||
+              (scope === WORKER_SCOPE && audience !== origin + '/mcp/worker')) {
+            this.sendHtmlError(res, 400, 'Неизвестный ресурс или область доступа.'); return;
+          }
+          const targetAgent = audience === origin + '/mcp/duet' ? 'duet' : 'dots';
 
           const target = new URL(redirectUri);
           const deny = () => {
@@ -2146,6 +2482,7 @@ export class DotsBridgeServer {
           }
 
           // The web click is not enough: the person at the desktop must confirm in the app.
+          if (!addressCurrent()) { deny(); return; }
           if (this.consentPending || Date.now() < this.consentCooldownUntil) {
             this.sendHtmlError(
               res,
@@ -2154,7 +2491,7 @@ export class DotsBridgeServer {
             );
             return;
           }
-          this.consentPending = true;
+          const pending = this.consentPending = { agent: targetAgent, clientId, cancelled: false };
           let approvedOnDesktop = false;
           let consentTimer: NodeJS.Timeout | undefined;
           try {
@@ -2165,7 +2502,7 @@ export class DotsBridgeServer {
                     clientId,
                     redirectUri,
                     scope,
-                    targetAgent,
+                    targetAgent, resource: audience,
                   }),
                   new Promise<boolean>((resolve) => {
                     consentTimer = setTimeout(() => resolve(false), CONSENT_TIMEOUT_MS);
@@ -2176,14 +2513,25 @@ export class DotsBridgeServer {
             approvedOnDesktop = false;
           } finally {
             if (consentTimer) clearTimeout(consentTimer);
-            this.consentPending = false;
+            this.consentPending = undefined;
           }
-          if (!approvedOnDesktop) {
+          if (!addressCurrent()) { deny(); return; }
+          if (!approvedOnDesktop || pending.cancelled) {
             this.consentCooldownUntil = Date.now() + CONSENT_COOLDOWN_MS;
             deny();
             return;
           }
 
+          const role = scope === WORKER_SCOPE ? 'worker' : 'general';
+          // A worker connection cannot double as a control connection. Recheck after consent.
+          const liveClient = this.state.clients.find(c => c.clientId === clientId);
+          if (liveClient !== checked.client || (liveClient.role && liveClient.role !== role) ||
+              (role === 'worker' && (targetAgent !== 'dots' || !this.resourceMatches(audience, '/mcp/worker') ||
+                this.state.tokens.some(t => t.clientId === clientId && t.scope !== WORKER_SCOPE)))) {
+            deny(); return;
+          }
+          liveClient.role = role;
+          this.saveState();
           const code = `code_${crypto.randomBytes(20).toString('hex')}`;
           this.authCodes.set(code, {
             code,
@@ -2192,7 +2540,7 @@ export class DotsBridgeServer {
             codeChallenge,
             codeChallengeMethod,
             scope,
-            resource,
+            resource: audience, role,
             agent: targetAgent,
             expiresAt: Date.now() + 5 * 60_000,
           });
@@ -2246,29 +2594,25 @@ export class DotsBridgeServer {
             return;
           }
 
-          const tokenAgent =
-            inferCloudAgentFromMetadata({
-              resource: params.resource || rec.resource,
-              redirectUri: rec.redirectUri,
-              clientName: codeClient?.clientName,
-            }) !== 'any'
-              ? inferCloudAgentFromMetadata({
-                  resource: params.resource || rec.resource,
-                  redirectUri: rec.redirectUri,
-                  clientName: codeClient?.clientName,
-                })
-              : rec.agent ?? codeClient?.agent ?? 'any';
+          const currentResource = rec.role === 'worker'
+            ? this.resourceMatches(rec.resource, '/mcp/worker') : this.generalResource(rec);
+          if (!addressCurrent() || !codeClient || rec.role !== codeClient.role || !currentResource ||
+              (params.resource !== undefined && params.resource !== rec.resource) ||
+              (params.scope !== undefined && params.scope !== rec.scope)) {
+            this.sendJson(res, 400, {error:'invalid_grant'}); return;
+          }
+          const tokenAgent = rec.agent;
 
           const accessToken = `acc_at_${crypto.randomBytes(24).toString('hex')}`;
           const refreshToken = `acc_rt_${crypto.randomBytes(24).toString('hex')}`;
-          const expiresIn = 30 * 24 * 3600;
+          const expiresIn = rec.scope === WORKER_SCOPE ? 2 * 3600 : 30 * 24 * 3600;
           const nowIso = new Date().toISOString();
           this.state.tokens.push({
             accessToken,
             refreshToken,
             clientId: rec.clientId,
             scope: rec.scope,
-            agent: tokenAgent,
+            agent: tokenAgent, resource: rec.resource, role: rec.role,
             createdAt: nowIso,
             expiresAt: Date.now() + expiresIn * 1000,
           });
@@ -2284,7 +2628,7 @@ export class DotsBridgeServer {
             access_token: accessToken,
             token_type: 'Bearer',
             expires_in: expiresIn,
-            refresh_token: refreshToken,
+            ...(rec.scope === WORKER_SCOPE ? {} : {refresh_token: refreshToken}),
             scope: rec.scope,
           });
           return;
@@ -2293,7 +2637,8 @@ export class DotsBridgeServer {
         if (grantType === 'refresh_token') {
           const rt = params.refresh_token || '';
           const existing = this.state.tokens.find((t) => t.refreshToken === rt);
-          if (!existing) {
+          if (!addressCurrent() || !existing || existing.scope === WORKER_SCOPE || !this.generalResource(existing) ||
+              (params.resource !== undefined && params.resource !== existing.resource) || (params.scope !== undefined && params.scope !== existing.scope)) {
             this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'Unknown refresh_token' });
             return;
           }
@@ -2302,7 +2647,7 @@ export class DotsBridgeServer {
             return;
           }
           const refreshClient = this.state.clients.find((c) => c.clientId === existing.clientId);
-          if (refreshClient && !this.authenticateClient(refreshClient, params, req)) {
+          if (!refreshClient || !this.authenticateClient(refreshClient, params, req)) {
             this.sendJson(res, 401, { error: 'invalid_client' });
             return;
           }
@@ -2343,7 +2688,7 @@ export class DotsBridgeServer {
       }
 
       // Streamable HTTP MCP endpoints (/mcp for OpenAI Dots, /mcp/duet for Claude Duet)
-      if (pathname === '/mcp' || pathname === '/mcp/duet') {
+      if (pathname === '/mcp' || pathname === '/mcp/worker' || pathname === '/mcp/duet') {
         const cloudAgent: CloudBridgeAgent = pathname === '/mcp/duet' ? 'duet' : 'dots';
 
         // OAuth (or Duet static API key) can only be switched off for purely local use:
@@ -2354,14 +2699,27 @@ export class DotsBridgeServer {
         const nowMs = Date.now();
         const oauth = bearer ? this.state.tokens.find((t) => {
           const scope = t.agent ?? 'dots';
-          return t.expiresAt > nowMs && (scope === 'any' || scope === cloudAgent) && safeEqual(t.accessToken, bearer);
+          return t.expiresAt > nowMs && this.resourceMatches(t.resource, pathname) &&
+            (scope === 'any' || scope === cloudAgent) && safeEqual(t.accessToken, bearer);
         }) : undefined;
         const duetKeyValid = cloudAgent === 'duet' && Boolean(this.state.duetApiKey) &&
           ((Boolean(bearer) && safeEqual(bearer, this.state.duetApiKey!)) ||
             (Boolean(apiKeyHeader) && safeEqual(apiKeyHeader, this.state.duetApiKey!)));
         // A final pipeline decision requires a Duet-specific credential, including on a local-only bridge.
-        const duetCredential = cloudAgent === 'duet' && (duetKeyValid || oauth?.agent === 'duet');
-        if (this.settings.requireOAuth || this.isPubliclyExposed()) {
+        const duetCredential = cloudAgent === 'duet' && (duetKeyValid || (!!oauth && this.dedicatedDuet(oauth)));
+        const workerRoute = pathname === '/mcp/worker';
+        const worker = oauth?.scope === WORKER_SCOPE && this.workerGrant(oauth) ? this.fingerprint(oauth) : undefined;
+        const owner = !duetCredential ? undefined : duetKeyValid && this.state.duetApiKey
+          ? 'key:' + credentialBinding('duet', this.state.duetApiKey).fingerprint : 'oauth:' + this.fingerprint(oauth!);
+        const binding = duetKeyValid && this.state.duetApiKey ? 'key:' + credentialBinding('duet', this.state.duetApiKey).fingerprint
+          : oauth ? 'oauth:' + this.fingerprint(oauth) : undefined;
+        const current = () => addressCurrent() && (worker ? this.acceptsWorker(worker)
+          : binding ? this.liveCallback(binding, cloudAgent) : !this.settings.requireOAuth && !this.isPubliclyExposed());
+        if ((oauth?.scope === WORKER_SCOPE && (!workerRoute || !worker)) || (workerRoute && (!worker || !this.acceptsWorker(worker)))) {
+          res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp/worker"`);
+          this.sendJson(res, 401, {error:'unauthorized'}); return;
+        }
+        if (this.settings.requireOAuth || this.isPubliclyExposed() || bearer || apiKeyHeader) {
           if (!oauth && !duetKeyValid) {
             const metaPath =
               cloudAgent === 'duet'
@@ -2425,7 +2783,10 @@ export class DotsBridgeServer {
             }
           }
 
-          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential);
+          if (!current()) {
+            this.sendJson(res, 401, {error:'unauthorized'}); return;
+          }
+          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential, Boolean(oauth && cloudAgent === 'dots' && (oauth.agent ?? 'dots') === 'dots'), owner, worker, binding, current);
           if (rpcRes === null) {
             res.writeHead(202);
             res.end();
@@ -2461,10 +2822,30 @@ export class DotsBridgeServer {
       params?: Record<string, unknown>;
     },
     cloudAgent: CloudBridgeAgent,
-    duetCredential: boolean
+    duetCredential: boolean,
+    dotsCredential: boolean,
+    owner?: string,
+    worker?: string,
+    binding?: string,
+    current: () => boolean = () => false
   ): Promise<unknown | null> {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) ||
+        (msg.params !== undefined && (!msg.params || typeof msg.params !== 'object' || Array.isArray(msg.params)))) {
+      return {jsonrpc:'2.0',id:msg?.id ?? null,error:{code:-32602,message:'Invalid request parameters.'}};
+    }
     const { id, method, params = {} } = msg;
 
+    const baseTools = getMcpToolsForAgent(cloudAgent);
+    const catalogue = !worker ? baseTools : [...baseTools.filter(t => WORKER_TOOLS.includes(t.name)), {
+      name:'claim_task', description:'Acknowledge a received offer before executing. Use a unique attempt_id; retry only the same attempt if its response is lost.',
+      inputSchema:{type:'object',properties:{task_id:{type:'string'},attempt_id:{type:'string'}},required:['task_id','attempt_id']}
+    }];
+    const canSubscribe = () => !!worker && this.acceptsWorker(worker) && this.callbacks.workerUsed?.(worker) === false;
+    if (worker && !(method === 'initialize' || method === 'ping' || method === 'tools/list' ||
+        method === 'tools/call' || method === 'notifications/initialized' || method === 'events/list' ||
+        ((method === 'events/subscribe' || method === 'events/unsubscribe') && canSubscribe()))) {
+      return {jsonrpc:'2.0', id, error:{code:-32601, message:'Worker method not available.'}};
+    }
     if (
       method === 'notifications/initialized' ||
       method === 'notifications/cancelled' ||
@@ -2478,14 +2859,14 @@ export class DotsBridgeServer {
     }
 
     if (method === 'initialize') {
-      const instructions = this.getInstructions(cloudAgent);
+      const instructions = worker ? 'One task only. Poll get_pending_tasks; an offer may repeat. Before working, call claim_task with its task_id and a fresh unique attempt_id. Start only after success. Retry a lost claim response with the same attempt_id. Never execute twice. Report progress and reply. Do not delegate.' : this.getInstructions(cloudAgent);
       return {
         jsonrpc: '2.0',
         id,
         result: {
           protocolVersion: negotiateProtocolVersion(params.protocolVersion),
           capabilities: buildServerCapabilities(),
-          serverInfo: buildServerInfo(cloudAgent, getMcpToolsForAgent(cloudAgent)),
+          serverInfo: buildServerInfo(cloudAgent, catalogue),
           ...(instructions ? { instructions } : {}),
         },
       };
@@ -2500,7 +2881,7 @@ export class DotsBridgeServer {
       return {
         jsonrpc: '2.0',
         id,
-        result: buildToolsListResult(getMcpToolsForAgent(cloudAgent)),
+        result: buildToolsListResult(catalogue),
       };
     }
 
@@ -2513,9 +2894,15 @@ export class DotsBridgeServer {
     }
 
     if (method === 'tools/call') {
-      const toolName = String(params.name || '');
-      const args = (params.arguments ?? {}) as Record<string, unknown>;
-      const result = await this.executeTool(toolName, args, cloudAgent, duetCredential);
+      const input = params.arguments === undefined ? {} : params.arguments;
+      if (typeof params.name !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) {
+        return {jsonrpc:'2.0', id, error:{code:-32602,message:'Invalid tool parameters.'}};
+      }
+      const toolName = params.name;
+      const args = input as Record<string, unknown>;
+      const result = await (worker ? (WORKER_TOOLS.includes(toolName) && this.acceptsWorker(worker) ?
+        this.callbacks.onWorkerTool?.(worker, toolName, args) ?? {ok:false} : {ok:false, error:'Worker tool not available.'}) :
+        this.executeTool(toolName, args, cloudAgent, duetCredential, owner, current));
       return {
         jsonrpc: '2.0',
         id,
@@ -2543,6 +2930,7 @@ export class DotsBridgeServer {
       const callbackUrl = String(delivery.url || delivery.callbackUrl || '').trim();
       const secret = String(delivery.secret || '').trim();
 
+      if (!worker && !this.liveCallback(binding,cloudAgent)) return {jsonrpc:'2.0',id,error:{code:-32001,message:'Reconnect with an active credential to subscribe.'}};
       if (!callbackUrl || !secret) {
         return {
           jsonrpc: '2.0',
@@ -2554,6 +2942,9 @@ export class DotsBridgeServer {
         };
       }
 
+      if (worker && (eventName !== 'app.message.created' || !isAllowedRedirectUri(callbackUrl))) {
+        return {jsonrpc:'2.0', id, error:{code:-32602,message:'Unsupported worker subscription.'}};
+      }
       // Mandatory Standard Webhooks verification challenge handshake
       const challenge = crypto.randomBytes(24).toString('hex');
       const verifyId = `msg_verify_${crypto.randomBytes(6).toString('hex')}`;
@@ -2617,18 +3008,21 @@ export class DotsBridgeServer {
       const now = new Date();
       const refreshBefore = new Date(now.getTime() + 24 * 3600_000).toISOString();
 
+      if (!current() || (owner && !this.validOwner(owner)) || (worker && !canSubscribe())) return {jsonrpc:'2.0', id, error:{code:-32001, message:'Worker grant unavailable.'}};
       // Replace previous subscription with same agent + URL + eventName to avoid duplicates
       this.state.subscriptions = this.state.subscriptions.filter(
         (s) =>
           !(
             (s.agent ?? 'dots') === cloudAgent &&
-            s.url === callbackUrl &&
+            s.binding === binding && s.owner === owner && s.worker === worker && (worker || s.url === callbackUrl) &&
             s.eventName === eventName
           )
       );
       this.state.subscriptions.push({
         id: subId,
         agent: cloudAgent,
+        scoped: duetCredential || dotsCredential,
+        worker, owner, binding,
         eventName,
         channel,
         url: callbackUrl,
@@ -2654,7 +3048,7 @@ export class DotsBridgeServer {
 
     if (method === 'events/unsubscribe') {
       const subId = String(params.id || params.subscriptionId || '');
-      this.state.subscriptions = this.state.subscriptions.filter((s) => s.id !== subId);
+      this.state.subscriptions = this.state.subscriptions.filter((s) => s.id !== subId || s.binding !== binding || s.worker !== worker || (s.owner && s.owner !== owner) || (s.agent ?? 'dots') !== cloudAgent);
       this.saveState();
       this.callbacks.onStatusChanged();
       return {
@@ -2675,7 +3069,9 @@ export class DotsBridgeServer {
     name: string,
     args: Record<string, unknown>,
     cloudAgent: CloudBridgeAgent,
-    duetCredential: boolean
+    duetCredential: boolean,
+    owner?: string,
+    current: () => boolean = () => false
   ): Promise<unknown> {
     const tag = cloudAgent === 'duet' ? '[duet]' : '[dots]';
     const agentDisplay = cloudAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
@@ -2695,7 +3091,7 @@ export class DotsBridgeServer {
     if (name === 'get_pending_tasks') {
       const pending = Array.from(this.tasks.values()).filter(
         (t) =>
-          t.targetAgent === cloudAgent &&
+          t.targetAgent === cloudAgent && !t.workerOnly &&
           (t.status === 'pending' || t.status === 'in_progress')
       );
       return {
@@ -2719,12 +3115,12 @@ export class DotsBridgeServer {
       const taskId = String(args.task_id || '');
       const message = String(args.message || '').trim();
       const task = this.tasks.get(taskId);
-      if (!task || task.targetAgent !== cloudAgent) {
+      if (!task || task.targetAgent !== cloudAgent || !this.waiters.has(taskId) || task.workerOnly) {
         return { ok: false, error: `Unknown task_id: ${taskId}` };
       }
       task.status = 'in_progress';
       if (message) {
-        task.progressLines.push(message);
+        if (!task.workerOnly) task.progressLines.push(message);
         this.waiters.get(taskId)?.onProgress?.(`[progress] ${message}`);
       }
       const nowIso = new Date().toISOString();
@@ -2742,12 +3138,12 @@ export class DotsBridgeServer {
       const response = String(args.response || '').trim();
       const status = String(args.status || 'completed') === 'failed' ? 'failed' : 'completed';
       const task = this.tasks.get(taskId);
-      if (!task || task.targetAgent !== cloudAgent) {
+      if (!task || task.targetAgent !== cloudAgent || !this.waiters.has(taskId) || task.workerOnly) {
         return { ok: false, error: `Unknown task_id: ${taskId}` };
       }
 
       task.status = status;
-      task.response = response;
+      if (!task.workerOnly) task.response = response;
       const waiter = this.waiters.get(taskId);
       if (waiter) {
         this.waiters.delete(taskId);
@@ -2768,13 +3164,19 @@ export class DotsBridgeServer {
     }
 
     if (name === 'delegate_to_local_agent') {
-      const target = String(args.target_agent || '') as AgentId;
+      if (typeof args.target_agent !== 'string' || typeof args.prompt !== 'string' ||
+          (args.task_title !== undefined && typeof args.task_title !== 'string')) return {ok:false,error:'Invalid delegation arguments.'};
+      const target = args.target_agent as AgentId;
+      if (target === 'dots') {
+        if (!duetCredential || !this.callbacks.onCloudControl) return { ok: false, error: 'A Duet-specific credential is required for a direct Dots task.' };
+        return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args, current });
+      }
       if (!['claude', 'codex', 'antigravity'].includes(target)) {
         return { ok: false, error: 'target_agent must be claude, codex, or antigravity' };
       }
       return this.callbacks.onDelegateLocal({
         sourceAgent: cloudAgent,
-        targetAgent: target,
+        targetAgent: target, current,
         taskTitle: String(args.task_title || `Task from ${agentDisplay}`),
         prompt: String(args.prompt || ''),
       });
@@ -2808,7 +3210,7 @@ export class DotsBridgeServer {
       if (!this.callbacks.onCloudControl) {
         return { ok: false, error: `Tool ${name} is not available in this ACC build.` };
       }
-      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, name, args });
+      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args, current });
     }
 
     return { ok: false, error: `Unknown tool: ${name}` };
@@ -2833,11 +3235,13 @@ export class DotsBridgeServer {
   async fireDuetWake(
     reason: string,
     details: Record<string, unknown> = {},
-    options?: { force?: boolean; transition?: string }
+    options?: { force?: boolean; transition?: string; owner?: string; current?: () => boolean }
   ): Promise<DuetWakeResult> {
     const clean = (v: unknown, n = 200) => shortPublic(v, n, (s) => this.redactForSharing(s));
     const event = clean(details.event, 64) || 'attention';
     const id = clean(details.mission_id, 140);
+    const ownerOK = () => !options?.owner || (this.validOwner(options.owner) && options.current?.() === true);
+    if (!ownerOK()) return {ok:false,skipped:'revoked'};
     const stateEvent = STATE_EVENTS.has(event);
     const key = JSON.stringify([id, stateEvent ? event : '', options?.transition || '']);
     const now = Date.now();
@@ -2900,7 +3304,7 @@ export class DotsBridgeServer {
       const isAnthropicRoutine = channel === 'webhook' && isAnthropicRoutineWebhook(url);
       const delays = this.wakeOptions.backoffMs ?? [1000, 3000];
       for (let i = 0; i < 3; i++) {
-        if (signal.aborted || !permitted())
+        if (signal.aborted || !ownerOK() || !permitted())
           return { ok: false, skipped: signal.aborted ? 'shutdown' : 'revoked' };
         if (Date.now() < this.rateLimitedUntil) return cooldown;
         const req = spec();
@@ -2969,7 +3373,8 @@ export class DotsBridgeServer {
       const subs = stateEvent
         ? this.state.subscriptions.filter(
             (s) =>
-              s.agent === 'duet' &&
+              s.agent === 'duet' && (!options?.owner || s.owner === options.owner) &&
+              this.deliverable(s,'duet') &&
               s.eventName === 'app.message.created' &&
               (event !== 'mission_finished' || s.channel === 'duet') &&
               Date.parse(s.refreshBefore) > Date.now() &&
@@ -3000,11 +3405,13 @@ export class DotsBridgeServer {
               },
             };
           },
-          () => this.state.subscriptions.includes(sub) && Date.parse(sub.refreshBefore) > Date.now()
+          () => this.deliverable(sub,'duet')
         );
         if (last.ok) success = last;
       }
       if (success) return accepted(success);
+      // The general Routine URL is not bound to this mission's originating credential.
+      if (options?.owner) return last ?? {ok:false,skipped:'no owner-bound subscription'};
       const url = (this.settings.duetWebhookUrl || '').trim();
       if (!url || !isAllowedRedirectUri(url) || signal.aborted)
         return last ?? { ok: false, skipped: signal.aborted ? 'shutdown' : 'no webhook configured' };

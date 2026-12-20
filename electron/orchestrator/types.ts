@@ -287,10 +287,14 @@ export interface AgentRunLog {
   errorText?: string;
   streamLines: string[];
   streamTotalCount?: number;
+  publicProgress?: { at: string; text: string }[];
   usage?: UsageMetrics;
 }
 
 export interface Mission {
+  /** Standalone Duet → Dots turn; never continue it through a local chief. */
+  dotsWorkerOnly?: boolean;
+  standalone?: import('./standalone').StandaloneLease;
   /** Absent only on records written before mission modes were introduced. */
   missionMode?: MissionMode;
   pipeline?: MissionPipeline;
@@ -306,6 +310,8 @@ export interface Mission {
   archived?: boolean;
   worktreePath?: string;
   worktreeBranch?: string;
+  /** Set only when ACC created both the worktree and branch, never inferred from their names. */
+  worktreeOwned?: boolean;
   sessions: Partial<Record<AgentId, string>>;
   directives: DirectiveItem[];
   reports: ReportItem[];

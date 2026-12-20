@@ -49,6 +49,7 @@ export function isCloudControlTool(name: string): name is CloudControlTool {
 }
 
 export function getCloudControlToolDefs(agentLabel: string) {
+  const duet = agentLabel === 'Claude Duet';
   return [
     {
       name: 'list_missions',
@@ -96,15 +97,17 @@ export function getCloudControlToolDefs(agentLabel: string) {
     },
     {
       name: 'start_mission',
-      description:
-        'Start a new mission in ACC: the chief agent plans and delegates to the local team. Returns mission_id and the project_path the mission works in; follow progress with get_mission_feed.',
+      description: duet
+        ? 'Start an ACC mission. chief_agent=dots queues a standalone cloud worker (no local chief or model selector). Follow the returned mission_id with get_mission_feed.'
+        : 'Start a new mission in ACC: the chief agent plans and delegates to the local team. Returns mission_id and the project_path the mission works in; follow progress with get_mission_feed.',
       inputSchema: {
         type: 'object',
         properties: {
           prompt: { type: 'string', description: 'The task for the chief agent' },
           title: { type: 'string' },
           mission_mode: { type: 'string', enum: ['chief', 'pipeline'], description: 'Optional mission mode; pipeline uses the configured worker, reviewer and a separate acceptance decision.' },
-          chief_agent: { type: 'string', enum: ['claude', 'codex', 'antigravity'] },
+          ...(duet ? {request_id:{type:'string', description:'Stable idempotency ID for standalone Dots tasks; reuse on retry.'}} : {}),
+          chief_agent: { type: 'string', enum: duet ? ['claude', 'codex', 'antigravity', 'dots'] : ['claude', 'codex', 'antigravity'] },
           project_path: {
             type: 'string',
             description:
@@ -223,6 +226,9 @@ export function buildFeedEntries(
     });
   }
   for (const run of m.runs) {
+    if (m.dotsWorkerOnly) {
+      for (const progress of run.publicProgress ?? []) entries.push({ at: progress.at, kind: 'run', text: '[progress dots] ' + progress.text });
+    }
     const head = `[run ${run.id} ${run.agent}${run.isChief ? ' chief' : ''}, ${run.status}] ${run.taskTitle}`;
     entries.push({
       at: run.finishedAt || run.startedAt,
