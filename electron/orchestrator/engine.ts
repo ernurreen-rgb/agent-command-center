@@ -33,6 +33,7 @@ import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, r
 import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
 import { availability, runSignals } from './agentAvailability';
 import { createPrStatusReader } from './prStatus';
+import {allowed as boardAllowed,createBoardReader,reviewedSource,parseReview,reviewFormat,PUBLIC_REPO} from './prBoard';
 import { buildPanelData } from './statusPanel';
 import {
   FileUnavailable, ProjectCheckRunner, publicText, validReadonlyArgs, readProjectFile, listProjectFiles, searchProject, safeError
@@ -148,6 +149,7 @@ export class OrchestratorEngine {
   private readonly acceptanceNotices = new Map<string, () => void>();
   private reportSubmittedInTurn = new Set<string>();
   private readonly runLogger: RunLogger;
+  private readonly readBoard=createBoardReader();
   private readonly projectChecks = new ProjectCheckRunner();
   private readonly readonlyAuditDir: string;
   private activeFileReads = 0;
@@ -229,9 +231,13 @@ export class OrchestratorEngine {
         this.syncDotsStatusIntoAgentMaps();
         this.emitSnapshot();
       },
-      onGetStatusPanel: () => {
+      onPanelBoardAllowed:(repo,viewer)=>boardAllowed(repo,this.store.getSettings().prBoard,viewer),
+      onGetStatusPanel: async viewer => {
         this.syncDotsStatusIntoAgentMaps();
-        return buildPanelData({ missions:this.store.getMissions().filter(m=>!m.dotsWorkerOnly),live:this.liveAgents,cli:this.cliStatuses,
+        const config=()=>this.store.getSettings().prBoard;
+        const board=boardAllowed(PUBLIC_REPO,config(),viewer)?await this.readBoard(config,viewer,()=>this.store.getMissions()):undefined;
+        const visible=this.store.getMissions().filter(m=>!m.dotsWorkerOnly && !m.privateBoardMission && !m.reports.some(r=>r.prReview && r.prReview.repo!==PUBLIC_REPO));
+        return buildPanelData({ board,missions:visible,live:this.liveAgents,cli:this.cliStatuses,
           config:this.store.getSettings().agents,remotePaused:this.store.getSettings().remoteControl.paused,
           clean:s=>this.cleanPublicText(s) });
       },
@@ -2648,17 +2654,24 @@ ${directiveBody}`;
       const diff = await this.getMissionDiff(m.id);
       if (!active()) return;
       if (paused()) return this.stopPipeline(m, 'aborted', 'Удалённые задачи приостановлены.');
+      const boardConfig=()=>this.store.getSettings().prBoard;
+      const reviewed=await reviewedSource(diff.worktreePath,diff.baseBranch,boardConfig());
+      if(!active())return;
+      if(reviewed && reviewed.repo!==PUBLIC_REPO)m.privateBoardMission=true;
       turn.stage = 'reviewer';
       this.store.upsertMission(m);
       this.emitSnapshot();
       const review = await this.handleDelegate({
         missionId: m.id, targetAgent: turn.reviewerAgent, taskTitle: 'Этап 2/3: независимое ревью',
-        prompt: reviewPrompt(original, worker.output, diff), reuseSession: false,
+        prompt: reviewPrompt(original, worker.output, diff)+(reviewed?'\n\n'+reviewFormat:''), reuseSession: false,
       }, { phase: 'reviewer', directive, previous: turn.workerAgent, next: 'duet' });
       if (!active()) return;
       if (!review.ok) return this.stopPipeline(m, review.aborted ? 'aborted' : 'failed', review.error || 'Рецензент не завершил проверку.');
       if (!review.output.trim()) return this.stopPipeline(m, 'failed', 'Рецензент не вернул текстовый вердикт.');
       const finalDiff = await this.getMissionDiff(m.id);
+      const after=reviewed && await reviewedSource(finalDiff.worktreePath,finalDiff.baseBranch,boardConfig());
+      const fields=parseReview(review.output);
+      const prReview=reviewed && after && JSON.stringify(reviewed)===JSON.stringify(after) && fields?{...reviewed,...fields}:undefined;
       if (!active()) return;
       const reviewWarning = finalDiff.diff !== diff.diff || finalDiff.branch !== diff.branch ||
         finalDiff.baseBranch !== diff.baseBranch || finalDiff.changedFiles.join('\0') !== diff.changedFiles.join('\0')
@@ -2672,6 +2685,7 @@ ${directiveBody}`;
       };
       m.reports.push({
         id: `rep_${crypto.randomBytes(5).toString('hex')}`, missionId: m.id, createdAt: now,
+        ...(prReview && !reviewWarning?{prReview}:{}),
         author: turn.reviewerAgent, title: 'Ревью завершено: требуется решение', summary: review.output || '(нет текстового вердикта)',
         status: 'needs_approval', filesChanged: finalDiff.changedFiles, diffSnapshot: finalDiff.diff,
         worktreeBranch: finalDiff.branch, worktreePath: finalDiff.worktreePath,

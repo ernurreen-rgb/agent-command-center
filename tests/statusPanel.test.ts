@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {createBoardReader,PUBLIC_REPO} from '../electron/orchestrator/prBoard';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import { DotsBridgeServer } from '../electron/orchestrator/dotsBridge';
 import { acceptanceBody } from '../electron/orchestrator/pipeline';
@@ -113,6 +114,30 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
       expect(body).not.toContain(x);
     if (route === '/api/status') expect(JSON.parse(body)).toEqual({ error: 'unauthorized' });
     else expect(body).toMatch(/<input type="password" name="token"/);
+  });
+  it('desktop grant names one phone session, not a shared credential; SSR, JSON, expiry and remote errors do not disclose another board',async()=>{
+    const sandbox='ernurreen-rgb/fixture-astra-sandbox',privateHead='a'.repeat(40),publicHead='b'.repeat(40),rawMarker='FAKE-TOKEN-HIDDEN';
+    const read=vi.fn(async(a:string[])=>{
+      const repo=a.includes('name=agent-command-center')?PUBLIC_REPO:sandbox,head=repo===PUBLIC_REPO?publicHead:privateHead;
+      return {data:{repository:{nameWithOwner:repo,isPrivate:repo!==PUBLIC_REPO,pullRequests:{nodes:[{number:9,headRefOid:head,baseRefName:'main',
+        headRefName:'feature',headRepository:{nameWithOwner:repo},title:rawMarker,commits:{nodes:[{commit:{oid:head,statusCheckRollup:{state:'SUCCESS'}}}]}}],
+        pageInfo:{hasNextPage:false,endCursor:null}}}}};
+    });
+    (e as any).readBoard=createBoardReader(read);
+    const one=(await login(key)).headers.get('set-cookie')!.split(';')[0],two=(await login(key)).headers.get('set-cookie')!.split(';')[0];
+    e.updateSettings({prBoard:{enabled:true}});
+    const first=(await (await get('/api/status',{Cookie:one})).json()).board;
+    expect(first.viewer).toMatch(/^[A-F0-9]{16}$/);expect(first.rows.map((r:any)=>r.repo)).toEqual([PUBLIC_REPO]);
+    e.updateSettings({prBoard:{enabled:true,sandbox,viewer:first.viewer}});
+    const yes=await (await get('/status',{Cookie:one})).text();expect(yes).toContain(privateHead);expect(yes).toContain('https://github.com/'+sandbox+'/pull/9');
+    expect(yes).not.toContain(rawMarker);expect(yes).not.toContain(key);expect(yes).not.toContain(one.split('=')[1]);
+    for(const headers of [{Cookie:two},{Authorization:'Bearer '+key},{'X-API-Key':first.viewer}]){
+      const no=await (await get('/api/status',headers as Record<string,string>)).text();
+      expect(no).not.toContain(privateHead);expect(no).not.toContain(sandbox);expect(no).not.toContain(rawMarker);
+    }
+    e.updateSettings({prBoard:{enabled:true}});const revoked=await (await get('/status',{Cookie:one})).text();
+    expect(revoked).not.toContain(privateHead);expect(revoked).not.toContain(sandbox);
+    b.generateDuetApiKey();expect((await get('/api/status',{Cookie:one})).status).toBe(401);
   });
   it('rejects query credentials even with a valid header, and rejects expired access or a refresh token', async () => {
     for (const route of ['/status', '/api/status'])

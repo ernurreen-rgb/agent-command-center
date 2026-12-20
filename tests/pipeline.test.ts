@@ -174,6 +174,21 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     return { events, url: 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/hook' };
   }
 
+  it.each([false,true])('records reviewer evidence only for the clean unchanged reviewed commit (dirty=%s)',async changed=>{
+    const head=execFileSync('git',['rev-parse','HEAD'],{cwd:project,encoding:'utf8'}).trim();
+    execFileSync('git',['remote','add','origin','https://github.com/ernurreen-rgb/agent-command-center.git'],{cwd:project});
+    engine.updateSettings({prBoard:{enabled:true},pipeline:localRoles});
+    cliRun.mockResolvedValueOnce(success('work')).mockImplementationOnce(async args=>{
+      expect(args.prompt).toContain('ACC_REVIEW:');
+      if(changed)fs.appendFileSync(path.join(project,'sample'),'during review');
+      return success('fixture review\nACC_REVIEW: {"verdict":"changes_requested","openFindings":2}');
+    });
+    const {missionId}=await engine.sendDirective({text:'Review local fixture'});
+    const m=await finishAt(missionId,'duet_acceptance');
+    if(changed)expect(m.reports.at(-1)?.prReview).toBeUndefined();
+    else expect(m.reports.at(-1)?.prReview).toEqual({repo:'ernurreen-rgb/agent-command-center',head,branch:'main',verdict:'changes_requested',openFindings:2});
+    expect(m.status).toBe('waiting_approval'); // a PR verdict never answers the acceptance card.
+  });
   it.each(['delegate_to_local_agent', 'start_mission'] as const)(
     '%s queues just one authenticated Dots worker, streams public progress and notifies Duet', async (name) => {
       const dots = await connectDots(true);

@@ -62,6 +62,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshClis,
   onToggleAgyMcp,
 }) => {
+  const [boardRepo,setBoardRepo]=useState(settings.prBoard?.sandbox||'');
+  const [boardViewer,setBoardViewer]=useState('');
+  const [boardNote,setBoardNote]=useState('');
   const [grantNote, setGrantNote] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const driveCfg = settings.driveSync ?? { enabled: false, rootPath: '', inboxPollSeconds: 30, fullJournal: true };
@@ -1351,6 +1354,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>Сворачивать в системный трей при закрытии окна</span>
               </label>
 
+              <div className="text-xs space-y-2">
+                <label><input type="checkbox" checked={settings.prBoard?.enabled===true}
+                  onChange={e=>{onUpdateSettings({prBoard:{enabled:e.target.checked}});setBoardViewer('');setBoardNote('');}} />
+                  Показывать открытые PR публичного ACC в авторизованной панели телефона</label>
+                {settings.prBoard?.enabled && <div className="space-y-2">
+                  <p>Личный sandbox не показывается без отдельного разрешения. Введите репозиторий и метку именно той сессии, которой доверяете.</p>
+                  <input aria-label="Личный sandbox" placeholder="Владелец/название sandbox" value={boardRepo} onChange={e=>setBoardRepo(e.target.value)} />
+                  <input aria-label="Метка сессии телефона" placeholder="Метка с телефона" value={boardViewer} onChange={e=>setBoardViewer(e.target.value)} />
+                  <button type="button" onClick={()=>{
+                    const sandbox=boardRepo.trim().toLowerCase(),viewer=boardViewer.trim().toUpperCase();
+                    if(!/^ernurreen-rgb\/[a-z0-9][a-z0-9-]{0,65}-astra-sandbox$/.test(sandbox)||!/^[A-F0-9]{16}$/.test(viewer)){
+                      setBoardNote('Нужны разрешённый личный sandbox и полная метка сессии.');return;}
+                    onUpdateSettings({prBoard:{enabled:true,sandbox,viewer}});setBoardNote('Разрешено только указанной сессии.');setBoardViewer('');
+                  }}>Разрешить просмотр этой сессии</button>
+                  {settings.prBoard.viewer && <button type="button" onClick={()=>{onUpdateSettings({prBoard:{enabled:true}});setBoardNote('Доступ отозван.');}}>Отозвать личный доступ</button>}
+                  {boardNote && <p>{boardNote}</p>}
+                </div>}
+              </div>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"

@@ -175,6 +175,7 @@ export interface RemoteControlSettings {
 }
 
 export interface AppSettings {
+  prBoard?: {enabled:boolean;sandbox?:string;viewer?:string};
   missionMode: MissionMode;
   pipeline: PipelineRoles;
   projectPath: string;
@@ -226,6 +227,7 @@ export interface DirectiveItem {
 }
 
 export interface ReportItem {
+  prReview?: import('./prBoard').ReviewEvidence;
   id: string;
   missionId: string;
   createdAt: string;
@@ -295,6 +297,8 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  /** Never expose this mission's free-text cards in the phone projection. */
+  privateBoardMission?:boolean;
   /** Standalone Duet → Dots turn; never continue it through a local chief. */
   dotsWorkerOnly?: boolean;
   standalone?: import('./standalone').StandaloneLease;
