@@ -9,6 +9,7 @@ import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import { StateStore } from '../electron/orchestrator/store';
 import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
 import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
+import * as prSync from '../electron/orchestrator/prAutoSync';
 import * as cli from '../electron/orchestrator/cliDetect';
 import * as runners from '../electron/orchestrator/runners';
 import * as worktrees from '../electron/orchestrator/worktree';
@@ -199,11 +200,20 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       expect(m.worktreePath).toBeUndefined();
       expect(m.runs.map(r => [r.agent,r.isChief])).toEqual([['dots',false]]);
       expect(desktopDecision).toHaveBeenCalledWith(expect.objectContaining({ sourceAgent:'duet', action:name }));
-      const [task] = (await tool('worker', dots, 'get_pending_tasks')).tasks;
+      const hints=()=>events.filter(e=>e.data?.channel==='default');
+      // A slow receiver may see the initial hint and up to two bounded retries before it first polls.
+      // Exercise the retry deliberately on one route; generic hints are not additional tasks.
+      const minimum=name==='delegate_to_local_agent'?2:1;
+      await vi.waitFor(()=>expect(hints().length).toBeGreaterThanOrEqual(minimum),stageWait);
+      const tasks=(await tool('worker',dots,'get_pending_tasks')).tasks;
+      expect(tasks).toHaveLength(1);
+      const [task]=tasks;
       expect(task).toMatchObject({ mission_id:id, from:'duet', title:'Fixture', prompt:'Summarize the sample' });
-      await vi.waitFor(() => expect(events).toHaveLength(1), eventWait);
-      expect(events[0].data).toMatchObject({channel:'default'});
-      expect(JSON.stringify(events[0])).not.toContain(task.prompt); expect(events[0].data.task_id).toBeUndefined();
+      const checkHints=()=>{
+        expect(hints().length).toBeGreaterThanOrEqual(minimum); expect(hints().length).toBeLessThanOrEqual(3);
+        for(const hint of hints()) {expect(JSON.stringify(hint)).not.toContain(task.prompt);expect(hint.data.task_id).toBeUndefined();}
+      };
+      checkHints();
       expect((await tool('worker', dots, 'claim_task',{task_id:task.task_id,attempt_id:'execution'})).claimed).toBe(true);
       expect((await tool('worker', dots, 'report_task_progress', { task_id:task.task_id, message:'Sample checked' })).ok).toBe(true);
       const feed = () => tool('duet', duetKey, 'get_mission_feed', { mission_id:id });
@@ -215,8 +225,11 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       expect(mission(id).runs.map(r=>r.agent)).toEqual(['dots']);
       expect(cliRun).not.toHaveBeenCalled();
       expect((await feed()).entries.some((e: { text: string }) => e.text.includes('[dots → duet') && e.text.includes('Synthetic result'))).toBe(true);
-      await vi.waitFor(() => expect(events).toHaveLength(2),eventWait);
-      expect(events[1].data).toMatchObject({event:'mission_'+mission(id).status,mission_id:id,remote_source:'duet'});
+      const terminal=()=>events.filter(e=>e.data?.event==='mission_'+mission(id).status);
+      await vi.waitFor(()=>expect(terminal()).toHaveLength(1),eventWait);
+      checkHints();
+      expect(events).toHaveLength(hints().length+1);
+      expect(terminal()[0].data).toMatchObject({event:'mission_'+mission(id).status,mission_id:id,remote_source:'duet'});
       expect((await tool('worker',dots,'reply_to_task',{ task_id:task.task_id,response:'Second receipt' })).ok).toBe(false);
       expect(cliRun).not.toHaveBeenCalled();
     });
@@ -470,6 +483,29 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     engine.abortMission(stopped.missionId);release();
     await vi.waitFor(()=>expect(mission(first.missionId).status).toBe('completed'),stageWait);
     expect(mission(stopped.missionId).status).toBe('aborted');expect(cliRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('defaults sync off, ignores unowned worktrees and sends one conflict task and Duet wake per head pair',async()=>{
+    const dots=await connectDots();
+    const {url,events}=await receiver(), cfg=engine.getSnapshot().settings;
+    const m=engine.createMission();
+    m.worktreeBranch='cc/mission-'+m.id.replace(/[^a-zA-Z0-9]/g,'').slice(0,8).toLowerCase();
+    const head='1'.repeat(40),main='2'.repeat(40);
+    const identity=vi.spyOn(prSync,'verifiedMissionBranch').mockResolvedValue({branch:m.worktreeBranch,localHead:head});
+    const origin=vi.spyOn(prSync,'isAccProject').mockResolvedValue(true);
+    vi.spyOn(prSync,'readOpenAccPr').mockResolvedValue({number:12,branch:m.worktreeBranch,head});
+    const merge=vi.spyOn(prSync,'syncOpenBranch').mockResolvedValue({kind:'conflict',main,head});
+    try {
+      expect(cfg.prAutoSync).toBe(false);await engine.checkMissionPullRequests();expect(origin).not.toHaveBeenCalled();
+      engine.updateSettings({prAutoSync:true,dotsBridge:{...cfg.dotsBridge,duetWebhookUrl:url}});
+      await engine.checkMissionPullRequests();expect(merge).not.toHaveBeenCalled();
+      m.worktreeOwned=true;await engine.checkMissionPullRequests();await engine.checkMissionPullRequests();
+      const pending=(await tool('dots',dots,'get_pending_tasks')).tasks;
+      expect(pending).toHaveLength(1);expect(pending[0].prompt).toContain('PR #12');
+      expect(m.reports.filter(r=>r.title.includes('PR #12'))).toHaveLength(1);
+      expect(m.prSyncConflict?.dispatched).toBe(true);
+      await vi.waitFor(()=>expect(events.filter(e=>e.event==='pr_sync_conflict')).toHaveLength(1),eventWait);
+    } finally {identity.mockRestore();origin.mockRestore();vi.mocked(prSync.readOpenAccPr).mockRestore();merge.mockRestore();}
   });
 
   it('keeps configured roles for the mission, accepts without a live Duet even after restart, and does not drain on rejection', async () => {
