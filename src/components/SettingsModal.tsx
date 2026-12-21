@@ -985,6 +985,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         )}
                       </div>
 
+                      <label className="flex items-center gap-2 text-[12px]">
+                        <input type="checkbox" checked={dotsCfg.notifyOnMissionFinish !== false}
+                          onChange={e => onUpdateSettings({ dotsBridge: { ...dotsCfg, notifyOnMissionFinish: e.target.checked } })} />
+                        Уведомлять о завершении миссии или ожидании решения
+                      </label>
                       {/* Optional Claude Routine /fire wake-up webhook */}
                       <div className="space-y-1.5">
                         <div className="text-[11px] text-[#5C5B57] dark:text-[#BDBCB4]">

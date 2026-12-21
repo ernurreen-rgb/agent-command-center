@@ -14,6 +14,7 @@ import {
   type EffortLevel,
   type Mission,
   type MissionMode,
+  type MissionWebhookDelivery,
   type OrchestratorSnapshot,
   type ProjectContext,
   type ReportItem,
@@ -46,6 +47,7 @@ import { AttachmentThumb, ImageLightbox } from './components/AttachmentPreview';
 import { formatStopwatch } from './utils/format';
 
 type TimelineEntry =
+  | { kind:'webhook_delivery'; createdAt:string; from:'acc'; to:'user'; item:MissionWebhookDelivery }
   | {
       kind: 'directive';
       createdAt: string;
@@ -414,6 +416,9 @@ export default function App() {
         from: 'user' as const,
         to: d.targetAgent ?? d.chiefAgent,
         item: d,
+      })),
+      ...(activeMission.webhookDeliveries ?? []).map(d => ({
+        kind:'webhook_delivery' as const, createdAt:d.at, from:'acc' as const, to:'user' as const, item:d,
       })),
       ...interAgentMsgs.map((msg) => ({
         kind: 'agent_message' as const,
@@ -956,6 +961,23 @@ export default function App() {
               ) : (
                 <div className="max-w-[700px] mx-auto space-y-6">
                   {filteredTimeline.map((entry) => {
+                    if (entry.kind === 'webhook_delivery') {
+                      const d = entry.item;
+                      const label: Record<MissionWebhookDelivery['outcome'], string> = {
+                        pending:'Отправляется', unknown:'Доставка не подтверждена', delivered:'Доставлено',
+                        failed:'Не доставлено', rate_limited:'Лимит запросов', missing_token:'Не задан токен',
+                        not_configured:'Webhook не настроен', cancelled:'Отправка отменена',
+                      };
+                      return <div key={d.id} className="rounded-lg border border-[#BDBCB4] p-3 text-xs">
+                        <strong>Уведомление: {label[d.outcome]}</strong>
+                        <div>{d.status} · {d.event} · попыток: {d.attempts}
+                          {d.httpStatus !== undefined && ' · HTTP ' + d.httpStatus}
+                          {d.channel && ' · ' + d.channel}{d.targetOrigin && ' · ' + d.targetOrigin}
+                          {d.detail === 'network_or_timeout' && ' · Нет подтверждения от сервера'}
+                        </div>
+                        <time dateTime={d.at}>{new Date(d.at).toLocaleString()}</time>
+                      </div>;
+                    }
                     if (entry.kind === 'directive') {
                       const d = entry.item;
                       const recipient =

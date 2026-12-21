@@ -69,6 +69,7 @@ export function getDefaultSettings(): AppSettings {
       systemPrompt: DEFAULT_DOTS_SYSTEM_PROMPT,
       duetSystemPrompt: DEFAULT_DUET_SYSTEM_PROMPT,
       duetWebhookUrl: '',
+      notifyOnMissionFinish: true,
       duetWebhookToken: '',
     },
     driveSync: {
@@ -189,6 +190,10 @@ export class StateStore {
       // Any mission left in "running" or "waiting_approval" after an abrupt shutdown
       // should recover cleanly so the UI never looks stuck forever.
       const missions = (parsed.missions ?? []).map((m) => {
+        // A request may already have reached its recipient. Never replay an uncertain delivery.
+        for (const delivery of m.webhookDeliveries ?? []) {
+          if (delivery.outcome === 'pending') { delivery.outcome = 'unknown'; delivery.detail = 'interrupted'; }
+        }
         // A claimed job may have caused effects outside ACC. Never replay it on restart.
         if (m.dotsWorkerOnly && m.standalone) {
           if (m.standalone.phase === 'claimed') {
@@ -412,6 +417,17 @@ export class StateStore {
   setMergeQueueGate(allow:boolean) {
     const next={...this.data,settings:{...this.data.settings,mergeQueue:{allowMergeToMain:allow}}};this.writeAtomic(next);this.data=next;
   }
+
+  /** Claim before transmission, even across restarts. On storage failure do not send. */
+  reserveMissionWake(m: Mission, entry: NonNullable<Mission['webhookDeliveries']>[number]): boolean {
+    if (this.getMission(m.id) !== m || m.webhookDeliveries?.some(d => d.id === entry.id)) return false;
+    const entries = m.webhookDeliveries ??= [];
+    entries.push(entry);
+    try { this.writeAtomic(this.data); }
+    catch { entries.pop(); return false; }
+    return true;
+  }
+
   private writeAtomic(data: PersistedData): void {
     const temp = this.filePath + '.' + crypto.randomUUID() + '.tmp';
     const backup = this.filePath + '.bak';

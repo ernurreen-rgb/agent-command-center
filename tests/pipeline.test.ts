@@ -440,6 +440,10 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(m.approvals[0]).toMatchObject({ status: 'resolved', decidedBy: 'duet', selectedOption: ACCEPT });
     expect(m.status).toBe('completed');
     expect([...new Set(stages)]).toEqual(['ready', 'worker', 'reviewer', 'duet_acceptance', 'completed']);
+    await vi.waitFor(() => expect(m.webhookDeliveries?.map(d=>d.outcome)).toEqual(['delivered','delivered']), eventWait);
+    expect(events.map(e=>e.status)).toEqual(['waiting_approval','completed']);
+    const feed = await tool('duet', duetKey, 'get_mission_feed', {mission_id:m.id});
+    expect(feed.entries.filter((e:{kind:string})=>e.kind==='webhook_delivery')).toHaveLength(2);
   });
 
   it('serializes chief and direct runs across missions in FIFO order and reports real queue length via MCP',async()=>{
