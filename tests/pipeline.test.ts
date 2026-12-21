@@ -384,6 +384,24 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(cliRun).not.toHaveBeenCalled();
   });
 
+  it('exposes only PR queue list/enqueue/remove to authenticated Duet, never start or gate',async()=>{
+    const call=(name:string,args:Record<string,unknown>={})=>tool('duet',duetKey,name,args);
+    expect((await call('merge_queue_list')).allow_merge_to_main).toBe(false);
+    expect((await call('merge_queue_enqueue',{pr_number:8,allow_merge_to_main:true})).ok).toBe(false);
+    for(const value of [0,-1,1.5,'8'])expect((await call('merge_queue_enqueue',{pr_number:value})).ok).toBe(false);
+    expect((await call('merge_queue_enqueue',{pr_number:8}))).toMatchObject({ok:true,running:false,allow_merge_to_main:false,
+      items:[{prNumber:8,stage:'queued',source:'duet'}]});
+    expect((await call('merge_queue_enqueue',{pr_number:8})).ok).toBe(false);
+    expect((await call('merge_queue_start')).ok).toBe(false);
+    expect((await call('merge_queue_approve_merge',{pr_number:8})).ok).toBe(false);
+    const rc=engine.getSnapshot().settings.remoteControl;
+    engine.updateSettings({remoteControl:{...rc,paused:true},mergeQueue:{allowMergeToMain:true}});
+    expect((await call('merge_queue_remove',{pr_number:8})).ok).toBe(false);
+    expect((await call('merge_queue_enqueue',{pr_number:9})).ok).toBe(false);
+    expect((await call('merge_queue_list')).allow_merge_to_main).toBe(false);
+    engine.updateSettings({remoteControl:{...rc,paused:false}});
+    expect((await call('merge_queue_remove',{pr_number:8}))).toMatchObject({ok:true,items:[]});
+  });
   it('uses real Dots task/reply, full worker output, mission diff, and an independently actionable Duet webhook approval', async () => {
     const dots = await connectDots();
     const { url, events } = await receiver();

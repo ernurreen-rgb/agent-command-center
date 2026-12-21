@@ -13,6 +13,7 @@ export const STATE_EVENTS = new Set([
   'mission_aborted',
   'report_needs_approval',
   'approval_needed',
+  'merge_queue_status',
 ]);
 const privateTag = /<(\/?)(thinking|thought|reasoning|analysis|scratchpad|inner_monologue|system-reminder|developer_message|system_message)\b[^>]*(?:>|$)/gi;
 // A public label can already precede the marker ("Approval: [thought] …").

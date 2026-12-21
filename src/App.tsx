@@ -36,6 +36,7 @@ import { PreviewPane } from './components/PreviewPane';
 import { TeamDrawer } from './components/TeamDrawer';
 import { DiffModal } from './components/DiffModal';
 import { SettingsModal } from './components/SettingsModal';
+import {MergeQueuePanel} from './components/MergeQueuePanel';
 import { QuotaModal } from './components/QuotaModal';
 import { RunViewerModal } from './components/RunViewerModal';
 import {
@@ -238,6 +239,7 @@ export default function App() {
   const [previewReloadTick, setPreviewReloadTick] = useState(0);
   const [previewLastChanged, setPreviewLastChanged] = useState<string | undefined>(undefined);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mergeQueueOpen,setMergeQueueOpen]=useState(false);
   const [quotaModalOpen, setQuotaModalOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [viewerRunId, setViewerRunId] = useState<string | null>(null);
@@ -877,6 +879,8 @@ export default function App() {
           agentScopeMode={agentScopeMode}
           previewOpen={previewOpen}
           teamDrawerOpen={teamDrawerOpen}
+          mergeQueue={snapshot.mergeQueue}
+          onOpenMergeQueue={()=>setMergeQueueOpen(true)}
           onRenameMission={
             activeMission
               ? (title) => handleUpdateMission(activeMission.id, { title })
@@ -1285,6 +1289,7 @@ export default function App() {
         );
       })()}
 
+      {mergeQueueOpen&&snapshot.mergeQueue&&<MergeQueuePanel model={snapshot.mergeQueue} action={window.commandCenter.mergeQueueAction} close={()=>setMergeQueueOpen(false)}/>}
       {settingsOpen && (
         <SettingsModal
           settings={settings}
@@ -1296,6 +1301,7 @@ export default function App() {
           bridgePort={snapshot.bridgePort}
           agyMcpConnected={snapshot.agyMcpConnected}
           driveSyncStatus={snapshot.driveSyncStatus}
+          onOpenMergeQueue={()=>{setSettingsOpen(false);setMergeQueueOpen(true);}}
           onClose={() => setSettingsOpen(false)}
           onUpdateSettings={handleUpdateSettings}
           onRefreshClis={async () => {

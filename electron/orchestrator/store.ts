@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import type { AgentId, AppSettings, Mission, ProjectContext, QuotaBucket } from './types';
+import type { AgentId, AppSettings, MergeQueueItem, Mission, ProjectContext, QuotaBucket } from './types';
 import { DEFAULT_DOTS_SYSTEM_PROMPT, DEFAULT_DUET_SYSTEM_PROMPT } from './cloudPrompts';
 import { isLegacyDefaultPrompt } from './cloudMcp';
 
@@ -24,6 +24,7 @@ function migrateCloudPrompts(dotsBridge: AppSettings['dotsBridge']): AppSettings
 
 export interface PersistedData {
   version: 1;
+  mergeQueueItems?: MergeQueueItem[];
   settings: AppSettings;
   missions: Mission[];
   spentStandalone?: { worker:string; request:string }[];
@@ -43,6 +44,7 @@ export function getDefaultSettings(): AppSettings {
 
   return {
     prBoard: {enabled:true},
+    mergeQueue: {allowMergeToMain:false},
     projectPath: defaultProject,
     missionMode: 'chief',
     pipeline: { workerAgent: 'dots', reviewerAgent: 'antigravity' },
@@ -143,6 +145,7 @@ export class StateStore {
       const mergedSettings: AppSettings = {
         ...defaults.settings,
         ...(parsed.settings ?? {}),
+        mergeQueue: {allowMergeToMain:parsed.settings?.mergeQueue?.allowMergeToMain===true},
         missionMode: parsed.settings?.missionMode === 'pipeline' ? 'pipeline' : 'chief',
         pipeline: { ...defaults.settings.pipeline, ...parsed.settings?.pipeline },
         dotsBridge: migrateCloudPrompts({
@@ -245,6 +248,8 @@ export class StateStore {
         missions,
         spentStandalone: parsed.spentStandalone ?? [],
         standaloneRecoveryBlocked: parsed.standaloneRecoveryBlocked === true,
+        mergeQueueItems: (parsed.mergeQueueItems ?? []).map(item => ['preflight','syncing','checking','reviewing','merging'].includes(item.stage)
+          ? {...item,stage:'stopped',stopReason:item.stage==='merging'?'merge_unverified':'interrupted'} : item),
         cachedQuotas: parsed.cachedQuotas ?? {},
         projectContexts: parsed.projectContexts ?? {},
       };
@@ -283,6 +288,7 @@ export class StateStore {
     this.data.settings = {
       ...this.data.settings,
       ...patch,
+      mergeQueue: this.data.settings.mergeQueue,
       pipeline: { ...this.data.settings.pipeline, ...patch.pipeline },
       dotsBridge: patch.dotsBridge
         ? { ...this.data.settings.dotsBridge, ...patch.dotsBridge }
@@ -402,6 +408,14 @@ export class StateStore {
     const missions = [mission, ...this.data.missions.filter(m => m.id !== mission.id)];
     this.writeAtomic({ ...this.data, missions });
     this.data.missions = missions;
+  }
+
+  getMergeQueueItems() {return this.data.mergeQueueItems ?? [];}
+  commitMergeQueue(items:MergeQueueItem[]) {
+    const next={...this.data,mergeQueueItems:items};this.writeAtomic(next);this.data=next;
+  }
+  setMergeQueueGate(allow:boolean) {
+    const next={...this.data,settings:{...this.data.settings,mergeQueue:{allowMergeToMain:allow}}};this.writeAtomic(next);this.data=next;
   }
 
   /** Claim before transmission, even across restarts. On storage failure do not send. */

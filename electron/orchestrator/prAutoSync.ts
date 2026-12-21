@@ -9,28 +9,30 @@ import type {Mission} from './types';
 const exec=promisify(execFile);
 export const ACC_REPOSITORY='ernurreen-rgb/agent-command-center';
 const remote='https://github.com/'+ACC_REPOSITORY+'.git';
-const hex=(s:unknown):s is string=>typeof s==='string' && /^[a-f0-9]{40}$/.test(s);
-const eligible=(s:string)=>s.length<=200 && /^[a-zA-Z0-9][a-zA-Z0-9_./-]*$/.test(s) &&
+export const hex=(s:unknown):s is string=>typeof s==='string' && /^[a-f0-9]{40}$/.test(s);
+export const eligible=(s:string)=>s.length<=200 && /^[a-zA-Z0-9][a-zA-Z0-9_./-]*$/.test(s) &&
   !/(?:^|\/)(?:\.|-|$)|\.\.|\/\/|\.lock(?:\/|$)|[./]$/.test(s) &&
   !/^(?:main|master|trunk|develop|dev|staging|prod|production|release|refs|HEAD)(?:\/|$)/i.test(s);
 export type SyncResult={kind:'unchanged'|'stale'|'synced'|'conflict';main?:string;head?:string;merge?:string};
-function cleanEnv() {
+export function cleanEnv() {
   const env={...process.env};
   for(const k of Object.keys(env)) if(/^GIT_/i.test(k)) delete env[k];
   return {...env,GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',
     GH_PROMPT_DISABLED:'1',GH_DEBUG:'',GH_NO_UPDATE_NOTIFIER:'1'};
 }
-async function git(cwd:string,args:string[]) {
+export async function git(cwd:string,args:string[],raw=false,beforeExec?:()=>void) {
   // Git for Windows rejects Node's device-path form of os.devNull as a config filename.
   // Real private paths work on both OSes and do not consult user hooks or global Git configuration.
   const isolated=await fs.mkdtemp(path.join(os.tmpdir(),'acc-git-cfg-'));
   try {
     const config=path.join(isolated,'empty.gitconfig'), hooks=path.join(isolated,'empty-hooks');
     await fs.writeFile(config,'',{flag:'wx',mode:0o600});await fs.mkdir(hooks);
-    return (await exec('git',['-C',cwd,'-c','core.hooksPath='+hooks,
+    beforeExec?.();
+    const result=await exec('git',['-C',cwd,'-c','core.hooksPath='+hooks,
       '-c','credential.helper=','-c','credential.https://github.com.helper=!gh auth git-credential',
       '-c','user.name=Agent Command Center','-c','user.email=acc-sync@users.noreply.github.com',...args],
-      {cwd:isolated,env:{...cleanEnv(),GIT_CONFIG_GLOBAL:config},windowsHide:true,timeout:45000,maxBuffer:1024*1024})).stdout.trim();
+      {cwd:isolated,env:{...cleanEnv(),GIT_CONFIG_GLOBAL:config},shell:false,windowsHide:true,timeout:45000,maxBuffer:1024*1024});
+    return raw ? result.stdout : result.stdout.trim();
   } finally {await fs.rm(isolated,{recursive:true,force:true});}
 }
 export async function isAccProject(project:string) {
@@ -84,15 +86,15 @@ export function parseOpenAccPr(branch:string,rows:unknown):OpenPr|undefined {
 
 /** Bare object database: never checks out PR code, runs hooks, modifies a working tree or resolves conflicts itself.
  * The transport argument is a test seam supplied by a local bare Git fixture; production uses the constant above. */
-export async function syncOpenBranch(pr:OpenPr,current:()=>Promise<boolean>,transport=remote):Promise<SyncResult> {
+export async function syncOpenBranch(pr:OpenPr,current:()=>Promise<boolean>,transport=remote,expectedMain?:string,beforePush?:()=>void):Promise<SyncResult> {
   if(!eligible(pr.branch)||!hex(pr.head)||!await current()) return {kind:'stale'};
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'acc-pr-sync-'));
   try {
-    await git(dir,['init','--bare','--quiet']);
+    await git(dir,['init','--bare','--quiet','--template=']);
     await git(dir,['fetch','--quiet','--no-tags','--no-recurse-submodules',transport,
       'refs/heads/main:refs/check/main','refs/heads/'+pr.branch+':refs/check/pr']);
     const main=await git(dir,['rev-parse','refs/check/main']),head=await git(dir,['rev-parse','refs/check/pr']);
-    if(!hex(main)||head!==pr.head||!await current()) return {kind:'stale'};
+    if(!hex(main)||(expectedMain!==undefined && main!==expectedMain)||head!==pr.head||!await current()) return {kind:'stale'};
     const ancestor=await git(dir,['merge-base',main,head]);
     if(ancestor===main) return {kind:'unchanged',main,head};
     let tree:string;
@@ -108,7 +110,7 @@ export async function syncOpenBranch(pr:OpenPr,current:()=>Promise<boolean>,tran
     const refs=await git(dir,['ls-remote','--heads',transport,'refs/heads/main','refs/heads/'+pr.branch]);
     const latest=new Map(refs.split('\n').map(l=>l.split(/\s+/)).map(([sha,ref])=>[ref,sha]));
     if(latest.get('refs/heads/main')!==main||latest.get('refs/heads/'+pr.branch)!==head||!await current())return {kind:'stale'};
-    await git(dir,['push','--porcelain',transport,merge+':refs/heads/'+pr.branch]);
+    await git(dir,['push','--porcelain',transport,merge+':refs/heads/'+pr.branch],false,beforePush);
     return {kind:'synced',main,head,merge};
   } finally {await fs.rm(dir,{recursive:true,force:true});}
 }

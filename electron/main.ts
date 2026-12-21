@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -20,6 +21,7 @@ import {createIdleUpdatePoll,prepareIdleUpdate,startHandoff,handoffActive,consum
 import {resolveNodeExe} from './orchestrator/cliDetect';
 import { approvalPage } from './orchestrator/approvalReview';
 import { OrchestratorEngine } from './orchestrator/engine';
+import {trustedQueueFrame} from './orchestrator/mergeQueueDesktop';
 import { LocalPreviewServer } from './orchestrator/previewServer';
 import { isNetworkPath, isPathInside, isSafeToOpenDirectly } from './orchestrator/safeOpen';
 import type { AgentId, AppSettings, AttachmentItem, MissionMode, WorkspaceMode } from './orchestrator/types';
@@ -249,6 +251,29 @@ function createWindow(): void {
 }
 
 function registerIpcHandlers(): void {
+  ipcMain.handle('cc:merge-queue-action',async (event,action:unknown,value?:unknown,head?:unknown)=>{
+    const rendererUrl=process.env.VITE_DEV_SERVER_URL
+      ? new URL(process.env.VITE_DEV_SERVER_URL).href : pathToFileURL(path.join(app.getAppPath(),'dist','index.html')).href;
+    const trusted=()=>trustedQueueFrame(event.sender,event.senderFrame,mainWindow,rendererUrl);
+    const q=engine?.mergeQueue;
+    if(!q||!trusted()||!mainWindow)return {ok:false,error:'desktop_only'};
+    if(action==='enqueue')return q.enqueue(value,'desktop');
+    if(action==='remove')return q.remove(value);
+    if(action==='stop')return q.stop();
+    if(action==='gate'&&value===false)return q.setGate(false);
+    if(action!=='start'&&!(action==='gate'&&value===true)&&
+       !(action==='approve'&&typeof value==='number'&&typeof head==='string'&&/^[a-f0-9]{40}$/.test(head)))return {ok:false,error:'invalid_action'};
+    const snapshot=q.consentFingerprint();
+    const items=q.list().items.filter(i=>i.stage!=='merged');
+    const info=action==='gate'?'Разрешить слияния в main после CI и ревью на точном SHA. Очередь не запустится сама.':
+      action==='approve'?'Разрешить только PR #'+value+' на HEAD '+head+'. Проверки будут повторены.':
+      'Запустить обработку: '+items.map(i=>'#'+i.prNumber).join(', ')+'. PR-ветки могут обновиться обычным push; если слияние разрешено, зелёные и одобренные PR будут слиты.';
+    const answer=await dialog.showMessageBox(mainWindow,{type:'warning',buttons:['Отмена','Подтвердить'],cancelId:0,defaultId:0,
+      title:'Agent Command Center',message:info});
+    if(answer.response!==1||!trusted()||engine?.mergeQueue!==q||snapshot!==q.consentFingerprint())return {ok:false,error:'not_confirmed_or_queue_changed'};
+    if(action==='gate')return q.setGate(true);
+    return action==='approve'?q.start({prNumber:value as number,head:head as string}):q.start();
+  });
   ipcMain.handle('cc:get-snapshot', () => {
     return engine?.getSnapshot();
   });

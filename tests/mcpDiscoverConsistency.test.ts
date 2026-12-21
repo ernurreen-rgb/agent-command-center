@@ -185,7 +185,8 @@ describe.each(ENDPOINTS)('$path: server/discover is consistent with initialize a
     expect(list.status).toBe(200);
     const names = (list.json!.result.tools as Array<{ name: string }>).map((t) => t.name);
     expect(names).toContain('get_pending_tasks');
-    expect(names).toHaveLength(ALL_TOOL_COUNT + (agent === 'duet' ? 1 : 0));
+    expect(names.filter(n=>n.startsWith('merge_queue_'))).toEqual(agent==='duet' ? ['merge_queue_enqueue','merge_queue_list','merge_queue_remove'] : []);
+    expect(names).toHaveLength(ALL_TOOL_COUNT + (agent === 'duet' ? 4 : 0));
 
     // 4. get_pending_tasks: the task names the mission's repo as its project, not the worktree.
     const dispatched = bridge.dispatchTask({
@@ -233,7 +234,7 @@ describe.each(ENDPOINTS)('$path: server/discover is consistent with initialize a
     for (const version of MCP_SUPPORTED_PROTOCOL_VERSIONS) {
       const list = await rpc('tools/list', {}, { headers: { 'Mcp-Protocol-Version': version } });
       expect(list.status).toBe(200);
-      expect(list.json!.result.tools).toHaveLength(ALL_TOOL_COUNT + (agent === 'duet' ? 1 : 0));
+      expect(list.json!.result.tools).toHaveLength(ALL_TOOL_COUNT + (agent === 'duet' ? 4 : 0));
     }
     // ...older clients that omit the header keep working...
     expect((await rpc('tools/list', {})).status).toBe(200);

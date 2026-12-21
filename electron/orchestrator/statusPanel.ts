@@ -1,8 +1,9 @@
-import type { AgentId, AgentRoleConfig, CliStatus, LiveAgentState, Mission } from './types';
+import type { AgentId, AgentRoleConfig, CliStatus, LiveAgentState, MergeQueueView, Mission } from './types';
 import { publicApprovalDescription, publicMissionTitle, shortPublic } from './missionNotice';
 
 type PanelInput = {
   board?:import('./prBoard').Board;
+  mergeQueue?:MergeQueueView;
   missions: Mission[];
   live: Record<AgentId, LiveAgentState>;
   cli: Record<AgentId, CliStatus>;
@@ -12,7 +13,7 @@ type PanelInput = {
 };
 
 export function buildPanelData(
-  { missions, live, cli, config, remotePaused, clean, board }: PanelInput,
+  { missions, live, cli, config, remotePaused, clean, board, mergeQueue }: PanelInput,
   now = new Date()
 ) {
   const txt = (v: unknown, max = 200) => shortPublic(v, max, clean);
@@ -20,6 +21,7 @@ export function buildPanelData(
   const agents: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
   return {
     ...(board?{board}:{}),
+    mergeQueue:mergeQueue??{running:false,activePr:null,allowMergeToMain:false,items:[]},
     generatedAt: txt(now.toISOString()),
     remotePaused: !!remotePaused,
     missions: visible.map((m) => {
@@ -160,6 +162,10 @@ function render(id,rows){
  if(!rows.length)list.append(el('p','Пока нет.','muted'));$(id).replaceChildren(list);
 }
 function update(s){
+ const q=s.mergeQueue;
+ $('merge-gate').textContent=q.allowMergeToMain?'Слияние в main разрешено':'Слияние в main выключено';
+ render('merge-queue',q.items.map(i=>['PR #'+i.prNumber,i.stage,['HEAD: '+(i.expectedHead||'—'),'CI: '+(i.ci||'—'),
+  'Ревью: '+(i.review?i.review.verdict+' · '+i.review.head:'—'),i.stopReason||'']]));
  const board=s.board;$('board-wrap').hidden=!board;
  render('board',board?board.rows.map(r=>[r.repo+' #'+r.number,boardLabels[r.ci]||'Нет данных CI',['HEAD: '+r.head,'Ревью ACC: '+(r.verdict?boardLabels[r.verdict]:'нет для этого HEAD'),'Открытые замечания: '+(r.openFindings??'нет данных')],[],'https://github.com/'+r.repo+'/pull/'+r.number]):[]);
  $('board-state').textContent=board?.unavailable.length?'Недоступно: '+board.unavailable.join(', '):'';
@@ -234,6 +240,9 @@ export function statusPage(s: PanelData, nonce: string) {
           ],
         }))
       ) +
+      '<p id="merge-gate">'+(s.mergeQueue.allowMergeToMain?'Слияние в main разрешено':'Слияние в main выключено')+'</p>'+
+      section('merge-queue','Очередь слияния',s.mergeQueue.items.map(i=>({title:'PR #'+i.prNumber,badge:i.stage,
+        lines:['HEAD: '+(i.expectedHead??'—'),'CI: '+(i.ci??'—'),'Ревью: '+(i.review?i.review.verdict+' · '+i.review.head:'—'),i.stopReason??'']})))+
       '<div id="board-wrap"'+(s.board?'':' hidden')+'>'+section('board','Открытые PR',(s.board?.rows||[]).map(boardCard))+
       '<p id="board-state">'+esc(s.board?.unavailable.length?'Недоступно: '+s.board.unavailable.join(', '):'')+
       '</p><small id="board-viewer">'+esc(s.board?.viewer?'Метка этой сессии: '+s.board.viewer:'')+'</small></div>'+

@@ -10,6 +10,8 @@ import type {
 } from './orchestrator/types';
 
 const api = {
+  mergeQueueAction: (action:'enqueue'|'remove'|'start'|'stop'|'gate'|'approve',value?:number|boolean,head?:string) =>
+    ipcRenderer.invoke('cc:merge-queue-action',action,value,head),
   getSnapshot: (): Promise<OrchestratorSnapshot> => ipcRenderer.invoke('cc:get-snapshot'),
   refreshClis: () => ipcRenderer.invoke('cc:refresh-clis'),
   refreshQuotas: () => ipcRenderer.invoke('cc:refresh-quotas'),

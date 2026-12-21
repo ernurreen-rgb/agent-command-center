@@ -112,6 +112,7 @@ export const CLOUD_MCP_CACHE_SCOPE = 'private' as const;
 export const LEGACY_DEFAULT_PROMPT_SHA256: Record<CloudMcpAgent, readonly string[]> = {
   // Prior defaults from both release lines, including the two pre-merge prompts.
   duet: [
+    '2cf27aa4035373c10d1decdaffa4c4f88713c412cbf92b3108cf57fd074db550',
     '0059cbbf4b03c7e33cc8a4e6d4d326096e7b9a8653af169dda5e75dd6aba574f',
     'b2a8bd96dfe394c89a851029f45ad35151ea40197101fbd686094d78c52ec590',
     '3c924851f168a08bf46a8290dced25e937ab8965d1e768cef936a415f74ff2fe',
