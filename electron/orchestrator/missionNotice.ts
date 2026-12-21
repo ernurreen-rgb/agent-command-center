@@ -15,7 +15,8 @@ export const STATE_EVENTS = new Set([
   'approval_needed',
 ]);
 const privateTag = /<(\/?)(thinking|thought|reasoning|analysis|scratchpad|inner_monologue|system-reminder|developer_message|system_message)\b[^>]*(?:>|$)/gi;
-const privateLine = /^\s*(?:(?:\[(?:say|progress|stderr|error)\]\s*)?(?:\[(?:thinking|thought|reasoning|analysis|scratchpad|inner_monologue|system-reminder|developer_message|system_message)(?:[ :][^\]]*)?\]|(?:thinking|thought|reasoning|analysis|scratchpad|inner_monologue|system-reminder|developer_message|system_message)\s*:))/im;
+// A public label can already precede the marker ("Approval: [thought] …").
+const privateLine = /\[(?:thinking|thought|reasoning|analysis|scratchpad|inner_monologue|system-reminder|developer_message|system_message|debug|trace)(?:[ :][^\]]*)?\]|(?:^|:\s*)(?:thinking|thought|reasoning|analysis|scratchpad|inner_monologue|system-reminder|developer_message|system_message|(?:system|developer)\s+(?:prompt|message|instructions))\s*:/im;
 
 /** Filter entire fields, including nested and unterminated private spans, before taking any prefix. */
 export function noticeText(value: string, clean: CleanText = redactSecrets): string {

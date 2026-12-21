@@ -3579,7 +3579,7 @@ ${directiveBody}`;
     this.emitSnapshot();
 
     this.notifyIfEnabled(
-      `Нужен аппрув: ${approval.title}`,
+      `Нужен аппрув: ${shortPublic(approval.title, 160, s => this.cleanPublicText(s))}`,
       publicApprovalDescription(mission, approval, (value) => this.cleanPublicText(value)),
       mission.id,
       {

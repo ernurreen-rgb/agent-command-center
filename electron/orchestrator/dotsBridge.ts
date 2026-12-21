@@ -3406,11 +3406,13 @@ export class DotsBridgeServer {
       permitted: () => boolean
     ): Promise<DuetWakeResult> => {
       const isAnthropicRoutine = channel === 'webhook' && isAnthropicRoutineWebhook(url);
+      const targetOrigin = this.redactForSharing(sanitizeWebhookTarget(url));
+      const stopped = (skipped:string): DuetWakeResult => ({ok:false, skipped, attempts, channel, targetOrigin});
       const delays = this.wakeOptions.backoffMs ?? [1000, 3000];
       for (let i = 0; i < 3; i++) {
-        if (!enabled()) return {ok:false, skipped:'disabled', attempts};
-        if (signal.aborted || !ownerOK() || !permitted())
-          return { ok: false, skipped: signal.aborted ? 'shutdown' : 'revoked' };
+        if (signal.aborted) return stopped('shutdown');
+        if (!enabled()) return stopped('disabled');
+        if (!ownerOK() || !permitted()) return stopped('revoked');
         if (Date.now() < this.rateLimitedUntil) return {...cooldown, rateLimited:true, attempts};
         const req = spec();
         attempts++;
@@ -3441,11 +3443,11 @@ export class DotsBridgeServer {
             );
           }
         } catch {
-          if (signal.aborted) return { ok: false, skipped: 'shutdown' };
+          if (signal.aborted) return stopped('shutdown');
           result = { ok: false, isAnthropicRoutine, error: 'network or timeout' };
           outcome = 'network_error';
         }
-        Object.assign(result, { attempts, channel, targetOrigin: this.redactForSharing(sanitizeWebhookTarget(url)) });
+        Object.assign(result, { attempts, channel, targetOrigin });
         this.appendDuetWebhookLog({
           trigger: 'wake',
           channel,
@@ -3470,7 +3472,7 @@ export class DotsBridgeServer {
         try {
           await sleep(Math.max(0, delays[i] ?? 0), undefined, { signal });
         } catch {
-          return { ok: false, skipped: 'shutdown' };
+          return stopped('shutdown');
         }
       }
       return { ok: false };

@@ -127,6 +127,28 @@ describe('mission finish delivery, isolated state and loopback receivers only', 
     expect(next.id).not.toBe(first.webhookDeliveries![0].id);
     expect(bodies).toHaveLength(2);
   });
+  it('does not replay a durably claimed transition interrupted before acknowledgment',async()=>{
+    configure(origin+'/fixture-hook');
+    vi.spyOn((engine as any).dotsBridge as DotsBridgeServer,'fireDuetWake').mockImplementation(()=>new Promise(()=>{}));
+    vi.spyOn(runners,'runCliAgent').mockResolvedValue(runResult(true));
+    const {missionId}=await engine.sendDirectMessage({text:'interrupted',targetAgent:'codex'});
+    await vi.waitFor(()=>expect(mission(missionId).webhookDeliveries?.[0].outcome).toBe('pending'));
+    await engine.shutdown(); startEngine();
+    const restored=mission(missionId);
+    expect(restored.webhookDeliveries?.[0]).toMatchObject({outcome:'unknown',detail:'interrupted'});
+    (engine as any).notifyTerminal(restored);
+    expect(restored.webhookDeliveries).toHaveLength(1); expect(bodies).toHaveLength(0);
+  });
+  it('stops retries on shutdown and records how many HTTP requests were actually attempted',async()=>{
+    configure(origin+'/fixture-hook');
+    (engine as any).dotsBridge.wakeOptions.backoffMs=[60_000,60_000]; responses=[503,200];
+    vi.spyOn(runners,'runCliAgent').mockResolvedValue(runResult(true));
+    const {missionId}=await engine.sendDirectMessage({text:'shutdown',targetAgent:'codex'});
+    await vi.waitFor(()=>expect(fs.existsSync(path.join(dir,'duet-webhook.log'))).toBe(true));
+    const m=mission(missionId); await engine.shutdown();
+    expect(await delivery(m)).toMatchObject({outcome:'unknown',attempts:1,channel:'webhook',targetOrigin:origin});
+    expect(bodies).toHaveLength(1);
+  });
   it.each([['finish switch',false,true],['remote switch',true,false]] as const)('honors %s without any network calls',async(_,finish,remote)=>{
     configure(origin+'/fixture-hook',token,finish);
     engine.updateSettings({remoteControl:{...engine.getSnapshot().settings.remoteControl,wakeDuetOnEvents:remote}});
@@ -167,6 +189,12 @@ describe('notification projection before clipping',()=>{
       expect(reportPreview('a'.repeat(300)+'<'+tag+'>private'.repeat(80))).toBe('a'.repeat(300));
       expect(reportPreview('OK\n['+tag+'] not public\nlater')).toBe('OK');
     });
+  it('keeps standalone reasoning markers private even after a UI label was prepended',()=>{
+    for(const marker of ['[thought]','[scratchpad]','[analysis: internal]','Developer instructions:','Thinking:']) {
+      const result=noticeText('Approval: '+marker+' private fixture\nprivate continuation');
+      expect(result).not.toContain('private');
+    }
+  });
   it('strips unclosed multiline keys, query values and clipped bearer material without deleting a public PR URL',()=>{
     const url='https://github.com/example/demo/pull/2';
     const result=noticeText(url+'?opaque=private\nhttps://example.test/hooks/private/path?x=private\n-----BEGIN OPENSSH PRIVATE KEY-----\nprivate');
