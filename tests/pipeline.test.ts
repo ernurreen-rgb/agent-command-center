@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
+import { DotsBridgeServer } from '../electron/orchestrator/dotsBridge';
 import { StateStore } from '../electron/orchestrator/store';
 import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
 import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
@@ -29,10 +30,11 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
   const cliRun = vi.spyOn(runners, 'runCliAgent');
   const stages: string[] = [];
   const desktopDecision = vi.fn(async () => true);
+  const desktopNotify = vi.fn();
   function newEngine() {
     return new OrchestratorEngine(state, dir, {
       onSnapshotChanged: (snapshot) => { const stage = snapshot.missions[0]?.pipeline?.stage; if (stage) stages.push(stage); },
-      onStreamEvent: () => {}, onNotify: () => {}, onConfirmDotsConnection: async () => true,
+      onStreamEvent: () => {}, onNotify: desktopNotify, onConfirmDotsConnection: async () => true,
       onConfirmRemoteRun: desktopDecision,
     });
   }
@@ -52,6 +54,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     fs.writeFileSync(path.join(project, 'sample'), 'baseline\n');
     git('add', 'sample'); git('commit', '-m', 'fixture');
     stages.length = 0;
+    desktopNotify.mockClear();
     desktopDecision.mockReset().mockResolvedValue(true);
     const store = new StateStore(state);
     const defaults = store.getSettings();
@@ -188,6 +191,22 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     await vi.waitFor(()=>expect(engine.idleForSelfUpdate()).toBe(true),stageWait);
     engine.updateSettings({selfUpdateWhenIdle:false});expect(engine.idleForSelfUpdate()).toBe(false);
   });
+  it('reports a failed self-update version to desktop and Duet only once',()=>{
+    const wake=vi.spyOn(DotsBridgeServer.prototype,'fireDuetWake').mockResolvedValue({ok:true});
+    try {
+      const message='Synthetic update failure';
+      engine.reportSelfUpdateFailure(message,'version-a');
+      engine.reportSelfUpdateFailure('Another attempt at the same version','version-a');
+      engine.reportSelfUpdateFailure(message,'version-b');
+      engine.reportSelfUpdateFailure(message,'version-a');
+
+      expect(desktopNotify.mock.calls).toEqual([['Обновление ACC',message],['Обновление ACC',message]]);
+      expect(wake.mock.calls).toEqual(['version-a','version-b'].map(version=>[
+        message,{event:'self_update_failed',status:'failed'},{force:true,transition:'self-update:'+version},
+      ]));
+    } finally { wake.mockRestore(); }
+  });
+
   it('sends an update failure to the configured Duet receiver without command output',async()=>{
     const {events,url}=await receiver(),settings=engine.getSnapshot().settings;
     engine.updateSettings({dotsBridge:{...settings.dotsBridge,duetWebhookUrl:url}});

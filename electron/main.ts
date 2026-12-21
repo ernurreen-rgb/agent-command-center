@@ -16,7 +16,7 @@ import {
   Tray,
   webContents,
 } from 'electron';
-import {prepareIdleUpdate,startHandoff,handoffActive,consumeUpdateError} from './orchestrator/selfUpdate';
+import {createIdleUpdatePoll,prepareIdleUpdate,startHandoff,handoffActive,consumeUpdateError} from './orchestrator/selfUpdate';
 import {resolveNodeExe} from './orchestrator/cliDetect';
 import { approvalPage } from './orchestrator/approvalReview';
 import { OrchestratorEngine } from './orchestrator/engine';
@@ -875,7 +875,6 @@ function registerIpcHandlers(): void {
 
 const gotLock = !(!app.isPackaged && process.platform==='win32' && handoffActive(app.getAppPath())) && app.requestSingleInstanceLock();
 let selfUpdateTimer:NodeJS.Timeout|undefined;
-let checkingUpdate=false, nextUpdateAttempt=0;
 if (!gotLock) {
   app.quit();
 } else {
@@ -1061,17 +1060,12 @@ if (!gotLock) {
     await engine.init();
     if(process.platform==='win32' && !app.isPackaged && !process.env.VITE_DEV_SERVER_URL) {
       if(consumeUpdateError(appRootDir)) engine.reportSelfUpdateFailure('Не удалось применить подготовленное обновление ACC.');
-      const poll=async()=>{
-        const idle=()=>!isQuitting && engine?.idleForSelfUpdate()===true;
-        if(checkingUpdate || Date.now()<nextUpdateAttempt || !idle()) return;
-        checkingUpdate=true;
-        try {
-          const node=resolveNodeExe();
-          await prepareIdleUpdate({root:appRootDir,node,idle,failed:(message,target)=>{
-            nextUpdateAttempt=Date.now()+60*60_000;engine?.reportSelfUpdateFailure(message,target);
-          },handoff:p=>startHandoff(p,node,idle,()=>{isQuitting=true;app.quit();})});
-        } finally { checkingUpdate=false; }
-      };
+      const idle=()=>!isQuitting && engine?.idleForSelfUpdate()===true;
+      const poll=createIdleUpdatePoll(idle, failed=>{
+        const node=resolveNodeExe();
+        return prepareIdleUpdate({root:appRootDir,node,idle,failed,
+          handoff:p=>startHandoff(p,node,idle,()=>{isQuitting=true;app.quit();})});
+      }, (message,target)=>engine?.reportSelfUpdateFailure(message,target));
       selfUpdateTimer=setInterval(()=>void poll(),5*60_000);selfUpdateTimer.unref();
       void poll();
     }

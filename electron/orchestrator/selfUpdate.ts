@@ -44,6 +44,31 @@ export interface UpdateInputs {
   build?:(candidate:string)=>Promise<void>;
   fixtureError?:(phase:string,error:unknown)=>void;
 }
+// One poller per running app. Keep retry timing independent of failure reporting.
+export function createIdleUpdatePoll(
+  idle: UpdateInputs['idle'],
+  attempt: (failed: UpdateInputs['failed']) => Promise<unknown>,
+  notify: UpdateInputs['failed'],
+  now: () => number = Date.now,
+) {
+  const notifiedTargets = new Set<string>();
+  let checking = false, retryAfter = 0;
+  return async () => {
+    if (checking || now() < retryAfter || !idle()) return;
+    checking = true;
+    try {
+      await attempt((message, target) => {
+        retryAfter = now() + 60 * 60_000;
+        if (target) {
+          if (notifiedTargets.has(target)) return;
+          notifiedTargets.add(target);
+        }
+        notify(message, target);
+      });
+    } finally { checking = false; }
+  };
+}
+
 export async function prepareIdleUpdate(input:UpdateInputs):Promise<'skipped'|'staged'|'failed'> {
   if(!input.idle()) return 'skipped';
   let stage='',retain=false,target='',phase='preflight';

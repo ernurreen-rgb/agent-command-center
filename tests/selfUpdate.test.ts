@@ -4,7 +4,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import ts from 'typescript';
-import {startHandoff,applyAfterExit,consumeUpdateError,prepareIdleUpdate,type UpdateInputs,type UpdatePlan} from '../electron/orchestrator/selfUpdate';
+import {createIdleUpdatePoll,startHandoff,applyAfterExit,consumeUpdateError,prepareIdleUpdate,type UpdateInputs,type UpdatePlan} from '../electron/orchestrator/selfUpdate';
 
 const dirs:string[]=[];
 const git=(cwd:string,...args:string[])=>execFileSync('git',['-C',cwd,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
@@ -37,7 +37,7 @@ function fixture(lock=false) {
   let diagnostic='';
   const fixtureError=(phase:string,error:unknown)=>{diagnostic=phase+': '+(error instanceof Error?error.message:'unknown fixture error');};
   const options:UpdateInputs={root,eligible,fixtureError,node:process.execPath,idle:()=>true,failed,handoff,build};
-  return {root,base,target,eligible,failed,handoff,build,options,dir,diagnostic:()=>diagnostic,plan:()=>plan!};
+  return {root,base,target,eligible,failed,handoff,build,options,dir,author,remote,diagnostic:()=>diagnostic,plan:()=>plan!};
 }
 afterEach(()=>{while(dirs.length)fs.rmSync(dirs.pop()!,{recursive:true,force:true,maxRetries:8,retryDelay:75});});
 describe('idle updater (temporary repositories, fake build and simulated launch only)',{timeout:90_000},()=>{
@@ -75,6 +75,33 @@ describe('idle updater (temporary repositories, fake build and simulated launch 
     expect(x.handoff).not.toHaveBeenCalled();expect(git(x.root,'rev-parse','HEAD')).toBe(x.base);
     expect(outputs.map(n=>read(x.root,n))).toEqual(outputs.map(()=>'old'));
     expect(fs.readdirSync(x.dir).filter(s=>s.startsWith('.acc-update-'))).toEqual([]);
+  });
+  it('retries the failed build hourly but reports only once per target SHA',async()=>{
+    const x=fixture(),built:string[]=[];
+    let now=0;
+    const retryHour=60*60_000;
+    const build=async(candidate:string)=>{
+      built.push(git(candidate,'rev-parse','HEAD'));
+      throw Error('synthetic build failure');
+    };
+    const poll=createIdleUpdatePoll(x.options.idle,failed=>prepareIdleUpdate({...x.options,failed,build}),x.failed,()=>now);
+
+    await poll();
+    now=retryHour-1;await poll();
+    expect(built).toEqual([x.target]);
+    now=retryHour;await poll();
+    expect(built).toEqual([x.target,x.target]);
+    expect(x.failed.mock.calls.map(([,sha])=>sha)).toEqual([x.target]);
+
+    fs.writeFileSync(path.join(x.author,'version'),'later');
+    git(x.author,'commit','-qam','later');git(x.author,'push',x.remote,'main');
+    const later=git(x.author,'rev-parse','HEAD');
+    expect(later).not.toBe(x.target);
+    now=2*retryHour-1;await poll();expect(built).toHaveLength(2);
+    now=2*retryHour;await poll();
+    expect(built).toEqual([x.target,x.target,later]);
+    expect(x.failed.mock.calls.map(([,sha])=>sha)).toEqual([x.target,later]);
+    expect(x.handoff).not.toHaveBeenCalled();expect(git(x.root,'rev-parse','HEAD')).toBe(x.base);
   });
   it('discards a successful build when a mission starts during staging',async()=>{
     const x=fixture();let idle=true;

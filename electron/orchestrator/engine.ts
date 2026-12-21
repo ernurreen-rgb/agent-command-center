@@ -126,6 +126,7 @@ export class OrchestratorEngine {
   private agyMcpConnected = false;
   private liveAgents: Record<AgentId, LiveAgentState>;
   private isShutdown = false;
+  private readonly notifiedUpdateVersions = new Set<string>();
   private readonly preparing = new Map<string, Promise<unknown>>();
   private readonly deleting = new Set<string>();
   private activeKillers = new Map<string, Set<() => void>>();
@@ -421,6 +422,12 @@ export class OrchestratorEngine {
   }
   reportSelfUpdateFailure(message:string,version='') {
     const settings=this.store.getSettings();
+    if(!settings.notificationsEnabled && !settings.remoteControl.wakeDuetOnEvents) return;
+    // The consumed post-exit error marker has no version; it is already one-shot.
+    if(version) {
+      if(this.notifiedUpdateVersions.has(version)) return;
+      this.notifiedUpdateVersions.add(version);
+    }
     if(settings.notificationsEnabled) this.callbacks.onNotify('Обновление ACC',message);
     if(settings.remoteControl.wakeDuetOnEvents) void this.dotsBridge.fireDuetWake(message,
       {event:'self_update_failed',status:'failed'},{force:true,transition:'self-update:'+version});
