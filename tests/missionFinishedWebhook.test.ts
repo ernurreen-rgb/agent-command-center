@@ -193,6 +193,7 @@ describe('notification projection before clipping',()=>{
     for(const marker of ['[thought]','[scratchpad]','[analysis: internal]','Developer instructions:','Thinking:']) {
       const result=noticeText('Approval: '+marker+' private fixture\nprivate continuation');
       expect(result).not.toContain('private');
+      expect(noticeText('Public line\n   '+marker+' private')).not.toContain('private');
     }
   });
   it('strips unclosed multiline keys, query values and clipped bearer material without deleting a public PR URL',()=>{
