@@ -293,6 +293,8 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  acceptanceCriteria?: string;
+  maxReviewRounds?: number;
   /** Last normal sync push; lets the checked-out branch stay untouched across subsequent main updates. */
   prSyncProof?: {number:number;branch:string;localHead:string;lastPushed:string};
   /** Only written for a verified conflict on this mission's ACC-owned remote PR. */
@@ -494,6 +496,8 @@ export interface CommandCenterApi {
     title?: string;
     projectPath?: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
   }) => Promise<Mission>;
@@ -506,6 +510,8 @@ export interface CommandCenterApi {
     missionId?: string;
     text: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
     projectPath?: string;

@@ -185,6 +185,8 @@ export function getCloudControlToolDefs(agentLabel: string) {
         properties: {
           prompt: { type: 'string', description: 'The task for the chief agent' },
           title: { type: 'string' },
+          acceptanceCriteria: { type:'string', maxLength:8000, description:'Optional acceptance criteria. Pipeline reviewers judge only these criteria.' },
+          maxReviewRounds: { type:'integer', minimum:1, maximum:100, default:3, description:'Maximum pipeline review rounds, including the first review.' },
           mission_mode: { type: 'string', enum: ['chief', 'pipeline'], description: 'Optional mission mode; pipeline uses the configured worker, reviewer and a separate acceptance decision.' },
           ...(duet ? {request_id:{type:'string', description:'Stable idempotency ID for standalone Dots tasks; reuse on retry.'}} : {}),
           chief_agent: { type: 'string', enum: duet ? ['claude', 'codex', 'antigravity', 'dots'] : ['claude', 'codex', 'antigravity'] },

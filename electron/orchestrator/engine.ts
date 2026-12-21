@@ -29,7 +29,7 @@ import type {
   WorkspaceMode,
   WorktreeDiffInfo,
 } from './types';
-import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
+import { ACCEPT, REJECT, REQUEST_FIXES, reviewSettings, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
 import { availability, runSignals } from './agentAvailability';
 import { ACC_REPOSITORY, boundPr, isAccProject, readOpenAccPr, syncOpenBranch, verifiedMissionBranch } from './prAutoSync';
@@ -997,7 +997,7 @@ export class OrchestratorEngine {
     const str = (v: unknown) => typeof v === 'string' ? v : '';
     const missing = {ok:false,error:'Mission not found.'};
     const keys: Record<string,string[]> = {
-      start_mission:['chief_agent','mission_mode','prompt','title','project_path','request_id'],
+      start_mission:['chief_agent','mission_mode','prompt','title','project_path','request_id','acceptanceCriteria','maxReviewRounds'],
       send_directive:['mission_id','text'],stop_mission:['mission_id'],
       delegate_to_local_agent:['target_agent','prompt','task_title','project_path','request_id'],
       get_mission_feed:['mission_id','since','include_run_output','max_chars'],
@@ -1006,6 +1006,9 @@ export class OrchestratorEngine {
     if (keys[name] && Object.keys(args).some(k => !keys[name].includes(k))) return {ok:false,error:'Unexpected tool argument.'};
     if (name === 'start_mission' && args.chief_agent !== undefined && !['claude','codex','antigravity','dots'].includes(str(args.chief_agent)))
       return {ok:false,error:'Unknown chief_agent.'};
+    let reviewConfig: ReturnType<typeof reviewSettings>;
+    try { reviewConfig = reviewSettings(args.acceptanceCriteria, args.maxReviewRounds); }
+    catch (error) { return {ok:false,error:(error as Error).message}; }
     const scoped = ['get_mission_feed','send_directive','stop_mission'].includes(name);
     const id = args.mission_id;
     const targetMission = typeof id === 'string' ? this.store.getMission(id) : undefined;
@@ -1047,6 +1050,7 @@ export class OrchestratorEngine {
       }
       const prompt = typeof args.prompt === 'string' ? this.cleanPublicText(args.prompt.trim()) : '';
       if (!prompt) return { ok: false, error: 'prompt is required.' };
+      const scopedPrompt = reviewConfig.acceptanceCriteria ? prompt + '\n\nКритерии приёмки:\n' + this.cleanPublicText(reviewConfig.acceptanceCriteria) : prompt;
       const rawTitle = name === 'delegate_to_local_agent' ? args.task_title : args.title;
       const title = shortPublic(rawTitle || prompt, 80, value => this.cleanPublicText(value));
       // This route publishes only the selected project's label/path, never an arbitrary local path,
@@ -1060,18 +1064,20 @@ export class OrchestratorEngine {
           (typeof args.request_id !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(args.request_id)))) {
         return {ok:false,error:'Invalid credential or request_id.'};
       }
-      if (prompt.length > 100_000) return {ok:false,error:'Prompt too large.'};
+      if (scopedPrompt.length > 100_000) return {ok:false,error:'Prompt too large.'};
       const key = String(args.request_id ?? '');
-      const existing = this.standalone.previous(owner,title,prompt,project,key);
+      const existing = this.standalone.previous(owner,title,scopedPrompt,project,key,reviewConfig.maxReviewRounds);
       if (existing) return existing;
       this.standalone.tick();
       if (this.standalone.busy()) return {ok:false,error:'Dots is busy.',retry_after_ms:2000};
       const invited = this.dotsBridge.inviteWorker();
       if (!invited) return {ok:false,error:'Connect exactly one unused, desktop-approved /mcp/worker grant. Shared credentials are not eligible.'};
-      const gate = await this.gateRemoteRun('duet', name, `Duet → Dots · ${title}\nПроект: ${project}\n${prompt}`, true);
+      const gate = await this.gateRemoteRun('duet', name, `Duet → Dots · ${title}\nПроект: ${project}\n${scopedPrompt}`, true);
       if (!gate.ok) return gate;
       if (!allowed()) return changed;
-      const queued=this.standalone.enqueue(owner, invited, title, prompt, project, key);
+      const queued=this.standalone.enqueue(owner, invited, title, scopedPrompt, project, key, {
+        ...reviewConfig, acceptanceCriteria:reviewConfig.acceptanceCriteria && this.cleanPublicText(reviewConfig.acceptanceCriteria),
+      });
       if ('mission_id' in queued && queued.mission_id) this.callbacks.onFocusMission?.(queued.mission_id);
       return queued;
     }
@@ -1090,7 +1096,7 @@ export class OrchestratorEngine {
       const summary = name === 'answer_approval' ? [str(args.approval_id),str(args.option),str(args.comment)].join('\n')
         : ['Получатель: ' + recipients,'Проект: ' + project, 'Режим: ' + mode + ' / ' + workspaceMode,
           name === 'send_directive' ? targetMission?.id : str(args.title),str(args.text || args.prompt)].join('\n');
-      const gate = await this.gateRemoteRun(source, name, summary);
+      const gate = await this.gateRemoteRun(source, name, summary + (name === 'start_mission' && reviewConfig.acceptanceCriteria ? '\nКритерии приёмки: ' + reviewConfig.acceptanceCriteria : ''));
       if (!gate.ok) return gate;
       if (!allowed()) return changed;
     }
@@ -1181,7 +1187,7 @@ export class OrchestratorEngine {
         if (args.mission_mode !== undefined && args.mission_mode !== 'chief' && args.mission_mode !== 'pipeline') {
           return { ok: false, error: 'Unknown mission_mode.' };
         }
-        const res = await this.sendDirective({text:prompt, chiefAgent:chief, projectPath:project, source, missionMode:mode, workspaceMode, current:unchanged});
+        const res = await this.sendDirective({text:prompt, chiefAgent:chief, projectPath:project, source, missionMode:mode, workspaceMode, ...reviewConfig, current:unchanged});
         const created = res.ok ? this.store.getMission(res.missionId) : undefined;
         if (created && title) {
           created.title = shortPublic(title, 80, s => this.cleanPublicText(s));
@@ -1834,6 +1840,8 @@ export class OrchestratorEngine {
   }
 
   createMission(params?: {
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     title?: string;
     projectPath?: string;
     chiefAgent?: AgentId;
@@ -1844,6 +1852,7 @@ export class OrchestratorEngine {
     const now = new Date().toISOString();
     const mission: Mission = {
       id: `m_${crypto.randomBytes(6).toString('hex')}`,
+      ...reviewSettings(params?.acceptanceCriteria, params?.maxReviewRounds),
       title: params?.title?.trim() || 'Новая миссия',
       missionMode: params?.missionMode ?? settings.missionMode,
       pipeline: (params?.missionMode ?? settings.missionMode) === 'pipeline'
@@ -1978,9 +1987,30 @@ export class OrchestratorEngine {
     if (owner) {
       const app = owner.approvals.find((a) => a.id === approvalId);
       if (!app || !isOpenAcceptance(owner, app) || source === 'dots' ||
-          (selectedOption !== ACCEPT && selectedOption !== REJECT)) return { ok: false };
+          !app.options.includes(selectedOption) || ![ACCEPT, REJECT, REQUEST_FIXES].includes(selectedOption)) return { ok: false };
       const now = new Date().toISOString();
       Object.assign(app, { status: 'resolved', selectedOption, userComment: userComment?.trim(), resolvedAt: now, decidedBy: source });
+      if (selectedOption === REQUEST_FIXES) {
+        const turn = owner.pipeline!;
+        const round = turn.reviewRound ?? 1;
+        const directive = owner.directives.find(d => d.id === turn.directiveId);
+        this.closeAcceptanceNotice(approvalId);
+        if (!directive || round >= (owner.maxReviewRounds ?? 3)) {
+          this.stopPipeline(owner, 'failed', 'Лимит раундов ревью исчерпан без приёмки: ' + round + '.');
+          this.store.flushSync();
+          return {ok:true};
+        }
+        const next: MissionPipeline = {...turn, stage:'worker', approvalId:undefined, reviewRound:round + 1};
+        owner.pipeline = next;
+        owner.status = 'running';
+        owner.updatedAt = now;
+        this.store.upsertMission(owner);
+        this.store.flushSync();
+        this.emitSnapshot();
+        const feedback = [owner.reports.filter(r => r.status === 'needs_approval').at(-1)?.summary, userComment].filter(Boolean).join('\n');
+        void this.executePipelineTurn(owner, directive, next, feedback);
+        return {ok:true};
+      }
       owner.status = selectedOption === ACCEPT ? 'completed' : 'failed';
       owner.pipeline!.stage = owner.status;
       owner.pipeline!.detail = selectedOption;
@@ -2037,6 +2067,8 @@ export class OrchestratorEngine {
   }
 
   async sendDirective(params: {
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     current?: () => boolean;
     missionId?: string;
     text: string;
@@ -2061,6 +2093,12 @@ export class OrchestratorEngine {
     const settings = this.store.getSettings();
     let mission = params.missionId ? this.store.getMission(params.missionId) : undefined;
 
+    let review: ReturnType<typeof reviewSettings>;
+    try {
+      if (mission?.directives.length && (params.acceptanceCriteria !== undefined || params.maxReviewRounds !== undefined))
+        throw new Error('Review settings are locked after mission start.');
+      review = reviewSettings(params.acceptanceCriteria ?? mission?.acceptanceCriteria, params.maxReviewRounds ?? mission?.maxReviewRounds);
+    } catch (error) { return {ok:false, missionId:mission?.id ?? '', error:(error as Error).message}; }
     if (params.missionId && (this.preparing.has(params.missionId) || this.deleting.has(params.missionId))) {
       return { ok: false, missionId: params.missionId, error: 'Mission workspace is busy.' };
     }
@@ -2104,6 +2142,7 @@ export class OrchestratorEngine {
 
     if (!mission) {
       mission = this.createMission({
+        ...review,
         title: autoTitle,
         projectPath: chosenProject,
         chiefAgent: chosenChief,
@@ -2111,6 +2150,7 @@ export class OrchestratorEngine {
         missionMode: mode,
       });
     } else {
+      Object.assign(mission, review);
       mission.chiefAgent = chosenChief;
       mission.missionMode = mode;
       if (mode !== 'pipeline') mission.pipeline = undefined;
@@ -2123,7 +2163,7 @@ export class OrchestratorEngine {
 
     const directiveId = `dir_${crypto.randomBytes(5).toString('hex')}`;
     const pipeline: MissionPipeline | undefined = mode === 'pipeline' ? {
-      workerAgent: roles.workerAgent, reviewerAgent: roles.reviewerAgent, stage: 'worker', directiveId,
+      workerAgent: roles.workerAgent, reviewerAgent: roles.reviewerAgent, stage: 'worker', directiveId, reviewRound: 1,
     } : undefined;
     mission.remoteSource = params.source === 'duet' || params.source === 'dots' ? params.source : undefined;
     // Reserve both chief and pipeline before the first asynchronous Git operation.
@@ -2653,9 +2693,9 @@ export class OrchestratorEngine {
 
     const attachmentBlock = this.formatAttachmentsBlock(directive.attachments, chief);
     const contextBlock = this.buildProjectContextBlock(mission.projectPath);
-    const directiveBody = directive.text
+    const directiveBody = (directive.text
       ? `${directive.text}${attachmentBlock}`
-      : attachmentBlock.trimStart();
+      : attachmentBlock.trimStart()) + (mission.acceptanceCriteria ? '\n\nКритерии приёмки:\n' + mission.acceptanceCriteria : '');
 
     if (!isFirstForChief) {
       return `NEW USER DIRECTIVE (follow-up in this mission):${contextBlock}
@@ -2711,11 +2751,11 @@ ${directiveBody}`;
       summary: detail, status: 'blocked', filesChanged: [], workersUsed: [], risks: [], nextSteps: [],
     });
     this.store.upsertMission(m);
-    this.notifyTerminal(m);
+    this.notifyTerminal(m, detail);
     this.emitSnapshot();
   }
 
-  private async executePipelineTurn(m: Mission, directive: DirectiveItem, turn: MissionPipeline): Promise<void> {
+  private async executePipelineTurn(m: Mission, directive: DirectiveItem, turn: MissionPipeline, feedback?: string): Promise<void> {
     const active = () => this.pipelineActive(m, turn);
     const paused = () => Boolean(m.remoteSource && this.store.getSettings().remoteControl.paused);
     const original = [directive.text, directive.attachments?.length
@@ -2725,7 +2765,8 @@ ${directiveBody}`;
       if (paused()) return this.stopPipeline(m, 'aborted', 'Удалённые задачи приостановлены.');
       const worker = await this.handleDelegate({
         missionId: m.id, targetAgent: turn.workerAgent, taskTitle: 'Этап 1/3: исполнение',
-        prompt: original, reuseSession: false,
+        prompt: [original, m.acceptanceCriteria && 'Критерии приёмки:\n' + m.acceptanceCriteria,
+          feedback && 'Доработка по результатам предыдущего ревью:\n' + feedback].filter(Boolean).join('\n\n'), reuseSession: false,
       }, { phase: 'worker', directive, next: turn.reviewerAgent });
       if (!active()) return;
       if (!worker.ok) return this.stopPipeline(m, worker.aborted ? 'aborted' : 'failed', worker.error || 'Исполнитель не завершил задание.');
@@ -2738,7 +2779,7 @@ ${directiveBody}`;
       this.emitSnapshot();
       const review = await this.handleDelegate({
         missionId: m.id, targetAgent: turn.reviewerAgent, taskTitle: 'Этап 2/3: независимое ревью',
-        prompt: reviewPrompt(original, worker.output, diff), reuseSession: false,
+        prompt: reviewPrompt(original, worker.output, diff, m.acceptanceCriteria), reuseSession: false,
       }, { phase: 'reviewer', directive, previous: turn.workerAgent, next: 'duet' });
       if (!active()) return;
       if (!review.ok) return this.stopPipeline(m, review.aborted ? 'aborted' : 'failed', review.error || 'Рецензент не завершил проверку.');
@@ -2752,8 +2793,8 @@ ${directiveBody}`;
       const approval: ApprovalRequest = {
         id: `app_${crypto.randomBytes(5).toString('hex')}`, missionId: m.id, createdAt: now,
         author: turn.reviewerAgent, kind: 'pipeline_acceptance', title: 'Этап 3/3: приёмка через Claude Duet или в ACC',
-        description: [reviewWarning, acceptanceBody(original, worker.output, review.output, finalDiff)].filter(Boolean).join('\n\n'),
-        options: [ACCEPT, REJECT], status: 'pending',
+        description: [reviewWarning, acceptanceBody(original + (m.acceptanceCriteria ? '\nКритерии приёмки:\n' + m.acceptanceCriteria : ''), worker.output, review.output, finalDiff)].filter(Boolean).join('\n\n'),
+        options: [ACCEPT, REJECT, REQUEST_FIXES], status: 'pending',
       };
       m.reports.push({
         id: `rep_${crypto.randomBytes(5).toString('hex')}`, missionId: m.id, createdAt: now,
