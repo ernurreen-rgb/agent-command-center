@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import { StateStore } from '../electron/orchestrator/store';
-import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
+import { ACCEPT, REJECT, REQUEST_FIXES } from '../electron/orchestrator/pipeline';
 import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
 import * as prSync from '../electron/orchestrator/prAutoSync';
 import * as cli from '../electron/orchestrator/cliDetect';
@@ -190,6 +190,22 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     else expect(m.reports.at(-1)?.prReview).toEqual({repo:'ernurreen-rgb/agent-command-center',head,branch:'main',verdict:'changes_requested',openFindings:2});
     expect(m.status).toBe('waiting_approval'); // a PR verdict never answers the acceptance card.
   });
+  it('passes acceptance criteria and the PR-board verdict format to the same reviewer', async () => {
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/ernurreen-rgb/agent-command-center.git'], { cwd: project });
+    engine.updateSettings({ prBoard: { enabled: true }, pipeline: localRoles });
+    const criteria = 'A synthetic report must include the approved sample.';
+    cliRun.mockResolvedValueOnce(success('fixture work')).mockResolvedValueOnce(
+      success('fixture review\nACC_REVIEW: {"verdict":"approved","openFindings":0}'),
+    );
+    const { missionId } = await engine.sendDirective({ text: 'Review local fixture', acceptanceCriteria: criteria });
+    const m = await finishAt(missionId, 'duet_acceptance');
+    const reviewer = cliRun.mock.calls[1][0].prompt;
+    expect(reviewer).toContain(criteria);
+    expect(reviewer).toContain('ACC_REVIEW:');
+    expect(m.reports.at(-1)?.prReview).toMatchObject({ verdict: 'approved', openFindings: 0 });
+    expect(m.status).toBe('waiting_approval');
+  });
+
   it.each(['delegate_to_local_agent', 'start_mission'] as const)(
     '%s queues just one authenticated Dots worker, streams public progress and notifies Duet', async (name) => {
       const dots = await connectDots(true);
@@ -361,6 +377,94 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(m.approvals[0]).toMatchObject({ status: 'resolved', decidedBy: 'duet', selectedOption: ACCEPT });
     expect(m.status).toBe('completed');
     expect([...new Set(stages)]).toEqual(['ready', 'worker', 'reviewer', 'duet_acceptance', 'completed']);
+  });
+
+  it('passes criteria from MCP, counts actual reviewer rounds, stops once at the cap and notifies Duet', async () => {
+    const {url,events} = await receiver();
+    engine.updateSettings({pipeline:localRoles, dotsBridge:{...engine.getSnapshot().settings.dotsBridge,duetWebhookUrl:url}});
+    const criteria = 'Synthetic result must contain the word violet.';
+    const res = await tool('duet',duetKey,'start_mission',{prompt:'Write a sample',mission_mode:'pipeline',
+      chief_agent:'codex',acceptanceCriteria:criteria,maxReviewRounds:2});
+    expect(res.ok).toBe(true);
+    const m = await finishAt(res.mission_id,'duet_acceptance');
+    expect(m).toMatchObject({acceptanceCriteria:criteria,maxReviewRounds:2,pipeline:{reviewRound:1}});
+    expect(cliRun.mock.calls[1][0].prompt).toContain('только по следующим критериям');
+    expect(cliRun.mock.calls[1][0].prompt).toContain(criteria);
+    const first = m.pipeline!.approvalId!;
+    expect(first).toBeTruthy();
+    const decide=(approval_id:string)=>tool('duet',duetKey,'answer_approval',{approval_id,option:REQUEST_FIXES,comment:'Add violet'});
+    expect((await decide(first)).ok).toBe(true);
+    expect((await decide(first)).ok).toBe(false);
+    await finishAt(m.id,'duet_acceptance');
+    expect(m.pipeline!.reviewRound).toBe(2);
+    expect(cliRun.mock.calls[2][0].prompt).toContain('Add violet');
+    expect(cliRun.mock.calls[3][0].prompt).toContain(criteria);
+    const last=m.pipeline!.approvalId!; expect(last).not.toBe(first);
+    expect((await decide(last)).ok).toBe(true);
+    expect(m).toMatchObject({status:'failed',pipeline:{stage:'failed',reviewRound:2}});
+    expect(m.pipeline!.detail).toContain('Лимит раундов');
+    expect((await decide(last)).ok).toBe(false);
+    expect(cliRun).toHaveBeenCalledTimes(4);
+    await vi.waitFor(()=>expect(events.filter(e=>e.event==='mission_finished')).toHaveLength(1),eventWait);
+  });
+
+  it('reloads two open acceptance cards, advances once below the saved budget, then stops and notifies at the saved cap',async()=>{
+    const {url,events}=await receiver();
+    engine.updateSettings({pipeline:localRoles,dotsBridge:{...engine.getSnapshot().settings.dotsBridge,duetWebhookUrl:url}});
+    const criteria='Fixture: preserve the approved budget on restart.';
+    const request=await tool('duet',duetKey,'start_mission',{prompt:'Review fixture',mission_mode:'pipeline',maxReviewRounds:2,acceptanceCriteria:criteria});
+    expect(request.ok).toBe(true);const id=request.mission_id;
+    for(const round of [1,2]){
+      const open=await finishAt(id,'duet_acceptance'),card=open.pipeline!.approvalId!;
+      expect(open.approvals.at(-1)).toMatchObject({id:card,kind:'pipeline_acceptance',status:'pending'});
+      await engine.shutdown();engine=newEngine();await engine.init();base=engine.getSnapshot().dotsStatus.localUrl;
+      const restored=mission(id);
+      expect(restored).toMatchObject({acceptanceCriteria:criteria,maxReviewRounds:2,status:'waiting_approval',pipeline:{approvalId:card,reviewRound:round,stage:'duet_acceptance'}});
+      expect(restored.approvals.filter(a=>a.status==='pending').map(a=>a.id)).toEqual([card]);
+      expect(cliRun).toHaveBeenCalledTimes(round*2);
+      const decided=await tool('duet',duetKey,'answer_approval',{approval_id:card,option:REQUEST_FIXES});
+      expect(decided.ok).toBe(true);
+      expect((await tool('duet',duetKey,'answer_approval',{approval_id:card,option:REQUEST_FIXES})).ok).toBe(false);
+    }
+    expect(mission(id)).toMatchObject({status:'failed',maxReviewRounds:2,pipeline:{stage:'failed',reviewRound:2}});
+    expect(mission(id).pipeline!.detail).toContain('Лимит раундов');
+    expect(mission(id).approvals.filter(a=>a.status==='pending')).toHaveLength(0);
+    await vi.waitFor(()=>expect(events.filter(e=>e.event==='mission_finished'&&e.mission_id===id)).toHaveLength(1),stageWait);
+    expect(cliRun.mock.calls.map(([r])=>r.agent)).toEqual(['codex','claude','codex','claude']);
+  });
+  it.each([REQUEST_FIXES,ACCEPT])('refuses %s from Dots and non-dedicated credentials without mutating an open card',async option=>{
+    const dots=await connectDots(),generic='acc_at_'+crypto.randomBytes(16).toString('hex');
+    // Existing general/legacy grants can authenticate to a route, but are not a dedicated Duet decision grant.
+    (engine as any).dotsBridge.state.tokens.push({agent:'any',role:'general',resource:base+'/mcp/duet',accessToken:generic,refreshToken:'fixture-only',expiresAt:Date.now()+120_000});
+    engine.updateSettings({pipeline:localRoles});
+    const {missionId}=await engine.sendDirective({text:'local acceptance fixture'}),m=await finishAt(missionId,'duet_acceptance');
+    const id=m.pipeline!.approvalId!,before=structuredClone({card:m.approvals.at(-1),pipeline:m.pipeline,runs:m.runs.length,status:m.status});
+    const args={approval_id:id,option,comment:'test'};
+    for(const attempt of [()=>tool('dots',dots,'answer_approval',args),()=>tool('duet',generic,'answer_approval',args),
+      ()=>engine.resolveApproval(id,option,'fixture','dots')]){
+      expect(await attempt()).toMatchObject({ok:false});
+      expect({card:m.approvals.at(-1),pipeline:m.pipeline,runs:m.runs.length,status:m.status}).toEqual(before);
+      expect(cliRun).toHaveBeenCalledTimes(2);
+    }
+  });
+  it('defaults to three reviews and accepts on the final allowed round without scheduling a fix', async () => {
+    engine.updateSettings({pipeline:localRoles});
+    const m=engine.createMission({acceptanceCriteria:'Fixture'});
+    expect(m.maxReviewRounds).toBe(3);
+    await engine.sendDirective({missionId:m.id,text:'Fixture'});
+    for (let round=1;round<=3;round++) {
+      await finishAt(m.id,'duet_acceptance');
+      expect(m.pipeline!.reviewRound).toBe(round);
+      expect(engine.resolveApproval(m.pipeline!.approvalId!,round===3?ACCEPT:REQUEST_FIXES)).toEqual({ok:true});
+    }
+    expect(m.status).toBe('completed'); expect(cliRun).toHaveBeenCalledTimes(6);
+  });
+
+  it('rejects invalid review settings before consent, mission creation or execution',async()=>{
+    for (const args of [{maxReviewRounds:0},{maxReviewRounds:1.5},{maxReviewRounds:101},{acceptanceCriteria:'a'.repeat(8001)}])
+      expect((await tool('duet',duetKey,'start_mission',{prompt:'fixture',...args})).ok).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect(desktopDecision).not.toHaveBeenCalled(); expect(cliRun).not.toHaveBeenCalled();
   });
 
   it('defaults sync off, ignores unowned worktrees and sends one conflict task and Duet wake per head pair',async()=>{

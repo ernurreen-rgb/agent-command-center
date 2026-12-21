@@ -8,6 +8,7 @@ export interface PipelineRoles {
   reviewerAgent: AgentId;
 }
 export interface MissionPipeline extends PipelineRoles {
+  reviewRound?: number;
   stage: PipelineStage;
   directiveId?: string;
   approvalId?: string;
@@ -300,6 +301,8 @@ export interface AgentRunLog {
 export interface Mission {
   /** Never expose this mission's free-text cards in the phone projection. */
   privateBoardMission?:boolean;
+  acceptanceCriteria?: string;
+  maxReviewRounds?: number;
   /** Last normal sync push; lets the checked-out branch stay untouched across subsequent main updates. */
   prSyncProof?: {number:number;branch:string;localHead:string;lastPushed:string};
   /** Only written for a verified conflict on this mission's ACC-owned remote PR. */
