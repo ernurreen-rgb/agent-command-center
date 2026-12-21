@@ -32,6 +32,7 @@ import type {
 import { ACCEPT, REJECT, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
 import { availability, runSignals } from './agentAvailability';
+import { ACC_REPOSITORY, boundPr, isAccProject, readOpenAccPr, syncOpenBranch, verifiedMissionBranch } from './prAutoSync';
 import { createPrStatusReader } from './prStatus';
 import { buildPanelData } from './statusPanel';
 import {
@@ -432,6 +433,87 @@ export class OrchestratorEngine {
     if(settings.remoteControl.wakeDuetOnEvents) void this.dotsBridge.fireDuetWake(message,
       {event:'self_update_failed',status:'failed'},{force:true,transition:'self-update:'+version});
   }
+
+  private syncTimer?: NodeJS.Timeout;
+  private syncing=false;
+  private syncTasks=new Map<string,()=>void>();
+  /** Query only ACC-owned worktree branches in the selected, explicitly opted-in ACC repository. */
+  async checkMissionPullRequests():Promise<void> {
+    const settings=this.store.getSettings();
+    const enabled=()=>!this.isShutdown && this.store.getSettings()===settings && settings.prAutoSync===true &&
+      !settings.remoteControl.paused;
+    if (!enabled() || this.syncing) return;
+    this.syncing=true;
+    try {
+      const candidates=this.store.getMissions().filter(m=>!m.archived && !m.dotsWorkerOnly && m.worktreeOwned===true &&
+        m.projectPath===settings.projectPath && m.worktreeBranch==='cc/mission-'+m.id.replace(/[^a-zA-Z0-9]/g,'').slice(0,8).toLowerCase());
+      if (!candidates.length || !await isAccProject(settings.projectPath)) return;
+      for(const m of candidates) {
+        if (!enabled()) return;
+        try {
+          const identity=await verifiedMissionBranch(m);
+          if(!identity) continue;
+          const {branch,localHead}=identity;
+          const valid=()=>enabled() && this.store.getMission(m.id)===m && !m.archived && m.worktreeOwned===true &&
+            m.projectPath===settings.projectPath;
+          if(!valid()) continue;
+          const pr=await readOpenAccPr(branch);
+          if(!pr || !boundPr(m,identity,pr) || !valid()) continue;
+          const current=async()=>{
+            if(!valid()) return false;
+            const actual=await verifiedMissionBranch(m);
+            if(!actual || actual.branch!==branch || actual.localHead!==localHead) return false;
+            const now=await readOpenAccPr(branch);
+            return valid() && now?.number===pr.number && now.head===pr.head && boundPr(m,actual,now);
+          };
+          const result=await syncOpenBranch(pr,current);
+          if(!valid()||result.kind==='stale') continue;
+          if(result.kind!=='conflict') {
+            if(result.kind==='synced' && result.merge) {
+              m.prSyncProof={number:pr.number,branch,localHead,lastPushed:result.merge};
+              this.store.upsertMission(m);this.store.flushSync();
+            }
+            if(m.prSyncConflict) {this.syncTasks.get(m.id)?.();this.syncTasks.delete(m.id);delete m.prSyncConflict;this.store.upsertMission(m);}
+            continue;
+          }
+          const key=[pr.number,result.main,result.head].join(':');
+          if(m.prSyncConflict?.key!==key) {
+            this.syncTasks.get(m.id)?.(); this.syncTasks.delete(m.id);
+            m.prSyncConflict={key,notified:false,dispatched:false};
+          }
+          const conflict=m.prSyncConflict;
+          const title='Конфликт синхронизации PR #'+pr.number;
+          const summary='Merge main into '+branch+' in '+ACC_REPOSITORY+' PR #'+pr.number+
+            '. Resolve the conflict on the PR branch only, following owner approval. Do not rebase, force-push or merge the PR. Main '+result.main+', PR head '+result.head+'.';
+          if(!conflict.notified) {
+            conflict.notified=true;
+            m.reports.push({id:'rep_'+crypto.randomBytes(5).toString('hex'),missionId:m.id,createdAt:new Date().toISOString(),
+              author:m.chiefAgent,title,summary:'Конфликт с main. Отправки в Git не было.',status:'blocked',filesChanged:[],workersUsed:[],risks:[],nextSteps:[]});
+            this.store.upsertMission(m); this.store.flushSync();
+            this.notifyIfEnabled(title,'Ветка не изменена. Требуется разрешить конфликт.',m.id,{event:'pr_sync_conflict',transition:key});
+          }
+          const bridge=this.dotsBridge.getStatus();
+          if(!conflict.finished && !this.syncTasks.has(m.id) && settings.agents.dots.enabled && settings.dotsBridge.enabled && bridge.running &&
+              (bridge.dotsTokensCount || bridge.dotsSubscriptions.length) && !this.standalone.busy() && await current()) {
+            const task=this.dotsBridge.dispatchTask({conflictKey:key,targetAgent:'dots',from:m.chiefAgent,missionId:m.id,title,prompt:summary,
+              projectPath:'https://github.com/'+ACC_REPOSITORY});
+            if (task.taskId) {
+              this.syncTasks.set(m.id,task.abort);
+              conflict.dispatched=true;this.store.upsertMission(m);this.store.flushSync();
+              void task.promise.then(reply=>{
+                if(this.syncTasks.get(m.id)!==task.abort) return;
+                this.syncTasks.delete(m.id);
+                if(this.isShutdown || reply.aborted || this.store.getMission(m.id)?.prSyncConflict!==conflict) return;
+                conflict.finished=true;this.store.upsertMission(m);this.store.flushSync();
+              }).catch(()=>{if(this.syncTasks.get(m.id)===task.abort) this.syncTasks.delete(m.id);});
+            }
+          }
+        } catch { /* Ref changed, credentials unavailable or Git failed: do not push or invent a conflict. Retry next check. */ }
+      }
+    } catch { /* An unavailable or different origin must keep the check read-only. */ }
+    finally {this.syncing=false;}
+  }
+
   async init(): Promise<void> {
     await this.bridge.start();
     const dotsCfg = this.store.getSettings().dotsBridge;
@@ -446,6 +528,9 @@ export class OrchestratorEngine {
       try { this.standalone.tick(); } catch { /* refuse dispatch/ack while the store is unwritable */ }
     }, 1000);
     this.standaloneTimer.unref();
+    this.syncTimer=setInterval(()=>void this.checkMissionPullRequests(),5*60_000);
+    this.syncTimer.unref();
+    void this.checkMissionPullRequests();
     await this.refreshCliStatuses();
     this.configureDriveSync();
   }
@@ -458,6 +543,7 @@ export class OrchestratorEngine {
 
   shutdown(): Promise<void> {
     this.isShutdown = true;
+    clearInterval(this.syncTimer);
     const checksClosed = this.projectChecks.cancelAll();
     clearInterval(this.standaloneTimer);
     if (this.driveSyncTimer) clearTimeout(this.driveSyncTimer);

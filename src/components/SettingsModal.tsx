@@ -1291,6 +1291,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </section>
 
+          <section className="text-xs">
+            <label className="inline-flex items-center gap-2"><input type="checkbox" checked={settings.prAutoSync===true}
+              onChange={e=>onUpdateSettings({prAutoSync:e.target.checked})} />
+              Вливать main в открытые PR миссий ACC (без rebase или force-push)
+            </label>
+            <p className="text-xs opacity-70">Только выбранный проект ernurreen-rgb/agent-command-center. При конфликте ветка не меняется: задача поступит в Dots, уведомление в Duet.</p>
+          </section>
           {/* Quota Guard & Auto-Fallback */}
           <section className="space-y-2.5">
             <h4 className="text-xs font-medium text-[#8A8983]">Квоты и авто-фолбэк</h4>
