@@ -1,3 +1,4 @@
+import { isProviderLimit } from './agentLanes';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +39,8 @@ export interface RunAgentOptions {
 }
 
 export interface RunAgentResult {
+  /** Set only by a recognized local CLI provider failure envelope, never from cloud reply text. */
+  failureKind?: 'usage_limit';
   ok: boolean;
   aborted: boolean;
   exitCode: number | null;
@@ -408,6 +411,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
     const startedWallMs = Date.now();
     let aborted = false;
     let providerFailed = false;
+    let confirmedLimit=false;
     let capturedSessionId: string | undefined = opts.sessionId;
     const textParts: string[] = [];
     let finalResultText = '';
@@ -515,6 +519,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         if (evType === 'result') {
           const resultText = publicCliText(obj.result, clean);
           if (obj.is_error === true) {
+            confirmedLimit ||= isProviderLimit(obj.error);
             providerFailed = true;
             if (resultText) addDiagnostic('Ошибка: ' + resultText, 'error');
           } else if (resultText) finalResultText = resultText;
@@ -621,7 +626,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
           return;
         }
         if (evType === 'error' || evType === 'turn.failed') {
-          if (evType === 'turn.failed') providerFailed = true;
+          if (evType === 'turn.failed') {providerFailed = true;confirmedLimit ||= isProviderLimit(obj.error);}
           const text = publicCliText(obj.message ?? asRecord(obj.error).message, clean);
           if (text && diagnosticLine.test(text)) addDiagnostic(text, 'error');
           else opts.onStreamLine('[error] Codex не завершил ход.');
@@ -663,6 +668,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         if (agyEvent === 'result' && obj.result && typeof obj.result === 'object') {
           flushAgyResponse();
           const res = obj.result as Record<string, unknown>;
+          if (res.error && typeof res.error==='object') {providerFailed=true;confirmedLimit ||= isProviderLimit(res.error);}
           handleSession(res.conversation_id);
           const response = publicCliText(res.response, clean);
           if (response) finalResultText = response;
@@ -757,6 +763,7 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
         aborted,
         exitCode: code,
         outputText: combinedOutput,
+        failureKind: !ok && !aborted && confirmedLimit ? 'usage_limit' : undefined,
         errorText: ok ? undefined : stderrLines.join('\n') || (providerFailed ? 'CLI сообщил об ошибке.' : `Process exited with code ${String(code)}`),
         sessionId: capturedSessionId,
         usage,

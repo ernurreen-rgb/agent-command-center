@@ -31,6 +31,7 @@ import type {
 } from './types';
 import { ACCEPT, REJECT, REQUEST_FIXES, reviewSettings, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
+import { AgentLanes } from './agentLanes';
 import { availability, runSignals } from './agentAvailability';
 import { ACC_REPOSITORY, boundPr, isAccProject, readOpenAccPr, syncOpenBranch, verifiedMissionBranch } from './prAutoSync';
 import { createPrStatusReader } from './prStatus';
@@ -115,6 +116,60 @@ export interface EngineCallbacks {
 const ALL_AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
 
 export class OrchestratorEngine {
+  private readonly lanes = new AgentLanes();
+  private readonly cloudRoute = new WeakMap<Mission,()=>boolean>();
+  private async fallbackFor(agent:AgentId,m:Mission,kind:RunAgentResult['failureKind'], forbidden:AgentId[] = [],
+    fixed?:{current:()=>boolean; summary:string}) {
+    const settings=this.store.getSettings(), next=settings.agents[agent]?.fallbackAgent;
+    // A cloud credential is consent to an exact route, not to copy its task to another provider.
+    if (this.isShutdown || m.dotsWorkerOnly || !next || next===agent ||
+        !['claude','codex','antigravity','dots','duet'].includes(next) || forbidden.includes(next) ||
+        !settings.agents[next]?.enabled || !this.cliStatuses[next]?.installed ||
+        (next==='dots' && this.standalone.busy()) || kind!=='usage_limit' ||
+        (fixed && !['claude','codex','antigravity'].includes(next))) return undefined;
+    if (m.remoteSource) {
+      const current=fixed?.current ?? this.cloudRoute.get(m);
+      if (!current?.()) return;
+      const route=this.missionRoute(m), directive=m.directives.at(-1)?.id;
+      const decision=await this.gateRemoteRun(m.remoteSource,'agent_fallback',
+        'Получатель: '+agent+' → '+next+' (резерв)\nПроект: '+m.projectPath+'\nМиссия: '+m.title + (fixed ? '\n'+fixed.summary : ''),false,Boolean(fixed));
+      if (!decision.ok || !current() || this.store.getSettings()!==settings || this.missionRoute(m)!==route ||
+          m.directives.at(-1)?.id!==directive || m.status==='aborted' || this.store.getMission(m.id)!==m) return;
+    }
+    const attempt=m.runs.filter(r=>r.agent===agent).at(-1)?.id ?? m.directives.at(-1)?.id ?? 'mission';
+    this.notifyIfEnabled('Резервный агент: '+agent+' → '+next,agent+' → '+next+': повтор после исчерпания лимита.',m.id,
+      {event:'agent_fallback',status:m.status,transition:'fallback:'+agent+':'+next+':'+attempt});
+    return next;
+  }
+  private async scheduleTurn(missionId:string,directive:DirectiveItem,direct:boolean, approved?:()=>boolean):Promise<void> {
+    const m=this.store.getMission(missionId);
+    if (!m) return;
+    let agent=direct ? directive.targetAgent! : directive.chiefAgent;
+    const current=()=>!this.isShutdown && this.store.getMission(m.id)===m && m.status==='running' &&
+      m.directives.at(-1)?.id===directive.id && (!approved || approved()) && !(m.remoteSource && this.store.getSettings().remoteControl.paused);
+    for (let attempt=0;attempt<2;attempt++) {
+      const target=agent;
+      try {
+        const next=await this.lanes.run(target,m.id,false,async()=>{
+          if (!current()) return;
+          if (!this.store.getSettings().agents[target]?.enabled || !this.cliStatuses[target]?.installed ||
+              (target==='dots' && this.standalone.busy())) throw new Error('Agent unavailable at dispatch.');
+          if (direct) return this.executeDirectTurn(m.id,{...directive,targetAgent:target},attempt===0);
+          if (attempt) {m.chiefAgent=target;this.store.upsertMission(m);}
+          return this.executeChiefTurn(m.id,{...directive,chiefAgent:target},attempt===0);
+        },!direct);
+        if (!next || !current()) {
+          if (m.status==='running' && m.remoteSource && (this.store.getSettings().remoteControl.paused || (approved && !approved()))) this.abortMission(m.id);
+          return;
+        }
+        agent=next;
+      } catch (error) {
+        if (current()) {m.status='failed';this.store.upsertMission(m);this.notifyTerminal(m,(error as Error).message);this.emitSnapshot();}
+        return;
+      }
+    }
+  }
+
   private readonly store: StateStore;
   private readonly bridge: LocalBridgeServer;
   private readonly dotsBridge: DotsBridgeServer;
@@ -287,7 +342,9 @@ export class OrchestratorEngine {
           targetAgent,
           taskTitle,
           prompt,
-          reuseSession: true, fixedRecipient: true,
+          // A new delegation has its own consent; never revive an earlier start_mission grant or its revoked CLI session.
+          reuseSession: this.cloudRoute.get(mission)?.()!==false, fixedRecipient:true,
+          current:()=>current?.()===true && settings===this.store.getSettings() && selected()===mission,
         });
       },
       onCloudControl: ({ sourceAgent, duetCredential, owner, name, args, current, readonlyHttp }) =>
@@ -314,7 +371,7 @@ export class OrchestratorEngine {
 
     this.standalone = new StandaloneQueue(this.store,this.dotsBridge,()=>this.isShutdown,
       () => this.dotsBridge.hasReverseDelegation() || this.dotsBridge.getStatus().pendingTasksCount > 0 ||
-        ['working','waiting_approval'].includes(this.liveAgents.dots.state),
+        (this.lanes.busy('dots') || ['working','waiting_approval'].includes(this.liveAgents.dots.state)),
       () => this.emitSnapshot(), s => this.cleanPublicText(s), m => {
         const current=()=>!this.isShutdown && this.store.getSettings().remoteControl.paused === false &&
           this.store.getSettings().remoteControl.wakeDuetOnEvents && this.store.getMission(m.id)?.standalone?.phase===m.standalone?.phase;
@@ -771,7 +828,8 @@ export class OrchestratorEngine {
     source: AgentId,
     action: string,
     summary: string,
-    privateTask = false
+    privateTask = false,
+    alwaysConfirm = false
   ): Promise<{ ok: boolean; error?: string }> {
     const rc = this.store.getSettings().remoteControl;
     const who = source === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
@@ -780,7 +838,7 @@ export class OrchestratorEngine {
       void this.driveSync?.logRemote(`${who} · ${action} · ОТКЛОНЕНО (пауза) · ${(privateTask ? 'Duet → Dots · standalone' : summary.slice(0, 200))}`);
       return { ok: false, error: 'Remote tasks are paused in Agent Command Center (kill switch is on).' };
     }
-    if (rc?.requireDesktopConfirm) {
+    if (alwaysConfirm || rc?.requireDesktopConfirm) {
       const approved = this.callbacks.onConfirmRemoteRun
         ? await this.callbacks
             .onConfirmRemoteRun({ sourceAgent: source as CloudBridgeAgent, action, standalone:privateTask, summary })
@@ -1904,6 +1962,7 @@ export class OrchestratorEngine {
   }
 
   abortMission(missionId: string): void {
+    this.lanes.cancel(missionId);
     const direct = this.store.getMission(missionId);
     if (direct?.standalone) {
       if (activeLease(direct.standalone)) this.standalone.stop(direct, 'Stopped; not retried.');
@@ -2173,6 +2232,8 @@ export class OrchestratorEngine {
     } : undefined;
     mission.remoteSource = params.source === 'duet' || params.source === 'dots' ? params.source : undefined;
     // Reserve both chief and pipeline before the first asynchronous Git operation.
+    if (params.current) this.cloudRoute.set(mission,params.current);
+    else this.cloudRoute.delete(mission);
     if (pipeline) mission.pipeline = pipeline;
     mission.status = 'running';
     this.store.upsertMission(mission);
@@ -2263,7 +2324,7 @@ export class OrchestratorEngine {
 
     // Run Chief asynchronously so IPC returns immediately to the renderer
     if (pipeline) void this.executePipelineTurn(mission, directive, pipeline);
-    else void this.executeChiefTurn(mission.id, directive);
+    else void this.scheduleTurn(mission.id, directive, false, params.current);
 
     return { ok: true, missionId: mission.id };
   }
@@ -2385,13 +2446,13 @@ export class OrchestratorEngine {
     this.bridge.setActiveMission(mission.id);
     this.emitSnapshot();
 
-    void this.executeDirectTurn(mission.id, directive);
+    void this.scheduleTurn(mission.id, directive, true);
 
     return { ok: true, missionId: mission.id };
   }
 
   private directTargetBusy(target: AgentId): boolean {
-    return (target === 'dots' && this.standalone.busy()) || this.liveAgents[target]?.state === 'working';
+    return target === 'dots' && this.standalone.busy();
   }
 
   private directPreparationCurrent(mission: Mission): boolean {
@@ -2421,7 +2482,7 @@ export class OrchestratorEngine {
     if (wt.fallbackDirect) mission.workspaceMode = 'direct';
   }
 
-  private async executeDirectTurn(missionId: string, directive: DirectiveItem): Promise<void> {
+  private async executeDirectTurn(missionId: string, directive: DirectiveItem, canRetry:boolean): Promise<AgentId|void> {
     const mission = this.store.getMission(missionId);
     if (!mission || !directive.targetAgent) return;
 
@@ -2548,6 +2609,15 @@ export class OrchestratorEngine {
     runLog.status = result.aborted ? 'aborted' : result.ok ? 'completed' : 'failed';
     this.runLogger.finish(runLog);
     if (!freshMission || (this.cancelledRuns.has(runLog) && freshMission.status !== 'aborted')) return;
+    if (canRetry && !result.ok && !result.aborted && freshMission.status==='running') {
+      const next=await this.fallbackFor(target, freshMission, result.failureKind);
+      if (this.isShutdown || this.store.getMission(missionId)!==freshMission || this.cancelledRuns.has(runLog)) return;
+      if (next) {
+        this.liveAgents[target]={agent:target,state:'error'};
+        this.store.upsertMission(freshMission); this.emitSnapshot();
+        return next;
+      }
+    }
     if (result.sessionId) {
       freshMission.sessions[target] = result.sessionId;
     }
@@ -2862,7 +2932,7 @@ ${directiveBody}`;
       event: 'approval_needed', approvalId: approval.id, taskId, status: m.status, forceDuetWake:true });
   }
 
-  private async executeChiefTurn(missionId: string, directive: DirectiveItem): Promise<void> {
+  private async executeChiefTurn(missionId: string, directive: DirectiveItem, canRetry:boolean): Promise<AgentId|void> {
     const mission = this.store.getMission(missionId);
     if (!mission) return;
 
@@ -2983,6 +3053,15 @@ ${directiveBody}`;
     runLog.status = result.aborted ? 'aborted' : result.ok ? 'completed' : 'failed';
     this.runLogger.finish(runLog);
     if (!freshMission || (this.cancelledRuns.has(runLog) && freshMission.status !== 'aborted')) return;
+    if (canRetry && !result.ok && !result.aborted && freshMission.status==='running') {
+      const next=await this.fallbackFor(chief, freshMission, result.failureKind);
+      if (this.isShutdown || this.store.getMission(missionId)!==freshMission || this.cancelledRuns.has(runLog)) return;
+      if (next) {
+        this.liveAgents[chief]={agent:chief,state:'error'};
+        this.store.upsertMission(freshMission); this.emitSnapshot();
+        return next;
+      }
+    }
     if (result.sessionId) {
       freshMission.sessions[chief] = result.sessionId;
     }
@@ -3090,6 +3169,7 @@ ${directiveBody}`;
     prompt: string;
     reuseSession?: boolean;
     fixedRecipient?: boolean;
+    current?:()=>boolean;
   }, step?: {
     directive: DirectiveItem; phase: 'worker' | 'reviewer'; previous?: AgentId; next: AgentId;
   }): Promise<{ ok: boolean; agent: AgentId; output: string; error?: string; sessionId?: string; aborted?: boolean }> {
@@ -3105,9 +3185,6 @@ ${directiveBody}`;
     if (mission.dotsWorkerOnly) return { ok: false, agent: target, output: '', error: 'Standalone Dots missions do not delegate.' };
     if (mission.missionMode === 'pipeline' && !step) {
       return { ok: false, agent: target, output: '', error: 'Pipeline roles are dispatched only by the mission controller.' };
-    }
-    if (step && ['working', 'waiting_approval'].includes(this.liveAgents[target]?.state)) {
-      return { ok: false, agent: target, output: '', error: `Агент ${target} уже занят.` };
     }
     if (target === 'dots' && this.standalone.busy()) return {ok:false,agent:target,output:'',error:'Dots slot is reserved.'};
     if (!step && target === mission.chiefAgent) {
@@ -3129,7 +3206,7 @@ ${directiveBody}`;
     }
 
     // Automatic quota fallback for subordinate delegation when requested agent is >= 95% used
-    if (!step && !payload.fixedRecipient && settings.autoQuotaFallback) {
+    if (!step && !payload.fixedRecipient && !mission.remoteSource && !settings.agents[target]?.fallbackAgent && settings.autoQuotaFallback) {
       const health = this.getAgentMaxUsedPct(target);
       if (health.maxUsedPct >= 95) {
         const alt = this.findFallbackAgent([mission.chiefAgent, target], 90);
@@ -3140,200 +3217,232 @@ ${directiveBody}`;
       }
     }
 
-    const cwd = this.getMissionCwd(mission);
-    const existingSession = payload.reuseSession !== false ? mission.sessions[target] : undefined;
-    const runId = `run_${crypto.randomBytes(5).toString('hex')}`;
-    const contextBlock = this.buildProjectContextBlock(mission.projectPath);
+    let route=this.missionRoute(mission); const lastDirective=mission.directives.at(-1)?.id;
+    const grantCurrent=()=>payload.fixedRecipient ? payload.current?.()===true :
+      (!mission.remoteSource || this.cloudRoute.get(mission)?.()!==false) && (!payload.current || payload.current());
+    const valid=()=>!this.isShutdown && grantCurrent() && this.store.getMission(mission.id)===mission && this.missionRoute(mission)===route &&
+      mission.directives.at(-1)?.id===lastDirective && mission.status!=='aborted' &&
+      !(mission.remoteSource && this.store.getSettings().remoteControl.paused) &&
+      (!step || (mission.pipeline?.directiveId===step.directive.id && mission.status==='running'));
+    type Outcome={ok:boolean; agent:AgentId; output:string; failureKind?:RunAgentResult['failureKind']; error?:string; sessionId?:string; aborted?:boolean};
+    const run=async(target:AgentId):Promise<Outcome>=>{
+      if (!valid() || !this.store.getSettings().agents[target]?.enabled || !this.cliStatuses[target]?.installed ||
+          (target==='dots' && this.standalone.busy())) return {ok:false,aborted:true,agent:target,output:'',error:'Queued route unavailable.'};
+      const cwd = this.getMissionCwd(mission);
+      const existingSession = payload.reuseSession !== false ? mission.sessions[target] : undefined;
+      const runId = `run_${crypto.randomBytes(5).toString('hex')}`;
+      const contextBlock = this.buildProjectContextBlock(mission.projectPath);
 
-    const workerPrompt = step ? [
-      step.phase === 'worker'
-        ? 'Выполни исходное задание как исполнитель. Не делегируй этапы и не принимай решение о приёмке.'
-        : 'Ты независимый рецензент. Проверь результат и верни вердикт; не меняй проект.',
-      `Проект: ${mission.projectPath}\nРабочая папка: ${cwd}${contextBlock}`,
-      payload.prompt + this.formatAttachmentsBlock(step.directive.attachments, target),
-    ].join('\n\n') : `You are acting as a specialist worker agent (${target} — ${settings.agents[target].role}) delegated by the Chief AI (${mission.chiefAgent}) inside Agent Command Center.
-Workspace: ${cwd}
-Task: ${payload.taskTitle}${contextBlock}
+      const workerPrompt = step ? [
+        step.phase === 'worker'
+          ? 'Выполни исходное задание как исполнитель. Не делегируй этапы и не принимай решение о приёмке.'
+          : 'Ты независимый рецензент. Проверь результат и верни вердикт; не меняй проект.',
+        `Проект: ${mission.projectPath}\nРабочая папка: ${cwd}${contextBlock}`,
+        payload.prompt + this.formatAttachmentsBlock(step.directive.attachments, target),
+      ].join('\n\n') : `You are acting as a specialist worker agent (${target} — ${settings.agents[target].role}) delegated by the Chief AI (${mission.chiefAgent}) inside Agent Command Center.
+  Workspace: ${cwd}
+  Task: ${payload.taskTitle}${contextBlock}
 
-Instructions from Chief AI:
-${payload.prompt}
+  Instructions from Chief AI:
+  ${payload.prompt}
 
-Be thorough, verify your changes when possible, and return a clear technical summary of what you found or changed so the Chief AI can report to the user.`;
+  Be thorough, verify your changes when possible, and return a clear technical summary of what you found or changed so the Chief AI can report to the user.`;
 
-    const effectiveTaskTitle = `${payload.taskTitle || `Subtask for ${target}`}${fallbackNote}`;
+      const effectiveTaskTitle = `${payload.taskTitle || `Subtask for ${target}`}${fallbackNote}`;
 
-    const runLog: AgentRunLog = {
-      id: runId,
-      missionId: mission.id,
-      agent: target,
-      isChief: false,
-      taskTitle: effectiveTaskTitle,
-      prompt: payload.prompt,
-      cwd,
-      worktreeBranch: mission.worktreeBranch,
-      status: 'running',
-      startedAt: new Date().toISOString(),
-      sessionId: existingSession,
-      outputText: '',
-      streamLines: [],
-    };
-
-    // The reviewer's constructed transport prompt also contains raw Git diff and diagnostics.
-    this.runLogger.start(runLog, step?.phase === 'reviewer' ? step.directive.text : payload.prompt);
-    mission.runs.push(runLog);
-    if (!mission.messages) mission.messages = [];
-    const delegationMsgId = `msg_${crypto.randomBytes(5).toString('hex')}`;
-    const delegationMsg: AgentMessage = {
-      id: delegationMsgId,
-      missionId: mission.id,
-      createdAt: runLog.startedAt,
-      from: step ? (step.previous ?? target) : mission.chiefAgent,
-      to: step && !step.previous ? 'user' : target,
-      kind: step && !step.previous ? 'direct_reply' : 'delegation',
-      title: runLog.taskTitle,
-      body: step && !step.previous ? 'Начато выполнение задания.' : payload.prompt,
-      runId,
-      status: 'running',
-    };
-    mission.messages.push(delegationMsg);
-    this.store.upsertMission(mission);
-
-    if (!step) {
-      const used = this.workersUsedInTurn.get(mission.id) ?? new Set<AgentId>();
-      used.add(target);
-      this.workersUsedInTurn.set(mission.id, used);
-    }
-
-    this.liveAgents[target] = {
-      agent: target,
-      state: 'working',
-      missionId: mission.id,
-      runId,
-      isChief: false,
-      currentTask: payload.taskTitle,
-      startedAt: runLog.startedAt,
-    };
-    this.emitSnapshot();
-
-    let killHandle: (() => void) | null = null;
-
-    const resolved = this.resolveModelAndEffort(
-      target,
-      settings.agents[target].model,
-      settings.agents[target].effort
-    );
-
-    const result = await (target === 'dots' || target === 'duet'
-        ? this.runCloudAgentTurn({
-            targetAgent: target,
-            missionId: mission.id,
-            runId,
-            from: step ? (step.previous ?? step.directive.source ?? 'user') : mission.chiefAgent,
-            title: effectiveTaskTitle,
-            prompt: workerPrompt,
-            runLog,
-          })
-        : runCliAgent({
-            agent: target,
-            cliStatus: this.cliStatuses[target],
-            prompt: workerPrompt,
-            cwd,
-            isChief: false,
-            permissionPreset: step?.phase === 'reviewer' ? 'safe' : this.presetFor(mission),
-            model: resolved.model,
-            effort: resolved.effort,
-            sessionId: existingSession,
-            missionId: mission.id,
-            bridgeUrl: this.bridge.url,
-            bridgeToken: this.bridge.token,
-            mcpScriptPath: this.mcpScriptPath,
-            attachments: step?.directive.attachments ?? mission.directives[mission.directives.length - 1]?.attachments,
-            onSpawned: (_proc, killFn) => {
-              if (step && (mission.pipeline?.directiveId !== step.directive.id || mission.status === 'aborted')) {
-                killFn(); return;
-              }
-              killHandle = killFn;
-              this.registerKiller(mission.id, runId, killFn);
-            },
-            onSessionId: (sid) => {
-              this.runLogger.session(runId, sid);
-              const m = this.store.getMission(mission.id);
-              if (m && (!step || m.pipeline?.directiveId === step.directive.id)) {
-                m.sessions[target] = sid;
-                runLog.sessionId = sid;
-                this.store.upsertMission(m);
-              }
-            },
-            redactPublicText: (value) => this.cleanPublicText(value),
-            onQuotaUpdate: (quotas) => {
-              this.applyLiveQuotaUpdate(target, quotas);
-            },
-            onStreamLine: (line) => {
-              this.pushStreamLine(mission.id, runLog, line);
-            },
-          })).catch((err): RunAgentResult => ({
-            ok: false, aborted: false, exitCode: null, outputText: '', usage: {},
-            errorText: err instanceof Error ? err.message : String(err),
-          }));
-
-    if (killHandle) {
-      this.unregisterKiller(mission.id, runId, killHandle);
-    }
-
-    runLog.finishedAt = new Date().toISOString();
-    runLog.outputText = result.outputText;
-    runLog.errorText = result.errorText;
-    runLog.usage = result.usage;
-    runLog.sessionId = result.sessionId || runLog.sessionId;
-    const stopped = result.aborted || this.cancelledRuns.has(runLog) || Boolean(step &&
-      (mission.pipeline?.directiveId !== step.directive.id || mission.status === 'aborted'));
-    runLog.status = stopped ? 'aborted' : result.ok ? 'completed' : 'failed';
-    this.runLogger.finish(runLog);
-
-    const freshMission = this.store.getMission(mission.id);
-    if (freshMission) {
-      if (result.sessionId && !stopped) {
-        freshMission.sessions[target] = result.sessionId;
-      }
-      if (!freshMission.messages) freshMission.messages = [];
-      const origMsg = freshMission.messages.find((m) => m.id === delegationMsgId);
-      if (origMsg) {
-        origMsg.status = runLog.status;
-        origMsg.usage = result.usage;
-      }
-      const replyBody = result.ok
-        ? result.outputText || 'Задача выполнена без текстового ответа.'
-        : `${result.errorText || 'Ошибка выполнения.'}${result.outputText ? `\n\n${result.outputText}` : ''}`;
-      freshMission.messages.push({
-        id: `msg_${crypto.randomBytes(5).toString('hex')}`,
+      const runLog: AgentRunLog = {
+        id: runId,
         missionId: mission.id,
-        createdAt: runLog.finishedAt,
-        from: target,
-        to: step ? step.next : freshMission.chiefAgent,
-        kind: 'reply',
-        title: `Ответ: ${runLog.taskTitle}`,
-        body: replyBody,
+        agent: target,
+        isChief: false,
+        taskTitle: effectiveTaskTitle,
+        prompt: payload.prompt,
+        cwd,
+        worktreeBranch: mission.worktreeBranch,
+        status: 'running',
+        startedAt: new Date().toISOString(),
+        sessionId: existingSession,
+        outputText: '',
+        streamLines: [],
+      };
+
+      // The reviewer's constructed transport prompt also contains raw Git diff and diagnostics.
+      this.runLogger.start(runLog, step?.phase === 'reviewer' ? step.directive.text : payload.prompt);
+      mission.runs.push(runLog);
+      if (!mission.messages) mission.messages = [];
+      const delegationMsgId = `msg_${crypto.randomBytes(5).toString('hex')}`;
+      const delegationMsg: AgentMessage = {
+        id: delegationMsgId,
+        missionId: mission.id,
+        createdAt: runLog.startedAt,
+        from: step ? (step.previous ?? target) : mission.chiefAgent,
+        to: step && !step.previous ? 'user' : target,
+        kind: step && !step.previous ? 'direct_reply' : 'delegation',
+        title: runLog.taskTitle,
+        body: step && !step.previous ? 'Начато выполнение задания.' : payload.prompt,
         runId,
-        status: runLog.status,
-        usage: result.usage,
-      });
-      freshMission.updatedAt = new Date().toISOString();
-      this.store.upsertMission(freshMission);
-    }
+        status: 'running',
+      };
+      mission.messages.push(delegationMsg);
+      this.store.upsertMission(mission);
 
-    if (this.liveAgents[target]?.runId === runId) {
-      this.liveAgents[target] = { agent: target, state: result.ok || stopped ? 'idle' : 'error' };
-    }
-    this.emitSnapshot();
+      if (!step) {
+        const used = this.workersUsedInTurn.get(mission.id) ?? new Set<AgentId>();
+        used.add(target);
+        this.workersUsedInTurn.set(mission.id, used);
+      }
 
-    return {
-      ok: result.ok && !stopped,
-      aborted: stopped,
-      agent: target,
-      output: result.outputText,
-      error: result.errorText,
-      sessionId: result.sessionId,
+      this.liveAgents[target] = {
+        agent: target,
+        state: 'working',
+        missionId: mission.id,
+        runId,
+        isChief: false,
+        currentTask: payload.taskTitle,
+        startedAt: runLog.startedAt,
+      };
+      this.emitSnapshot();
+
+      let killHandle: (() => void) | null = null;
+
+      const resolved = this.resolveModelAndEffort(
+        target,
+        settings.agents[target].model,
+        settings.agents[target].effort
+      );
+
+      const result = await (target === 'dots' || target === 'duet'
+          ? this.runCloudAgentTurn({
+              targetAgent: target,
+              missionId: mission.id,
+              runId,
+              from: step ? (step.previous ?? step.directive.source ?? 'user') : mission.chiefAgent,
+              title: effectiveTaskTitle,
+              prompt: workerPrompt,
+              runLog,
+            })
+          : runCliAgent({
+              agent: target,
+              cliStatus: this.cliStatuses[target],
+              prompt: workerPrompt,
+              cwd,
+              isChief: false,
+              permissionPreset: step?.phase === 'reviewer' ? 'safe' : this.presetFor(mission),
+              model: resolved.model,
+              effort: resolved.effort,
+              sessionId: existingSession,
+              missionId: mission.id,
+              bridgeUrl: this.bridge.url,
+              bridgeToken: this.bridge.token,
+              mcpScriptPath: this.mcpScriptPath,
+              attachments: step?.directive.attachments ?? mission.directives[mission.directives.length - 1]?.attachments,
+              onSpawned: (_proc, killFn) => {
+                if (step && (mission.pipeline?.directiveId !== step.directive.id || mission.status === 'aborted')) {
+                  killFn(); return;
+                }
+                killHandle = killFn;
+                this.registerKiller(mission.id, runId, killFn);
+              },
+              onSessionId: (sid) => {
+                this.runLogger.session(runId, sid);
+                const m = this.store.getMission(mission.id);
+                if (m && (!step || m.pipeline?.directiveId === step.directive.id)) {
+                  m.sessions[target] = sid;
+                  runLog.sessionId = sid;
+                  this.store.upsertMission(m);
+                }
+              },
+              redactPublicText: (value) => this.cleanPublicText(value),
+              onQuotaUpdate: (quotas) => {
+                this.applyLiveQuotaUpdate(target, quotas);
+              },
+              onStreamLine: (line) => {
+                this.pushStreamLine(mission.id, runLog, line);
+              },
+            })).catch((err): RunAgentResult => ({
+              ok: false, aborted: false, exitCode: null, outputText: '', usage: {},
+              errorText: err instanceof Error ? err.message : String(err),
+            }));
+
+      if (killHandle) {
+        this.unregisterKiller(mission.id, runId, killHandle);
+      }
+
+      runLog.finishedAt = new Date().toISOString();
+      runLog.outputText = result.outputText;
+      runLog.errorText = result.errorText;
+      runLog.usage = result.usage;
+      runLog.sessionId = result.sessionId || runLog.sessionId;
+      const stopped = result.aborted || this.cancelledRuns.has(runLog) || Boolean(step &&
+        (mission.pipeline?.directiveId !== step.directive.id || mission.status === 'aborted'));
+      runLog.status = stopped ? 'aborted' : result.ok ? 'completed' : 'failed';
+      this.runLogger.finish(runLog);
+
+      const freshMission = this.store.getMission(mission.id);
+      if (freshMission) {
+        if (result.sessionId && !stopped) {
+          freshMission.sessions[target] = result.sessionId;
+        }
+        if (!freshMission.messages) freshMission.messages = [];
+        const origMsg = freshMission.messages.find((m) => m.id === delegationMsgId);
+        if (origMsg) {
+          origMsg.status = runLog.status;
+          origMsg.usage = result.usage;
+        }
+        const replyBody = result.ok
+          ? result.outputText || 'Задача выполнена без текстового ответа.'
+          : `${result.errorText || 'Ошибка выполнения.'}${result.outputText ? `\n\n${result.outputText}` : ''}`;
+        freshMission.messages.push({
+          id: `msg_${crypto.randomBytes(5).toString('hex')}`,
+          missionId: mission.id,
+          createdAt: runLog.finishedAt,
+          from: target,
+          to: step ? step.next : freshMission.chiefAgent,
+          kind: 'reply',
+          title: `Ответ: ${runLog.taskTitle}`,
+          body: replyBody,
+          runId,
+          status: runLog.status,
+          usage: result.usage,
+        });
+        freshMission.updatedAt = new Date().toISOString();
+        this.store.upsertMission(freshMission);
+      }
+
+      if (this.liveAgents[target]?.runId === runId) {
+        this.liveAgents[target] = { agent: target, state: result.ok || stopped ? 'idle' : 'error' };
+      }
+      this.emitSnapshot();
+
+      return {
+        ok: result.ok && !stopped,
+        aborted: stopped,
+        agent: target,
+        output: result.outputText,
+        error: result.errorText,
+        failureKind: result.failureKind,
+        sessionId: result.sessionId,
+      };
     };
+    const onLane=(id:AgentId)=>this.lanes.run(id,mission.id,!step,()=>run(id));
+    try {
+      const first=await onLane(target);
+      if (first.ok || first.aborted || !valid() || (payload.fixedRecipient && !payload.current)) return first;
+      const forbidden=step ? [mission.pipeline!.workerAgent,mission.pipeline!.reviewerAgent] : [mission.chiefAgent];
+      const next=await this.fallbackFor(target,mission,first.failureKind,forbidden,
+        payload.fixedRecipient ? {current:valid,summary:payload.taskTitle+'\n'+payload.prompt} : undefined);
+      if (!next || !valid()) return first;
+      fallbackNote=' [резервный агент: '+target+' → '+next+']';
+      // Keep the actual actor in the pipeline record: subsequent independent review must not run on the worker.
+      if (step && mission.pipeline) {
+        if (step.phase==='worker') mission.pipeline.workerAgent=next;
+        else mission.pipeline.reviewerAgent=next;
+        this.store.upsertMission(mission);
+        route=this.missionRoute(mission);
+      }
+      return await onLane(next);
+    } catch (e) {return {ok:false,agent:target,output:'',error:(e as Error).message};}
+
   }
 
   private async handleReport(payload: {
@@ -3483,6 +3592,7 @@ Be thorough, verify your changes when possible, and return a clear technical sum
         installed: this.cliStatuses[id].installed,
         enabled: settings.agents[id].enabled,
         role: settings.agents[id].role,
+        queue_length: this.lanes.length(id),
         liveState: this.liveAgents[id].state,
         currentTask: this.liveAgents[id].currentTask ? shortPublic(this.liveAgents[id].currentTask, 200, s => this.cleanPublicText(s)) : null,
         availability: availability(settings.agents[id].enabled, this.cliStatuses[id].installed, this.liveAgents[id].state, this.authQuotas[id], history.get(id)),

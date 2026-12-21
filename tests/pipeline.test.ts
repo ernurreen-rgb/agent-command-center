@@ -212,6 +212,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       const { events, url } = await receiver();
       const settings = engine.getSnapshot().settings;
       engine.updateSettings({ workspaceMode: 'worktree',
+        agents:{...settings.agents,dots:{...settings.agents.dots,fallbackAgent:'codex'}},
         remoteControl: { ...settings.remoteControl, requireDesktopConfirm: true },
         dotsBridge: { ...settings.dotsBridge, duetWebhookUrl: url } });
       engine.updateProjectContext(project, { memory: 'fixture-private-project-memory' });
@@ -249,8 +250,11 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       const feed = () => tool('duet', duetKey, 'get_mission_feed', { mission_id:id });
       expect((await feed()).entries).toContainEqual(expect.objectContaining({ text:'[progress dots] Sample checked' }));
       const failed = name === 'delegate_to_local_agent';
-      await tool('worker', dots, 'reply_to_task', { task_id:task.task_id, response:'Synthetic result', status:failed?'failed':'completed' });
+      const body=failed?'Synthetic result: usage limit reached':'Synthetic result';
+      await tool('worker', dots, 'reply_to_task', { task_id:task.task_id, response:body, status:failed?'failed':'completed' });
       await vi.waitFor(() => expect(mission(id).status).toBe(failed?'failed':'completed'), eventWait);
+      expect(mission(id).runs.map(r=>r.agent)).toEqual(['dots']);
+      expect(cliRun).not.toHaveBeenCalled();
       expect((await feed()).entries.some((e: { text: string }) => e.text.includes('[dots → duet') && e.text.includes('Synthetic result'))).toBe(true);
       const terminal=()=>events.filter(e=>e.data?.event==='mission_'+mission(id).status);
       await vi.waitFor(()=>expect(terminal()).toHaveLength(1),eventWait);
@@ -377,6 +381,139 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(m.approvals[0]).toMatchObject({ status: 'resolved', decidedBy: 'duet', selectedOption: ACCEPT });
     expect(m.status).toBe('completed');
     expect([...new Set(stages)]).toEqual(['ready', 'worker', 'reviewer', 'duet_acceptance', 'completed']);
+  });
+
+  it('serializes chief and direct runs across missions in FIFO order and reports real queue length via MCP',async()=>{
+    let release!:()=>void;
+    const hold=new Promise<void>(resolve=>{release=resolve;});
+    const order:string[]=[];
+    cliRun.mockImplementation(async o=>{order.push(o.prompt); if(order.length===1) await hold; return success('fixture');});
+    const a=await engine.sendDirective({text:'fixture-first',chiefAgent:'codex',missionMode:'chief'});
+    const b=await engine.sendDirectMessage({text:'fixture-second',targetAgent:'codex'});
+    const c=await engine.sendDirective({text:'fixture-third',chiefAgent:'codex',missionMode:'chief'});
+    try {
+      expect([a.ok,b.ok,c.ok]).toEqual([true,true,true]);
+      const info=await tool('duet',duetKey,'get_team_status');
+      expect(info.agents.find((x:{id:string})=>x.id==='codex')).toMatchObject({queue_length:2});
+      expect(order).toHaveLength(1);
+    } finally {release();}
+    await vi.waitFor(()=>expect(mission(c.missionId).status).toBe('completed'),stageWait);
+    expect(order.map(o=>o.match(/fixture-(first|second|third)/)?.[0])).toEqual(['fixture-first','fixture-second','fixture-third']);
+  });
+
+  it.each([['usage limit reached',true],['invalid API key',false]])('retries only a limit diagnostic (%s) and emits a Duet fallback notice',async(error,retry)=>{
+    const {url,events}=await receiver();
+    const settings=engine.getSnapshot().settings;
+    engine.updateSettings({agents:{...settings.agents,codex:{...settings.agents.codex,fallbackAgent:'claude'},
+      claude:{...settings.agents.claude,fallbackAgent:'antigravity'}},dotsBridge:{...settings.dotsBridge,duetWebhookUrl:url}});
+    cliRun.mockImplementation(async o=>({...success(''),ok:false,failureKind:retry?'usage_limit':undefined,errorText:o.agent==='codex'?String(error):'usage limit reached'}));
+    const m=engine.createMission({chiefAgent:'antigravity',missionMode:'chief'});
+    m.reports.push({id:'history',missionId:m.id,createdAt:m.createdAt,author:'antigravity',title:'Earlier report',
+      status:'info',summary:'unrelated earlier report',filesChanged:[],workersUsed:[],risks:[],nextSteps:[]});
+    await (engine as any).dotsBridge.fireDuetWake('prior wake',{event:'fixture_recent',mission_id:m.id});
+    await vi.waitFor(()=>expect(events.some(e=>e.event==='fixture_recent')).toBe(true),eventWait);
+    const a=await engine.sendDirectMessage({missionId:m.id,text:'fixture',targetAgent:'codex'});
+    await vi.waitFor(()=>expect(mission(a.missionId).status).toBe('failed'),stageWait);
+    expect(cliRun.mock.calls.map(([o])=>o.agent)).toEqual(retry?['codex','claude']:['codex']);
+    expect(mission(a.missionId).runs.map(r=>r.status)).toEqual(retry?['failed','failed']:['failed']);
+    await vi.waitFor(()=>expect(events.some(e=>e.event==='mission_failed')).toBe(true),eventWait);
+    const notices=events.filter(e=>e.event==='agent_fallback');expect(notices).toHaveLength(retry?1:0);
+    if(retry){expect(notices[0]).toMatchObject({mission_id:m.id,last_report_summary:expect.stringContaining('codex → claude')});
+      expect(JSON.stringify(notices[0])).not.toContain('unrelated earlier report');}
+  });
+
+  it.each([true,false])('fixed local recipient requires a separate desktop decision (%s) even when routine confirmation is off',async(allow)=>{
+    const settings=engine.getSnapshot().settings;
+    engine.updateSettings({remoteControl:{...settings.remoteControl,requireDesktopConfirm:false},
+      agents:{...settings.agents,codex:{...settings.agents.codex,fallbackAgent:'claude'}}});
+    desktopDecision.mockResolvedValue(allow);
+    cliRun.mockImplementation(async o=>o.agent==='codex'?{...success(''),ok:false,failureKind:'usage_limit',errorText:'provider diagnostic'}:success('fixture'));
+    const res=await tool('duet',duetKey,'delegate_to_local_agent',{target_agent:'codex',prompt:'fixed synthetic task'});
+    expect(res.ok).toBe(allow);
+    expect(desktopDecision).toHaveBeenCalledTimes(1);
+    expect(desktopDecision).toHaveBeenCalledWith(expect.objectContaining({action:'agent_fallback',summary:expect.stringContaining('codex → claude')}));
+    const summary=(desktopDecision.mock.calls as unknown as Array<[{summary:string}]>)[0][0].summary;
+    expect(summary).toContain(project);expect(summary).toContain('fixed synthetic task');
+    expect(cliRun.mock.calls.map(([o])=>o.agent)).toEqual(allow?['codex','claude']:['codex']);
+  });
+
+  it.each(['dots','duet','disabled','no callback','pause','revoked','different mission','changed settings'] as const)(
+    'does not dispatch the pinned fallback when authorization/route is unavailable: %s',async variant=>{
+      const cfg=engine.getSnapshot().settings, next=variant==='dots'||variant==='duet'?variant:'claude';
+      engine.updateSettings({remoteControl:{...cfg.remoteControl,requireDesktopConfirm:false},
+        agents:{...cfg.agents,codex:{...cfg.agents.codex,fallbackAgent:next},[next]:{...cfg.agents[next],enabled:variant!=='disabled'}}});
+      const m=engine.createMission({title:'fixed fixture',chiefAgent:'antigravity',missionMode:'chief'});
+      if(variant==='no callback')(engine as any).callbacks.onConfirmRemoteRun=undefined;
+      else desktopDecision.mockImplementationOnce(async()=>{
+        if(variant==='pause')engine.updateSettings({remoteControl:{...engine.getSnapshot().settings.remoteControl,paused:true}});
+        if(variant==='revoked')engine.generateDuetApiKey();
+        if(variant==='different mission')engine.createMission({title:'another selected fixture',missionMode:'chief'});
+        if(variant==='changed settings')engine.updateSettings({agents:{...engine.getSnapshot().settings.agents,codex:{...cfg.agents.codex,fallbackAgent:'antigravity'}}});
+        return true;
+      });
+      cliRun.mockResolvedValue({...success(''),ok:false,failureKind:'usage_limit',errorText:'provider fixture'});
+      const result=await tool('duet',duetKey,'delegate_to_local_agent',{target_agent:'codex',task_title:'fixture title',prompt:'fixture payload'});
+      expect(result.ok).toBe(false);expect(cliRun.mock.calls.map(([o])=>o.agent)).toEqual(['codex']);
+      expect(m.runs.map(r=>r.agent)).toEqual(['codex']);const status=engine.getSnapshot().dotsStatus;
+      expect([status.pendingTasksCount,status.duetPendingTasksCount]).toEqual([0,0]);
+    });
+  it('uses fresh authorization for a new local delegation on a mission whose earlier start grant was revoked',async()=>{
+    const b=(engine as any).dotsBridge,cfg=engine.getSnapshot().settings;
+    engine.updateSettings({remoteControl:{...cfg.remoteControl,requireDesktopConfirm:true}});
+    const started=await tool('duet',duetKey,'start_mission',{prompt:'old start',mission_mode:'chief',chief_agent:'claude'});
+    expect(started.ok).toBe(true);
+    await vi.waitFor(()=>expect(mission(started.mission_id).status).toBe('completed'),stageWait);
+    const m=mission(started.mission_id), map=(engine as any).cloudRoute,oldGrant=map.get(m);
+    expect(oldGrant()).toBe(true);
+    const fresh=engine.generateDuetApiKey().apiKey;expect(oldGrant()).toBe(false);
+    const call={target_agent:'codex',task_title:'new local review',prompt:'newly approved synthetic input'};
+    const old=await postLocal('/mcp/duet',JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'delegate_to_local_agent',arguments:call}}),duetKey);
+    expect(old.status).toBe(401);
+    const result=await tool('duet',fresh,'delegate_to_local_agent',call);
+    expect(result).toMatchObject({ok:true,agent:'codex'});expect(m.runs.map(r=>r.agent)).toEqual(['claude','codex']);
+    expect(map.get(m)).toBe(oldGrant);expect(oldGrant()).toBe(false);
+    b.revokeDuetApiKey();expect((await postLocal('/mcp/duet','{}',fresh)).status).toBe(401);
+  });
+  it('queues a pipeline worker and fresh fixed delegation on the same FIFO seat as chief and direct turns',async()=>{
+    engine.updateSettings({pipeline:localRoles});let release!:()=>void;const hold=new Promise<void>(r=>{release=r;});
+    const order:string[]=[];cliRun.mockImplementation(async o=>{
+      if(o.agent==='codex'){order.push(o.prompt.match(/seat-(chief|direct|pipeline|delegate)/)?.[0]||'unexpected');if(order.length===1)await hold;}
+      return success('fixture');
+    });
+    const a=await engine.sendDirective({text:'seat-chief',chiefAgent:'codex',missionMode:'chief'});
+    const d=await engine.sendDirectMessage({targetAgent:'codex',text:'seat-direct'});
+    const p=await engine.sendDirective({text:'seat-pipeline',missionMode:'pipeline'});
+    const q=async()=>(await tool('duet',duetKey,'get_team_status')).agents.find((v:{id:string})=>v.id==='codex').queue_length;
+    let delegated:Promise<any>|undefined;
+    try{
+      expect([a.ok,d.ok,p.ok]).toEqual([true,true,true]);await vi.waitFor(async()=>expect(await q()).toBe(2),stageWait);
+      engine.createMission({title:'fresh target',chiefAgent:'antigravity',missionMode:'chief'});
+      delegated=tool('duet',duetKey,'delegate_to_local_agent',{target_agent:'codex',task_title:'seat-delegate',prompt:'seat-delegate'});
+      await vi.waitFor(async()=>expect(await q()).toBe(3),stageWait);expect(order).toEqual(['seat-chief']);
+    }finally{release();}
+    expect((await delegated).ok).toBe(true);await finishAt(p.missionId,'duet_acceptance');
+    expect(order).toEqual(['seat-chief','seat-direct','seat-pipeline','seat-delegate']);
+  });
+  it('never treats the text of a failed cloud reply as confirmed provider exhaustion',async()=>{
+    const dots=await connectDots();
+    const settings=engine.getSnapshot().settings;
+    engine.updateSettings({agents:{...settings.agents,dots:{...settings.agents.dots,fallbackAgent:'codex'}}});
+    const res=await engine.sendDirectMessage({targetAgent:'dots',text:'synthetic cloud task'});
+    expect(res.ok).toBe(true);
+    const [task]=(await tool('dots',dots,'get_pending_tasks')).tasks;
+    await tool('dots',dots,'reply_to_task',{task_id:task.task_id,status:'failed',response:'usage limit reached'});
+    await vi.waitFor(()=>expect(mission(res.missionId).status).toBe('failed'),stageWait);
+    expect(mission(res.missionId).runs).toHaveLength(1);expect(cliRun).not.toHaveBeenCalled();
+  });
+
+  it('removes queued work on stop without cancelling another mission occupying the seat',async()=>{
+    let release!:()=>void;
+    cliRun.mockImplementationOnce(async()=>{await new Promise<void>(r=>{release=r});return success('fixture')});
+    const first=await engine.sendDirectMessage({text:'first',targetAgent:'codex'});
+    const stopped=await engine.sendDirectMessage({text:'never-run',targetAgent:'codex'});
+    engine.abortMission(stopped.missionId);release();
+    await vi.waitFor(()=>expect(mission(first.missionId).status).toBe('completed'),stageWait);
+    expect(mission(stopped.missionId).status).toBe('aborted');expect(cliRun).toHaveBeenCalledTimes(1);
   });
 
   it('passes criteria from MCP, counts actual reviewer rounds, stops once at the cap and notifies Duet', async () => {
