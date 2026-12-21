@@ -727,6 +727,7 @@ export class DotsBridgeServer {
   private tunnelRequested = false;
   private isShuttingDown = false;
   private tunnelStart?: {epoch: number};
+  private pendingPortRestart?: {preferred?: 'ngrok' | 'cloudflared' | 'ssh'};
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private static readonly reconnectDelays = [5_000, 10_000, 20_000, 30_000] as const;
@@ -885,14 +886,18 @@ export class DotsBridgeServer {
     const wasWaiting = this.waitingForStaticTunnel();
     const routeChanged = next.publicUrl?.trim() !== this.settings.publicUrl?.trim() ||
       normalizeNgrokDomain(next.ngrokDomain) !== normalizeNgrokDomain(this.settings.ngrokDomain);
-    const restartOnNewPort = portChanged && next.enabled && !next.publicUrl?.trim() &&
-      !this.manualTunnelStop && Boolean(this.tunnelUrl || this.tunnelProc || this.startingTunnel() ||
-        this.reconnectTimer || (wasAutoStart && this.tunnelRequested));
-    const preferred = routeChanged ? undefined : this.lastPreferredProvider;
+    // The listener can be between ports with no process or retry timer. Carry the
+    // restart request (and provider) forward if another port edit supersedes it.
+    const restart = portChanged && next.enabled && !next.publicUrl?.trim() &&
+      !this.manualTunnelStop && (this.pendingPortRestart || this.tunnelUrl || this.tunnelProc ||
+        this.startingTunnel() || this.reconnectTimer || (wasAutoStart && this.tunnelRequested))
+      ? {preferred: routeChanged ? undefined : this.pendingPortRestart?.preferred ?? this.lastPreferredProvider}
+      : undefined;
     this.settings = { ...next };
     if (wasWaiting !== this.waitingForStaticTunnel()) this.clearTransientGrants();
 
     if (routeChanged || portChanged || !next.enabled) {
+      this.pendingPortRestart = restart;
       this.tunnelConfigEpoch++;
       this.tunnelRequested = false;
       this.reconnectAttempts = 0;
@@ -921,10 +926,11 @@ export class DotsBridgeServer {
       this.stopServer();
       await this.startServer(next.port || 47821);
     }
-    if (restartOnNewPort && epoch === this.tunnelConfigEpoch && this.runningPort && !this.isShuttingDown) {
+    if (restart && this.pendingPortRestart === restart && this.tunnelRunCurrent(epoch) && this.runningPort) {
+      this.pendingPortRestart = undefined;
       // The old attempt may still be awaiting provider status. Its epoch can no
       // longer publish a URL or clear the new attempt's lock.
-      void this.startTunnel(preferred);
+      void this.startTunnel(restart.preferred);
     }
     this.callbacks.onStatusChanged();
   }
@@ -997,6 +1003,7 @@ export class DotsBridgeServer {
 
   shutdown(): void {
     this.isShuttingDown = true;
+    this.pendingPortRestart = undefined;
     this.wakeAbort.abort();
     this.panelSessions.clear();
     this.clearReconnectTimer();
@@ -1019,10 +1026,24 @@ export class DotsBridgeServer {
     return this.tunnelStart?.epoch === this.tunnelConfigEpoch;
   }
 
+  // Changing the retry policy does not invalidate an admitted provider launch.
+  private tunnelRunCurrent(epoch: number): boolean {
+    return epoch === this.tunnelConfigEpoch && !this.isShuttingDown && !this.manualTunnelStop && this.settings.enabled;
+  }
+
   private canRecoverTunnel(epoch = this.tunnelConfigEpoch): boolean {
-    return epoch === this.tunnelConfigEpoch && !this.isShuttingDown && !this.manualTunnelStop &&
-      this.settings.enabled && (this.settings.autoStartTunnel || this.tunnelRequested) &&
+    return this.tunnelRunCurrent(epoch) && (this.settings.autoStartTunnel || this.tunnelRequested) &&
       !this.settings.publicUrl?.trim();
+  }
+
+  private retryTunnel(epoch: number, source: 'timer' | 'wake', preferred = this.lastPreferredProvider) {
+    if (!this.canRecoverTunnel(epoch) || this.startingTunnel()) return;
+    // Charge an actual launch, never a scheduled timer that a wake can replace.
+    // With auto-start on, a wake probe does not advance the backoff ladder.
+    if (!this.settings.autoStartTunnel || source === 'timer') {
+      this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, DotsBridgeServer.reconnectDelays.length);
+    }
+    return this.startTunnel(preferred, true);
   }
 
   private scheduleTunnelReconnect(): void {
@@ -1035,10 +1056,9 @@ export class DotsBridgeServer {
     }
     const delays = DotsBridgeServer.reconnectDelays;
     const delayMs = delays[Math.min(this.reconnectAttempts, delays.length - 1)];
-    this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, delays.length);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.canRecoverTunnel(epoch) && !this.tunnelUrl) void this.startTunnel(this.lastPreferredProvider, true);
+      if (!this.tunnelUrl) void this.retryTunnel(epoch, 'timer');
     }, delayMs);
     this.reconnectTimer.unref();
     this.callbacks.onStatusChanged();
@@ -1055,7 +1075,7 @@ export class DotsBridgeServer {
       const proc = this.tunnelProc;
       // SSH sockets go stale across sleep; ngrok health needs our active URL.
       if (!proc || proc.exitCode !== null || this.tunnelProvider === 'ssh') {
-        await this.startTunnel(this.lastPreferredProvider, true);
+        await this.retryTunnel(epoch, 'wake');
         return;
       }
       if (this.tunnelProvider === 'ngrok') {
@@ -1070,7 +1090,7 @@ export class DotsBridgeServer {
         } catch {
           // ngrok API down after sleep -> restart
         }
-        if (this.canRecoverTunnel(epoch) && this.tunnelProc === proc) await this.startTunnel('ngrok', true);
+        if (this.tunnelProc === proc) await this.retryTunnel(epoch, 'wake', 'ngrok');
       }
     }, 4_000);
     this.reconnectTimer.unref();
@@ -1303,7 +1323,7 @@ export class DotsBridgeServer {
     epoch: number,
     preferred?: 'ngrok' | 'cloudflared' | 'ssh'
   ): Promise<{ ok: boolean; publicUrl?: string; error?: string }> {
-    const cancelled = () => epoch !== this.tunnelConfigEpoch || this.isShuttingDown;
+    const cancelled = () => !this.tunnelRunCurrent(epoch);
     const stopped = {ok:false, error:'Tunnel configuration changed or stopped.'};
     if (!this.server || !this.runningPort) {
       await this.startServer(this.settings.port || 47821);
@@ -1558,6 +1578,7 @@ export class DotsBridgeServer {
   stopTunnel(byUser = false): void {
     this.clearReconnectTimer();
     if (byUser) {
+      this.pendingPortRestart = undefined;
       this.tunnelConfigEpoch++;
       this.tunnelRequested = false;
       this.reconnectAttempts = 0;
