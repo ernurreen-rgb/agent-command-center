@@ -1369,6 +1369,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>Сворачивать в системный трей при закрытии окна</span>
               </label>
 
+              <label className="flex items-center gap-2 text-xs">
+                <input type="checkbox" checked={settings.selfUpdateWhenIdle===true}
+                  onChange={e=>onUpdateSettings({selfUpdateWhenIdle:e.target.checked})} />
+                Обновлять ACC из main при простое (распакованная установка Windows)
+              </label>
+
               <div className="text-xs space-y-2">
                 <label><input type="checkbox" checked={settings.prBoard?.enabled!==false}
                   onChange={e=>{onUpdateSettings({prBoard:{enabled:e.target.checked}});setBoardViewer('');setBoardNote('');}} />

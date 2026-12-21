@@ -16,6 +16,8 @@ import {
   Tray,
   webContents,
 } from 'electron';
+import {createIdleUpdatePoll,prepareIdleUpdate,startHandoff,handoffActive,consumeUpdateError} from './orchestrator/selfUpdate';
+import {resolveNodeExe} from './orchestrator/cliDetect';
 import { approvalPage } from './orchestrator/approvalReview';
 import { OrchestratorEngine } from './orchestrator/engine';
 import { LocalPreviewServer } from './orchestrator/previewServer';
@@ -875,7 +877,8 @@ function registerIpcHandlers(): void {
   });
 }
 
-const gotLock = app.requestSingleInstanceLock();
+const gotLock = !(!app.isPackaged && process.platform==='win32' && handoffActive(app.getAppPath())) && app.requestSingleInstanceLock();
+let selfUpdateTimer:NodeJS.Timeout|undefined;
 if (!gotLock) {
   app.quit();
 } else {
@@ -1059,6 +1062,17 @@ if (!gotLock) {
     }, bridgeResourcesDir);
 
     await engine.init();
+    if(process.platform==='win32' && !app.isPackaged && !process.env.VITE_DEV_SERVER_URL) {
+      if(consumeUpdateError(appRootDir)) engine.reportSelfUpdateFailure('Не удалось применить подготовленное обновление ACC.');
+      const idle=()=>!isQuitting && engine?.idleForSelfUpdate()===true;
+      const poll=createIdleUpdatePoll(idle, failed=>{
+        const node=resolveNodeExe();
+        return prepareIdleUpdate({root:appRootDir,node,idle,failed,
+          handoff:p=>startHandoff(p,node,idle,()=>{isQuitting=true;app.quit();})});
+      }, (message,target)=>engine?.reportSelfUpdateFailure(message,target));
+      selfUpdateTimer=setInterval(()=>void poll(),5*60_000);selfUpdateTimer.unref();
+      void poll();
+    }
     if (engine.getSnapshot().settings.launchAtLogin) {
       try {
         app.setLoginItemSettings({
@@ -1092,6 +1106,7 @@ if (!gotLock) {
   let flushing: Promise<void> | undefined;
   let flushed = false;
   app.on('before-quit', (event) => {
+    clearInterval(selfUpdateTimer);
     isQuitting = true;
     destroyTray();
     previewServer?.stop();

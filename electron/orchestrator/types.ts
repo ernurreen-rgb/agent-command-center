@@ -187,6 +187,7 @@ export interface AppSettings {
   notificationsEnabled: boolean;
   minimizeToTray: boolean;
   launchAtLogin: boolean;
+  selfUpdateWhenIdle?:boolean;
   theme: ThemeMode;
   uiZoom: number;
   quotaWarningThreshold: number;
