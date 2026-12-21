@@ -37,6 +37,7 @@ interface SettingsModalProps {
   agyMcpConnected: boolean;
   driveSyncStatus?: { enabled: boolean; rootPath: string; lastSyncAt?: string; lastError?: string; agentLogsDir?: string; agentLogsError?: string };
   onClose: () => void;
+  onOpenMergeQueue: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onRefreshClis: () => Promise<void>;
   onToggleAgyMcp: (enable: boolean) => Promise<{ ok: boolean; message: string }>;
@@ -58,10 +59,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   agyMcpConnected,
   driveSyncStatus,
   onClose,
+  onOpenMergeQueue,
   onUpdateSettings,
   onRefreshClis,
   onToggleAgyMcp,
 }) => {
+  const [mergeNote,setMergeNote]=useState('');
   const [boardViewer,setBoardViewer]=useState('');
   const [boardNote,setBoardNote]=useState('');
   const [grantNote, setGrantNote] = useState("");
@@ -242,6 +245,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-6">
+          <section className="rounded-xl border p-3 space-y-2 text-sm">
+            <button type="button" className="underline" onClick={onOpenMergeQueue}>Открыть очередь слияния</button>
+            <label className="block"><input type="checkbox" checked={settings.mergeQueue?.allowMergeToMain===true}
+              onChange={e=>{void window.commandCenter.mergeQueueAction('gate',e.target.checked).then(r=>setMergeNote(r.ok?'':r.error??'Не подтверждено.')).catch(()=>setMergeNote('Нет связи с ACC.'));}}/>
+              Разрешить очереди сливать одобренные PR с зелёной CI в main обычным merge-коммитом.
+            </label>
+            <p className="text-xs">По умолчанию выключено. Очередь не удаляет ветки и не изменяет теги или релизы.</p>
+            {mergeNote&&<p role="status">{mergeNote}</p>}
+          </section>
           <PipelineSettings settings={settings} onUpdate={onUpdateSettings} />
           {/* Theme */}
           <section className="space-y-2">

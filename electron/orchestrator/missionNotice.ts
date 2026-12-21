@@ -11,6 +11,7 @@ export const STATE_EVENTS = new Set([
   'mission_aborted',
   'report_needs_approval',
   'approval_needed',
+  'merge_queue_status',
 ]);
 export function shortPublic(value: unknown, max: number, clean: CleanText = redactSecrets): string {
   return clipVisible(

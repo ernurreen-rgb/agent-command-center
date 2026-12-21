@@ -41,7 +41,7 @@ const BASE_TOOLS = [
   'get_team_status',
   'get_project_diff',
 ];
-const ALL_TOOLS = [...BASE_TOOLS, 'get_pr_status', ...CLOUD_CONTROL_TOOLS];
+const ALL_TOOLS = [...BASE_TOOLS, 'get_pr_status', 'merge_queue_enqueue', 'merge_queue_list', 'merge_queue_remove', ...CLOUD_CONTROL_TOOLS];
 
 function settingsWith(overrides: Partial<DotsBridgeSettings> = {}): DotsBridgeSettings {
   return {
@@ -148,7 +148,7 @@ describe('Duet /mcp/duet tool list is stable', () => {
     // 8 base tools + the Duet-only PR reader + 13 cloud-control tools.
     const names = (last.json.result.tools as Array<{ name: string }>).map((t) => t.name);
     expect(names).toEqual(ALL_TOOLS);
-    expect(new Set(names).size).toBe(22);
+    expect(new Set(names).size).toBe(25);
     expect(new Set(seen).size).toBe(1);
     expect(last.json.result).toMatchObject({
       resultType: 'complete',

@@ -118,6 +118,17 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
     if (route === '/api/status') expect(JSON.parse(body)).toEqual({ error: 'unauthorized' });
     else expect(body).toMatch(/<input type="password" name="token"/);
   });
+  it('shows safe desktop queue state through real SSR and authenticated status JSON',async()=>{
+    expect(e.mergeQueue.enqueue(17,'desktop').ok).toBe(true);
+    const h={'X-API-Key':key};
+    const api=await (await get('/api/status',h)).text();
+    expect(JSON.parse(api).mergeQueue).toMatchObject({allowMergeToMain:false,running:false,items:[{prNumber:17,stage:'queued'}]});
+    expect(api).not.toContain(key);expect(api).not.toContain('review.txt');
+    const cookie=(await login(key)).headers.get('set-cookie')!.split(';')[0];
+    const html=await (await get('/status',{Cookie:cookie})).text();
+    expect(html).toContain('Очередь слияния');expect(html).toContain('PR #17');
+    expect(html).toContain('Слияние в main выключено');expect(html).not.toContain(key);
+  });
   it('desktop grant names one phone session, not a shared credential; SSR, JSON, expiry and remote errors do not disclose another board',async()=>{
     const privateRepo=PRIVATE_BOARD_REPO,privateHead='a'.repeat(40),publicHead='b'.repeat(40),rawMarker='FAKE-TOKEN-HIDDEN';
     const read=vi.fn(async(a:string[])=>{

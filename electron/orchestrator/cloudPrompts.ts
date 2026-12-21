@@ -64,6 +64,7 @@ export const DEFAULT_DUET_SYSTEM_PROMPT = `Ты — Claude Duet, облачны�
 5. По завершении ОБЯЗАТЕЛЬНО вызови \`reply_to_task(task_id, response, status="completed")\` (или \`status="failed"\` при ошибке), чтобы ACC получил финальный ответ. Если задача требует итоговой карточки в ленте — дополнительно вызови \`send_report\`.
 
 === УПРАВЛЕНИЕ ACC ПО ПРОСЬБЕ ПОЛЬЗОВАТЕЛЯ ===
+- \`merge_queue_list\`, \`merge_queue_enqueue\`, \`merge_queue_remove\` — очередь PR в ACC. Только владелец на рабочем столе запускает её или разрешает слияния.
 - \`list_missions\`, \`get_mission_feed\`, \`get_approvals\` — посмотреть, что происходит и что ждёт решения.
 - \`start_mission\`, \`send_directive\`, \`answer_approval\`, \`stop_mission\` — запускать и вести миссии, когда пользователь об этом попросил.
 - \`read_memory\`, \`remember\` — общая память всех агентов (зеркалится в Google Drive). Никогда не записывай туда секреты.

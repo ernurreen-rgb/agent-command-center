@@ -16,6 +16,7 @@ import { PanelSessions, credentialBinding, type Binding } from './panelSessions'
 import { statusPage, loginPage, type PanelData } from './statusPanel';
 import type {Viewer} from './prBoard';
 import { prStatusTool } from './prStatus';
+import { isQueueTool,queueTools } from './mergeQueue';
 import { reportPreview, STATE_EVENTS, shortPublic } from './missionNotice';
 import crypto from 'node:crypto';
 import { WORKER_SCOPE, WORKER_TOOLS } from './standalone';
@@ -638,7 +639,7 @@ export function getMcpToolsForAgent(agent: CloudBridgeAgent) {
       description: 'Inspect current Git changed files and unified diff in the active ACC mission workspace.',
       inputSchema: { type: 'object', properties: {} },
     },
-    ...(agent === 'duet' ? [prStatusTool] : []),
+    ...(agent === 'duet' ? [prStatusTool,...queueTools] : []),
     ...getCloudControlToolDefs(agentLabel),
   ];
 }
@@ -3281,7 +3282,7 @@ export class DotsBridgeServer {
       return this.callbacks.onGetProjectDiff();
     }
 
-    if (isCloudControlTool(name)) {
+    if (isCloudControlTool(name) || (cloudAgent==='duet' && isQueueTool(name))) {
       if (!this.callbacks.onCloudControl) {
         return { ok: false, error: `Tool ${name} is not available in this ACC build.` };
       }

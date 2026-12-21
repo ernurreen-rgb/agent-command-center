@@ -1203,11 +1203,12 @@ describe('security hardening from the PR #4 review', () => {
 });
 
 describe('authenticated Duet bridge, actual engine and synthetic local audit destinations', () => {
-  it('advertises 22 unique Duet tools and migrates only exact defaults from either parent', () => {
+  it('advertises 25 unique Duet tools and migrates only exact defaults from either parent', () => {
     const withoutReadonly = (prompt: string) => prompt.split('\n')
       .filter((l) => !READONLY_PROJECT_TOOLS.some((n) => l.startsWith('- \x60' + n + '\x60')))
       .join('\n');
-    const beforeStandalone = DEFAULT_DUET_SYSTEM_PROMPT.split('\n')
+    const beforeQueue = DEFAULT_DUET_SYSTEM_PROMPT.split('\n').filter(l=>!l.startsWith('- \x60merge_queue_list\x60')).join('\n');
+    const beforeStandalone = beforeQueue.split('\n')
       .filter(l=>!l.startsWith('- Для отдельного задания OpenAI Dots')).join('\n');
     const readonlyParent = beforeStandalone.split('\n')
       .filter((l) => !l.startsWith('   - \x60get_pr_status('))
@@ -1219,7 +1220,8 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
       [readonlyParent, 'bfca3069bda10a6341f72f85c606ed3f60cbf9270472d82f55e5212af61af3ea'],
       [withoutReadonly(beforeStandalone), '23cff8f106f232ec33edd53019a8bb7b580858a40f5ad98666dbbcc51be50aaf'],
       [beforeStandalone, 'a29552732e2c98c25a714df8d6accf3d5d568e01ada44e936d6b82983e2b1a33'],
-      [withoutReadonly(DEFAULT_DUET_SYSTEM_PROMPT), '02be94f85a144ec66f8cf75f7b0a24df573c9f9c84960e30a6fd87516a9fb141'],
+      [withoutReadonly(beforeQueue), '02be94f85a144ec66f8cf75f7b0a24df573c9f9c84960e30a6fd87516a9fb141'],
+      [beforeQueue,'2cf27aa4035373c10d1decdaffa4c4f88713c412cbf92b3108cf57fd074db550'],
     ];
     for (const [old, digest] of previous) {
       expect(createHash('sha256').update(old.trim()).digest('hex')).toBe(digest);
@@ -1231,9 +1233,11 @@ describe('authenticated Duet bridge, actual engine and synthetic local audit des
     );
     expect(getCloudControlToolDefs('Duet')).toHaveLength(13);
     const duetNames = new Set(getMcpToolsForAgent('duet').map(t => t.name));
-    expect(duetNames.size).toBe(22);
+    expect(duetNames.size).toBe(25);
     const dotsNames=new Set(getMcpToolsForAgent('dots').map(t=>t.name));
     expect(dotsNames.size).toBe(21);
+    expect([...duetNames].filter(n=>n.startsWith('merge_queue_'))).toEqual(['merge_queue_enqueue','merge_queue_list','merge_queue_remove']);
+    expect([...dotsNames].filter(n=>n.startsWith('merge_queue_'))).toEqual([]);
     expect(dotsNames.has('get_pr_status')).toBe(false);
     expect(dotsNames.has('claim_task')).toBe(false);
     expect(duetNames.has('claim_task')).toBe(false);

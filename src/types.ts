@@ -173,7 +173,21 @@ export interface RemoteControlSettings {
   wakeDuetOnEvents: boolean;
 }
 
+export type MergeStage = 'queued'|'preflight'|'syncing'|'checking'|'reviewing'|'merging'|'merged'|'stopped'|'awaiting_merge_approval';
+export type MergeStop = 'interrupted'|'remote_paused'|'user_paused'|'pr_ineligible'|'head_changed'|'main_changed'|'merge_conflict'|
+  'sync_error'|'ci_failed'|'ci_timeout'|'ci_unavailable'|'changes_requested'|'review_inconclusive'|'review_error'|
+  'merge_gate_off'|'merge_policy_unavailable'|'merge_error'|'merge_unverified'|'storage_error';
+export interface MergeQueueItem {
+  id:string; prNumber:number; source:'desktop'|'duet'; stage:MergeStage; expectedHead?:string; syncedMainSha?:string;
+  ci?:'pending'|'green'|'failed'|'unavailable'; review?:{verdict:'approved'|'changes_requested'|'inconclusive';head:string;openFindings:number};
+  stopReason?:MergeStop; checks?:string[]; mergeCommitSha?:string; mergedAt?:string;
+}
+export interface MergeQueueView {
+  allowMergeToMain:boolean; activePr:number|null; running:boolean; items:Omit<MergeQueueItem,'id'>[];
+}
+
 export interface AppSettings {
+  mergeQueue?: {allowMergeToMain:boolean};
   prBoard?: {enabled:boolean;ownerSession?:string};
   missionMode: MissionMode;
   pipeline: PipelineRoles;
@@ -365,6 +379,7 @@ export interface WorktreePrResult {
 }
 
 export interface OrchestratorSnapshot {
+  mergeQueue:MergeQueueView;
   settings: AppSettings;
   cliStatuses: Record<AgentId, CliStatus>;
   availableModels: Record<AgentId, ModelOption[]>;
@@ -489,6 +504,8 @@ export const AGENT_META: Record<
 };
 
 export interface CommandCenterApi {
+  mergeQueueAction: (action:'enqueue'|'remove'|'start'|'stop'|'gate'|'approve', value?:number|boolean, head?:string) => Promise<{ok:boolean;error?:string}>;
+
   getSnapshot: () => Promise<OrchestratorSnapshot>;
   refreshClis: () => Promise<Record<AgentId, CliStatus>>;
   refreshQuotas: () => Promise<Record<AgentId, AgentAuthQuota>>;
