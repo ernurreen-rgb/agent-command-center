@@ -16,7 +16,7 @@ import { PanelSessions, credentialBinding, type Binding } from './panelSessions'
 import { statusPage, loginPage, type PanelData } from './statusPanel';
 import type {Viewer} from './prBoard';
 import { prStatusTool } from './prStatus';
-import { reportPreview, STATE_EVENTS, shortPublic } from './missionNotice';
+import { FINISH_EVENTS, reportPreview, STATE_EVENTS, shortPublic } from './missionNotice';
 import crypto from 'node:crypto';
 import { WORKER_SCOPE, WORKER_TOOLS } from './standalone';
 import fs from 'node:fs';
@@ -210,6 +210,9 @@ export type DuetWebhookOutcome = 'fired' | 'rate_limited' | 'http_error' | 'netw
 
 export interface DuetWakeResult {
   ok: boolean;
+  attempts?: number;
+  channel?: 'webhook' | 'mcp_event';
+  targetOrigin?: string;
   status?: number;
   skipped?: string;
   rateLimited?: boolean;
@@ -781,7 +784,7 @@ export class DotsBridgeServer {
     event?: string;
     attempts?: number;
   }): void {
-    const safeTarget = sanitizeWebhookTarget(entry.targetUrl);
+    const safeTarget = this.redactForSharing(sanitizeWebhookTarget(entry.targetUrl));
     const safeDetail = entry.detail ? this.redactForSharing(entry.detail).replace(/\s+/g, ' ').trim().slice(0, 300) : undefined;
     const safeReason = entry.reason ? this.redactForSharing(entry.reason).replace(/\s+/g, ' ').trim().slice(0, 160) : undefined;
     const record = {
@@ -839,6 +842,25 @@ export class DotsBridgeServer {
   /** Remove configured opaque credentials even when quoted without a recognizable prefix. */
   redactForSharing(value: string): string {
     return redactSecrets(this.redactOpaqueForSharing(value));
+  }
+
+  /** A notification may quote just a webhook path or query value, without its URL. */
+  redactWakeText(value: string): string {
+    let safe = this.redactForSharing(value);
+    for (const raw of [this.settings.duetWebhookUrl, ...this.state.subscriptions.map(s => s.url)]) {
+      if (!raw) continue;
+      try {
+        const url = new URL(raw);
+        const fragments = [url.pathname + url.search, ...url.searchParams.values(),
+          ...url.pathname.split('/').filter(s => s && !/^(?:v\d+|code|claude_code|routines|fire|hooks?|webhooks?|events?)$/i.test(s))];
+        for (const fragment of fragments) {
+          if (!fragment || fragment === '/') continue;
+          if (fragment.length > 3) safe = safe.split(fragment).join('[REDACTED]');
+          else safe = safe.replace(/[^\s/,;?&#=]+/g, word => word === fragment ? '[REDACTED]' : word);
+        }
+      } catch { /* an invalid URL is never a delivery destination */ }
+    }
+    return safe;
   }
 
   redactOpaqueForSharing(value: string): string {
@@ -3312,9 +3334,12 @@ export class DotsBridgeServer {
     details: Record<string, unknown> = {},
     options?: { force?: boolean; transition?: string; owner?: string; current?: () => boolean }
   ): Promise<DuetWakeResult> {
-    const clean = (v: unknown, n = 200) => shortPublic(v, n, (s) => this.redactForSharing(s));
-    const event = clean(details.event, 64) || 'attention';
+    const clean = (v: unknown, n = 200) => shortPublic(v, n, (s) => this.redactWakeText(s));
+    const event = typeof details.event === 'string' && STATE_EVENTS.has(details.event) ? details.event : clean(details.event, 64) || 'attention';
     const id = clean(details.mission_id, 140);
+    const finishing = FINISH_EVENTS.has(event) && details.status !== 'aborted';
+    const enabled = () => (!finishing || this.settings.notifyOnMissionFinish !== false) && (options?.current?.() ?? true);
+    if (!enabled()) return {ok:false, skipped:'disabled'};
     const ownerOK = () => !options?.owner || (this.validOwner(options.owner) && options.current?.() === true);
     if (!ownerOK()) return {ok:false,skipped:'revoked'};
     const stateEvent = STATE_EVENTS.has(event);
@@ -3322,7 +3347,8 @@ export class DotsBridgeServer {
     const now = Date.now();
     const cooldown = { ok: false, skipped: 'cooldown' };
     if (this.isShuttingDown) return { ok: false, skipped: 'shutdown' };
-    if (this.wakeInFlight.has(key) || now < this.rateLimitedUntil) return cooldown;
+    if (now < this.rateLimitedUntil) return {...cooldown, rateLimited:true};
+    if (this.wakeInFlight.has(key)) return cooldown;
     for (const [k, at] of this.recentlyWoken)
       if (now - at >= DUET_WAKE_COOLDOWN_MS) this.recentlyWoken.delete(k);
     if (
@@ -3330,14 +3356,16 @@ export class DotsBridgeServer {
       (this.recentlyWoken.has(key) || (!stateEvent && now - this.lastDuetWakeAt < DUET_WAKE_COOLDOWN_MS))
     )
       return cooldown;
+    const preview = (value: unknown) => reportPreview(typeof value === 'string' ? value : '', s => this.redactWakeText(s));
+    const lastReport = preview(details.last_report_summary ?? details.summary);
     const info = {
       event,
       mission_id: id,
       title: clean(details.title),
-      status: clean(details.status, 80),
-      last_report_summary: event === 'mission_finished'
-        ? reportPreview(typeof details.last_report_summary === 'string' ? details.last_report_summary : '', s => this.redactForSharing(s))
-        : clean(details.last_report_summary ?? details.summary, 500),
+      status: typeof details.status === 'string' && ['running','completed','failed','blocked','waiting_approval','aborted','idle'].includes(details.status)
+        ? details.status : clean(details.status, 80),
+      summary: preview(details.summary) || lastReport,
+      last_report_summary: lastReport,
       ...(details.report_title ? { report_title: clean(details.report_title) } : {}),
       ...(details.approval_id ? { approval_id: clean(details.approval_id, 140) } : {}),
       ...(details.approval_title ? { approval_title: clean(details.approval_title, 160) } : {}),
@@ -3362,6 +3390,7 @@ export class DotsBridgeServer {
     const created_at = new Date(now).toISOString();
     const eventId = 'evt_' + crypto.randomBytes(12).toString('hex');
     const signal = this.wakeAbort.signal;
+    let attempts = 0;
     const accepted = (r: DuetWakeResult) => {
       this.recentlyWoken.set(key, Date.now());
       this.lastDuetWakeAt = Date.now();
@@ -3379,10 +3408,12 @@ export class DotsBridgeServer {
       const isAnthropicRoutine = channel === 'webhook' && isAnthropicRoutineWebhook(url);
       const delays = this.wakeOptions.backoffMs ?? [1000, 3000];
       for (let i = 0; i < 3; i++) {
+        if (!enabled()) return {ok:false, skipped:'disabled', attempts};
         if (signal.aborted || !ownerOK() || !permitted())
           return { ok: false, skipped: signal.aborted ? 'shutdown' : 'revoked' };
-        if (Date.now() < this.rateLimitedUntil) return cooldown;
+        if (Date.now() < this.rateLimitedUntil) return {...cooldown, rateLimited:true, attempts};
         const req = spec();
+        attempts++;
         let result: DuetWakeResult, outcome: DuetWebhookOutcome;
         try {
           const res = await postWebhookJson(
@@ -3414,6 +3445,7 @@ export class DotsBridgeServer {
           result = { ok: false, isAnthropicRoutine, error: 'network or timeout' };
           outcome = 'network_error';
         }
+        Object.assign(result, { attempts, channel, targetOrigin: this.redactForSharing(sanitizeWebhookTarget(url)) });
         this.appendDuetWebhookLog({
           trigger: 'wake',
           channel,
@@ -3482,7 +3514,10 @@ export class DotsBridgeServer {
           },
           () => this.deliverable(sub,'duet')
         );
-        if (last.ok) success = last;
+        if (last.ok) {
+          success = last;
+          if (finishing) break;
+        }
       }
       if (success) return accepted(success);
       // The general Routine URL is not bound to this mission's originating credential.
@@ -3505,12 +3540,13 @@ export class DotsBridgeServer {
           isAnthropicRoutine: true,
           detail: 'No webhook credential configured',
         });
-        return { ok: false, skipped: 'missing webhook token', isAnthropicRoutine: true };
+        return { ok: false, skipped: 'missing webhook token', isAnthropicRoutine: true,
+          attempts, channel:'webhook', targetOrigin:this.redactForSharing(sanitizeWebhookTarget(url)) };
       }
       const res = await deliver(
         url,
         'webhook',
-        () => spec,
+        () => ({ ...spec, headers: { ...spec.headers, ...(!spec.isAnthropicRoutine && finishing ? { 'Idempotency-Key': eventId } : {}) } }),
         () =>
           this.settings.duetWebhookUrl?.trim() === url &&
           (this.settings.duetWebhookToken || '').trim() === token

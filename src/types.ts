@@ -105,6 +105,7 @@ export interface DotsBridgeSettings {
   systemPrompt?: string;
   duetSystemPrompt?: string;
   duetWebhookUrl?: string;
+  notifyOnMissionFinish?: boolean;
   duetWebhookToken?: string;
 }
 
@@ -295,7 +296,22 @@ export interface AgentRunLog {
   usage?: UsageMetrics;
 }
 
+export interface MissionWebhookDelivery {
+  /** Local transition identity; never includes report or directive text. */
+  id: string;
+  at: string;
+  event: string;
+  status: MissionStatus;
+  detail?: 'network_or_timeout' | 'http_response' | 'no_bound_subscription' | 'no_destination' | 'no_credential' | 'interrupted';
+  outcome: 'pending' | 'unknown' | 'delivered' | 'failed' | 'rate_limited' | 'missing_token' | 'not_configured' | 'cancelled';
+  channel?: 'webhook' | 'mcp_event';
+  targetOrigin?: string;
+  httpStatus?: number;
+  attempts: number;
+}
+
 export interface Mission {
+  webhookDeliveries?: MissionWebhookDelivery[];
   acceptanceCriteria?: string;
   maxReviewRounds?: number;
   /** Last normal sync push; lets the checked-out branch stay untouched across subsequent main updates. */

@@ -1,5 +1,6 @@
 import type { AgentId, Mission, PermissionPreset } from './types';
 import { redactSecrets } from './driveSync';
+import { noticeText } from './missionNotice';
 
 /**
  * Helpers for control of ACC from cloud agents (Claude Duet / OpenAI Dots) through the bridge.
@@ -279,15 +280,21 @@ export function summarizeMissions(missions: Mission[], includeArchived: boolean,
 
 export interface FeedEntry {
   at: string;
-  kind: 'directive' | 'message' | 'report' | 'approval' | 'run';
+  kind: 'directive' | 'message' | 'report' | 'approval' | 'run' | 'webhook_delivery';
   text: string;
 }
 
 export function buildFeedEntries(
   m: Mission,
-  opts: { since?: string; includeRunOutput?: boolean; maxChars?: number }
+  opts: { since?: string; includeRunOutput?: boolean; maxChars?: number; clean?: (s:string)=>string }
 ): { entries: FeedEntry[]; truncated: boolean } {
   const entries: FeedEntry[] = [];
+  for (const d of m.webhookDeliveries ?? []) {
+    const http = d.httpStatus === undefined ? '' : ' HTTP ' + d.httpStatus;
+    entries.push({at:d.at, kind:'webhook_delivery',
+      text:`[delivery ${d.event} / ${d.status}] ${d.outcome}${http}; attempts: ${d.attempts}` +
+        (d.channel ? '; ' + d.channel : '') + (d.targetOrigin ? '; ' + d.targetOrigin : '') + (d.detail ? '; ' + d.detail : '')});
+  }
   for (const d of m.directives) {
     entries.push({ at: d.createdAt, kind: 'directive', text: `[${d.source ?? 'user'} → ${d.targetAgent ?? d.chiefAgent}] ${d.text}` });
   }
@@ -322,7 +329,7 @@ export function buildFeedEntries(
   let list = entries
     .filter((e) => !opts.since || e.at > opts.since)
     .sort((a, b) => a.at.localeCompare(b.at))
-    .map((e) => ({ ...e, text: redactSecrets(e.text) }));
+    .map((e) => ({ ...e, text: noticeText(e.text, opts.clean ?? redactSecrets) }));
 
   const max = Math.max(1000, Math.min(opts.maxChars || 20_000, 200_000));
   let total = 0;
