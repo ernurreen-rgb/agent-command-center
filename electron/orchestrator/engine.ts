@@ -18,6 +18,7 @@ import type {
   Mission,
   MissionMode,
   MissionPipeline,
+  MissionWebhookDelivery,
   ModelOption,
   OrchestratorSnapshot,
   ProjectContext,
@@ -30,7 +31,7 @@ import type {
   WorktreeDiffInfo,
 } from './types';
 import { ACCEPT, REJECT, REQUEST_FIXES, reviewSettings, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
-import { missionNotice, publicApprovalDescription, shortPublic } from './missionNotice';
+import { FINISH_EVENTS, missionNotice, noticeText, publicMissionTitle, publicApprovalDescription, shortPublic } from './missionNotice';
 import { AgentLanes } from './agentLanes';
 import { availability, runSignals } from './agentAvailability';
 import { ACC_REPOSITORY, boundPr, isAccProject, readOpenAccPr, syncOpenBranch, verifiedMissionBranch } from './prAutoSync';
@@ -58,7 +59,7 @@ import {
 } from './cliDetect';
 import { LocalBridgeServer } from './bridgeServer';
 import { inspectMissionContext } from './contextInspector';
-import { DotsBridgeServer, projectNameFromPath, type CloudBridgeAgent, type ReadonlyHttpRequest } from './dotsBridge';
+import { DotsBridgeServer, type DuetWakeResult, projectNameFromPath, type CloudBridgeAgent, type ReadonlyHttpRequest } from './dotsBridge';
 import { runCliAgent, type RunAgentResult } from './runners';
 import {
   createMissionWorktree,
@@ -164,7 +165,7 @@ export class OrchestratorEngine {
         }
         agent=next;
       } catch (error) {
-        if (current()) {m.status='failed';this.store.upsertMission(m);this.notifyTerminal(m,(error as Error).message);this.emitSnapshot();}
+        if (current()) {m.status='failed';this.store.upsertMission(m);this.notifyTerminal(m,'Не удалось запустить задание.');this.emitSnapshot();}
         return;
       }
     }
@@ -202,7 +203,7 @@ export class OrchestratorEngine {
   >();
   // Only transient delivery receipts live here; acceptance itself is persisted.
   private readonly cancelledRuns = new WeakSet<AgentRunLog>();
-  private readonly terminalNotices = new WeakMap<Mission,string>();
+  private readonly terminalNotices = new WeakMap<Mission,string>(); // Legacy aborted notices.
   private readonly acceptanceNotices = new Map<string, () => void>();
   private reportSubmittedInTurn = new Set<string>();
   private readonly runLogger: RunLogger;
@@ -331,7 +332,7 @@ export class OrchestratorEngine {
         if (!mission) {
           mission = this.createMission({
             missionMode: 'chief',
-            title: `${brand}: ${taskTitle.slice(0, 40)}`,
+            title: `${brand}: ${shortPublic(taskTitle, 40, s => this.cleanPublicText(s))}`,
             chiefAgent: cloudChief,
           });
         }
@@ -355,7 +356,7 @@ export class OrchestratorEngine {
         let mission = this.store.getMissions().find((m) => !m.archived && !m.dotsWorkerOnly);
         if (!mission) {
           mission = this.createMission({
-            title: payload.title.slice(0, 50),
+            title: shortPublic(payload.title, 50, s => this.cleanPublicText(s)),
             chiefAgent: cloudAuthor,
           });
         }
@@ -376,8 +377,8 @@ export class OrchestratorEngine {
       () => this.emitSnapshot(), s => this.cleanPublicText(s), m => {
         const current=()=>!this.isShutdown && this.store.getSettings().remoteControl.paused === false &&
           this.store.getSettings().remoteControl.wakeDuetOnEvents && this.store.getMission(m.id)?.standalone?.phase===m.standalone?.phase;
-        if (current()) void this.dotsBridge.fireDuetWake('Open the mission feed for the result.',
-          {event:'mission_'+m.status, mission_id:m.id, status:m.status,remote_source:'duet'},
+        if (current()) this.dispatchMissionWake(m, 'Open the mission feed for the result.',
+          {event:'mission_'+m.status, mission_id:m.id, status:m.status,remote_source:'duet', title:'Dots mission', summary:'Open the mission feed for the result.'},
           {owner:m.standalone!.owner,current,transition:m.standalone!.taskId});
       });
     this.bridge = new LocalBridgeServer({
@@ -1201,11 +1202,12 @@ export class OrchestratorEngine {
           since: str(args.since) || undefined,
           includeRunOutput: Boolean(args.include_run_output),
           maxChars: Number(args.max_chars) || 20_000,
+          clean: value => this.dotsBridge.redactWakeText(this.cleanPublicText(value)),
         });
         return {
           ok: true,
           mission_id: mission.id,
-          title: redactSecrets(mission.title),
+          title: publicMissionTitle(mission, s => this.cleanPublicText(s)),
           status: mission.status,
           ...(mission.standalone ? {queue_state:mission.standalone.phase, reason:mission.standalone.reason} : {}),
           updated_at: mission.updatedAt,
@@ -2104,7 +2106,7 @@ export class OrchestratorEngine {
       this.store.upsertMission(owner);
       this.store.flushSync();
       this.closeAcceptanceNotice(approvalId);
-      if (source !== 'duet' || owner.remoteSource === 'duet') this.notifyTerminal(owner);
+      this.notifyTerminal(owner);
       this.emitSnapshot();
       if (owner.status === 'completed') void this.drainMissionQueue(owner.id);
       return { ok: true };
@@ -2690,7 +2692,7 @@ export class OrchestratorEngine {
         }
       );
     }
-    if (!anyRunning) this.notifyTerminal(freshMission, result.aborted ? undefined : replyBody);
+    if (!anyRunning) this.notifyTerminal(freshMission);
     void this.refreshQuotas(false);
     if (!result.aborted && !anyRunning) {
       void this.drainMissionQueue(missionId);
@@ -2934,8 +2936,8 @@ ${directiveBody}`;
   private notifyPipelineAcceptance(m: Mission, approval: ApprovalRequest): void {
     const settings = this.store.getSettings();
     const bridge = this.dotsBridge.getStatus();
-    const canWake = settings.dotsBridge.enabled && bridge.running && settings.remoteControl.wakeDuetOnEvents;
-    const subscribed = canWake && bridge.duetSubscriptions.some(s => s.eventName === 'app.message.created' && Date.parse(s.refreshBefore!) > Date.now());
+    const canWake = settings.remoteControl.wakeDuetOnEvents && settings.dotsBridge.notifyOnMissionFinish !== false;
+    const subscribed = canWake && settings.dotsBridge.enabled && bridge.running && bridge.duetSubscriptions.some(s => s.eventName === 'app.message.created' && Date.parse(s.refreshBefore!) > Date.now());
     // This is only a receipt for older clients. Delivery uses the same bounded path as other notices.
     let taskId: string | undefined;
     if (subscribed && isOpenAcceptance(m, approval)) {
@@ -3107,7 +3109,7 @@ ${directiveBody}`;
         createdAt: new Date().toISOString(),
         author: chief,
         title: result.ok
-          ? `Отчёт: ${clipVisible(this.cleanPublicText(directive.text), 64)}`
+          ? `Отчёт: ${shortPublic(directive.text, 64, s => this.cleanPublicText(s))}`
           : `Ошибка выполнения (${this.cliStatuses[chief].name})`,
         summary: result.ok
           ? result.outputText || 'Задача выполнена без текстового комментария.'
@@ -3127,7 +3129,7 @@ ${directiveBody}`;
 
     // A successful process can report a blocked mission. Only the chief's verdict
     // in this directive counts, not a worker card or a previous directive.
-    const blocked = freshMission.remoteSource === 'duet' && freshMission.reports.slice(reportStart)
+    const blocked = freshMission.reports.slice(reportStart)
       .reverse().find(r => r.author === chief)?.status === 'blocked';
     freshMission.status = result.aborted ? 'aborted' : !result.ok ? 'failed' : blocked ? 'blocked' : 'completed';
     freshMission.updatedAt = new Date().toISOString();
@@ -3518,8 +3520,7 @@ ${directiveBody}`;
     // Chief turn is still running so Duet wakes once mission.status is actually completed.
     const deferWakeUntilTurnEnds =
       mission.status === 'running' &&
-      report.status !== 'needs_approval' &&
-      (report.status !== 'blocked' || mission.remoteSource === 'duet');
+      report.status !== 'needs_approval';
     this.notifyIfEnabled(
       `Отчёт от ${this.cliStatuses[report.author]?.name || report.author}`,
       report.title,
@@ -3578,7 +3579,7 @@ ${directiveBody}`;
     this.emitSnapshot();
 
     this.notifyIfEnabled(
-      `Нужен аппрув: ${approval.title}`,
+      `Нужен аппрув: ${shortPublic(approval.title, 160, s => this.cleanPublicText(s))}`,
       publicApprovalDescription(mission, approval, (value) => this.cleanPublicText(value)),
       mission.id,
       {
@@ -3775,9 +3776,11 @@ ${directiveBody}`;
 
   private notifyTerminal(m: Mission, body = ''): void {
     if (!['completed', 'aborted', 'failed', 'blocked'].includes(m.status) || this.isShutdown) return;
-    const key = (m.pipeline?.directiveId ?? m.directives.at(-1)?.id ?? '') + ':' + m.status;
-    if (this.terminalNotices.get(m) === key) return;
-    this.terminalNotices.set(m, key);
+    const key = (m.directives.at(-1)?.id ?? m.pipeline?.directiveId ?? 'initial') + ':' + m.status;
+    if (m.status === 'aborted') {
+      if (this.terminalNotices.get(m) === key) return;
+      this.terminalNotices.set(m, key);
+    }
     this.scheduleDriveSync(true);
     const title = m.status === 'completed' ? 'Миссия завершена' :
       m.status === 'aborted' ? 'Миссия остановлена' : m.status === 'blocked' ? 'Миссия заблокирована' : 'Миссия завершилась ошибкой';
@@ -3805,17 +3808,17 @@ ${directiveBody}`;
     const mission = this.store.getMission(missionId);
     if (!mission) return;
     const event = opts?.event || 'report_submitted';
-    const clean = (value: string) => this.cleanPublicText(value);
+    const clean = (value: string) => this.dotsBridge.redactWakeText(this.cleanPublicText(value));
     const approval = event === 'approval_needed' && opts?.approvalId
       ? mission.approvals.find(a => a.id === opts.approvalId) : undefined;
     const description = approval ? publicApprovalDescription(mission, approval, clean) : '';
-    const fallback = shortPublic(body || description, 500, clean) ||
+    const fallback = noticeText(description || body, clean).trim() ||
       (event === 'approval_needed' ? 'Ожидается решение владельца.' :
         event === 'mission_aborted' ? 'Задание остановлено.' :
         event === 'mission_failed' ? 'Не удалось завершить задание.' :
         'Откройте карточку миссии в ACC.');
     const details = missionNotice(mission, event, fallback, clean);
-    void this.dotsBridge.fireDuetWake(
+    this.dispatchMissionWake(mission,
       shortPublic(title, 200, clean) || 'Обновление ACC',
       {
         ...details,
@@ -3828,6 +3831,48 @@ ${directiveBody}`;
         transition: opts?.transition || opts?.approvalId || mission.reports.at(-1)?.id,
       }
     );
+  }
+
+  /** Reserve one logical delivery durably before network I/O. A crash may leave its result unknown. */
+  private dispatchMissionWake(m: Mission, reason: string, details: Record<string, unknown> & {event:string},
+    options: NonNullable<Parameters<DotsBridgeServer['fireDuetWake']>[2]>): void {
+    const finishing = FINISH_EVENTS.has(details.event) && m.status !== 'aborted';
+    if (!finishing) { void this.dotsBridge.fireDuetWake(reason, details, options); return; }
+    const enabled = () => !this.isShutdown && this.store.getSettings().remoteControl.wakeDuetOnEvents &&
+      this.store.getSettings().dotsBridge.notifyOnMissionFinish !== false && this.store.getMission(m.id) === m &&
+      (options.current?.() ?? true);
+    if (!enabled()) return;
+    const identity = [options.transition ?? m.directives.at(-1)?.id ?? 'initial', m.status,
+      details.event === 'report_needs_approval' ? 'report' : 'transition'];
+    const entry: MissionWebhookDelivery = {
+      id: 'wake_' + crypto.createHash('sha256').update(JSON.stringify(identity)).digest('hex'),
+      event: details.event, status:m.status, at:new Date().toISOString(), outcome:'pending', attempts:0,
+    };
+    if (!this.store.reserveMissionWake(m, entry)) return;
+    const finish = (r: DuetWakeResult) => {
+      if (this.store.getMission(m.id) !== m) return; // never resurrect deleted missions
+      entry.at = new Date().toISOString();
+      entry.outcome = r.ok ? 'delivered' : r.rateLimited ? 'rate_limited' :
+        r.skipped === 'missing webhook token' ? 'missing_token' :
+        r.skipped === 'no webhook configured' ? 'not_configured' :
+        r.skipped === 'shutdown' ? 'unknown' :
+        r.skipped === 'disabled' || r.skipped === 'revoked' ? 'cancelled' : 'failed';
+      entry.detail = r.status !== undefined ? 'http_response' :
+        r.error === 'network or timeout' ? 'network_or_timeout' :
+        r.skipped === 'no owner-bound subscription' ? 'no_bound_subscription' :
+        entry.outcome === 'missing_token' ? 'no_credential' :
+        entry.outcome === 'not_configured' ? 'no_destination' :
+        entry.outcome === 'unknown' ? 'interrupted' : undefined;
+      entry.attempts = r.attempts ?? 0;
+      entry.channel = r.channel;
+      entry.httpStatus = r.status;
+      entry.targetOrigin = r.targetOrigin;
+      this.store.upsertMission(m);
+      this.store.flushSync();
+      if (!this.isShutdown) this.emitSnapshot();
+    };
+    void this.dotsBridge.fireDuetWake(reason, details, {...options, current:enabled})
+      .then(finish, () => finish({ok:false}));
   }
 
   private notifyIfEnabled(
