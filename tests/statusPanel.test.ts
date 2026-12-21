@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {createBoardReader,PUBLIC_REPO,PRIVATE_BOARD_REPO} from '../electron/orchestrator/prBoard';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import { DotsBridgeServer } from '../electron/orchestrator/dotsBridge';
 import { acceptanceBody } from '../electron/orchestrator/pipeline';
@@ -35,6 +36,9 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
       onSnapshotChanged() {},
     });
     b = (e as any).dotsBridge;
+    // Default public board is present; no test uses the host gh binary or reads actual PRs.
+    (e as any).readBoard=createBoardReader(async()=>({data:{repository:{nameWithOwner:PUBLIC_REPO,isPrivate:false,
+      pullRequests:{nodes:[],pageInfo:{hasNextPage:false,endCursor:null}}}}}));
     const archived = e.createMission({ title: 'archived-fixture' });
     e.updateMission(archived.id, { archived: true });
     const m = e.createMission({
@@ -113,6 +117,55 @@ describe('phone panel: real loopback HTTP and engine snapshot, no tunnel', () =>
       expect(body).not.toContain(x);
     if (route === '/api/status') expect(JSON.parse(body)).toEqual({ error: 'unauthorized' });
     else expect(body).toMatch(/<input type="password" name="token"/);
+  });
+  it('desktop grant names one phone session, not a shared credential; SSR, JSON, expiry and remote errors do not disclose another board',async()=>{
+    const privateRepo=PRIVATE_BOARD_REPO,privateHead='a'.repeat(40),publicHead='b'.repeat(40),rawMarker='FAKE-TOKEN-HIDDEN';
+    const read=vi.fn(async(a:string[])=>{
+      const repo=a.includes('name=agent-command-center')?PUBLIC_REPO:privateRepo,head=repo===PUBLIC_REPO?publicHead:privateHead;
+      return {data:{repository:{nameWithOwner:repo,isPrivate:repo!==PUBLIC_REPO,pullRequests:{nodes:[{number:9,headRefOid:head,baseRefName:'main',
+        headRefName:'feature',headRepository:{nameWithOwner:repo},title:rawMarker,commits:{nodes:[{commit:{oid:head,statusCheckRollup:{state:'SUCCESS'}}}]}}],
+        pageInfo:{hasNextPage:false,endCursor:null}}}}};
+    });
+    (e as any).readBoard=createBoardReader(read);
+    const one=(await login(key)).headers.get('set-cookie')!.split(';')[0],two=(await login(key)).headers.get('set-cookie')!.split(';')[0];
+    const first=(await (await get('/api/status',{Cookie:one})).json()).board;
+    expect(first.viewer).toMatch(/^[A-F0-9]{16}$/);expect(first.rows.map((r:any)=>r.repo)).toEqual([PUBLIC_REPO]);
+    e.updateSettings({prBoard:{enabled:true,ownerSession:first.viewer}});
+    const yes=await (await get('/status',{Cookie:one})).text();expect(yes).toContain(privateHead);expect(yes).toContain('https://github.com/'+privateRepo+'/pull/9');
+    expect(yes).not.toContain(rawMarker);expect(yes).not.toContain(key);expect(yes).not.toContain(one.split('=')[1]);
+    expect((await (await get('/api/status',{Cookie:one})).json()).board.rows.map((r:any)=>r.repo)).toEqual([PUBLIC_REPO,privateRepo]);
+    expect(read.mock.calls.flatMap(([args])=>args).filter(a=>a.startsWith('name='))).toEqual(['name=agent-command-center','name='+privateRepo.split('/')[1]]);
+    for(const headers of [{Cookie:two},{Authorization:'Bearer '+key},{'X-API-Key':first.viewer}]){
+      const no=await (await get('/api/status',headers as Record<string,string>)).text();
+      expect(no).not.toContain(privateHead);expect(no).not.toContain(privateRepo);expect(no).not.toContain(rawMarker);
+      const noHtml=await (await get('/status',headers as Record<string,string>)).text();expect(noHtml).not.toContain(privateHead);expect(noHtml).not.toContain(privateRepo);
+    }
+    e.updateSettings({prBoard:{enabled:true}});const revoked=await (await get('/status',{Cookie:one})).text();
+    expect(revoked).not.toContain(privateHead);expect(revoked).not.toContain(privateRepo);
+    const deniedJson=await (await get('/api/status',{Cookie:one})).text();expect(deniedJson).not.toContain(privateHead);expect(deniedJson).not.toContain(privateRepo);
+    b.generateDuetApiKey();expect((await get('/api/status',{Cookie:one})).status).toBe(401);
+  });
+  it('forwards no private lookup or failure details to strangers, even while an owner is bound',async()=>{
+    const read=vi.fn(async(a:string[])=>{
+      if(a.includes('name=agent-command-center'))return {data:{repository:{nameWithOwner:PUBLIC_REPO,isPrivate:false,
+        pullRequests:{nodes:[],pageInfo:{hasNextPage:false,endCursor:null}}}}};
+      throw Error('fixture gh private stderr with a secret marker');
+    });
+    (e as any).readBoard=createBoardReader(read);
+    const good=(await login(key)).headers.get('set-cookie')!.split(';')[0];
+    const stranger=(await login(key)).headers.get('set-cookie')!.split(';')[0];
+    const label=(await (await get('/api/status',{Cookie:good})).json()).board.viewer;
+    e.updateSettings({prBoard:{enabled:true,ownerSession:label}});
+    for(const route of ['/status','/api/status']){
+      const noAuth=await get(route),guest=await get(route,{Cookie:stranger});
+      expect(noAuth.status).toBe(401);
+      for(const res of [noAuth,guest])expect(await res.text()).not.toContain(PRIVATE_BOARD_REPO);
+    }
+    expect(read).toHaveBeenCalledTimes(1);
+    const result=await (await get('/api/status',{Cookie:good})).text();
+    expect(JSON.parse(result).board.unavailable).toEqual([PRIVATE_BOARD_REPO]);
+    expect(result).not.toContain('secret marker');
+    expect(read).toHaveBeenCalledTimes(2);
   });
   it('rejects query credentials even with a valid header, and rejects expired access or a refresh token', async () => {
     for (const route of ['/status', '/api/status'])

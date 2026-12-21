@@ -315,6 +315,8 @@ function registerIpcHandlers(): void {
         title?: string;
         projectPath?: string;
         chiefAgent?: AgentId;
+        acceptanceCriteria?: string;
+        maxReviewRounds?: number;
         missionMode?: MissionMode;
         workspaceMode?: WorkspaceMode;
       }
@@ -346,6 +348,8 @@ function registerIpcHandlers(): void {
         missionId?: string;
         text: string;
         chiefAgent?: AgentId;
+        acceptanceCriteria?: string;
+        maxReviewRounds?: number;
         missionMode?: MissionMode;
         workspaceMode?: WorkspaceMode;
         projectPath?: string;

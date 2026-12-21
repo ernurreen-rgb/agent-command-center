@@ -222,6 +222,7 @@ export default function App() {
   const [feedFilter, setFeedFilter] = useState<FeedFilter>('all');
   const [agentScopeMode, setAgentScopeMode] = useState<AgentScopeMode>('involved');
   const [composerTarget, setComposerTarget] = useState<ComposerTarget>('chief');
+  const [reviewDrafts, setReviewDrafts] = useState<Record<string, { acceptanceCriteria: string; maxReviewRounds: number }>>({});
   const [directiveText, setDirectiveText] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<AttachmentItem[]>([]);
   const [lightboxAttachment, setLightboxAttachment] = useState<AttachmentItem | null>(null);
@@ -562,6 +563,12 @@ export default function App() {
   const activeChief: AgentId = settings.chiefAgent;
   const missionMode = activeMission?.missionMode ?? settings.missionMode;
   const isPipeline = missionMode === 'pipeline';
+  const reviewDraftKey = activeMission?.id ?? 'new';
+  const reviewDraft = reviewDrafts[reviewDraftKey] ?? {
+    acceptanceCriteria: activeMission?.acceptanceCriteria ?? '', maxReviewRounds: activeMission?.maxReviewRounds ?? 3,
+  };
+  const setReviewDraft = (patch: Partial<typeof reviewDraft>) =>
+    setReviewDrafts(prev => ({ ...prev, [reviewDraftKey]: { ...reviewDraft, ...patch } }));
   const pipelineRoles = activeMission?.pipeline ?? settings.pipeline;
   const activeMode: WorkspaceMode =
     activeMission && activeMission.directives.length > 0
@@ -752,6 +759,7 @@ export default function App() {
           text,
           chiefAgent: settings.chiefAgent,
           missionMode,
+          ...(isPipeline && !activeMission?.directives.length ? reviewDraft : {}),
           workspaceMode: activeMode,
           projectPath: activeMission?.projectPath || settings.projectPath,
           attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
@@ -764,6 +772,7 @@ export default function App() {
         setPendingAttachments(attachmentsToSend);
       }
     } else if (res.missionId) {
+      if (isPipeline) setReviewDrafts(prev => { const next = {...prev}; delete next[reviewDraftKey]; return next; });
       setSelectedMissionId(res.missionId);
     }
   };
@@ -1025,6 +1034,20 @@ export default function App() {
               )}
             </div>
 
+            {isPipeline && !activeMission?.directives.length && !isMissionRunning && (
+              <details className="px-4 py-1 text-xs">
+                <summary className="cursor-pointer">Условия приёмки и число раундов ревью</summary>
+                <label className="block py-1">Критерии приёмки
+                  <textarea className="block w-full rounded border p-2" value={reviewDraft.acceptanceCriteria}
+                    maxLength={8000} onChange={e => setReviewDraft({acceptanceCriteria:e.target.value})} />
+                </label>
+                <label>Максимум раундов (включая первое ревью)
+                  <input type="number" className="mx-2 w-16 rounded border px-1" min={1} max={100}
+                    value={reviewDraft.maxReviewRounds} onChange={e => setReviewDraft({maxReviewRounds:Math.min(100,
+                      Math.max(1, Math.trunc(e.target.valueAsNumber) || 1))})} />
+                </label>
+              </details>
+            )}
             <DirectiveComposer
               value={directiveText}
               onChange={setDirectiveText}

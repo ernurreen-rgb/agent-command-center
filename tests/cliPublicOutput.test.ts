@@ -153,3 +153,10 @@ it('carries a structured provider failure even when the wrapper exits normally',
   });
   expect(lines).toContain('[error] Ошибка: Не удалось прочитать конфигурацию. X-API-Key: [REDACTED]');
 });
+
+it('only a provider failure envelope sets the quota retry marker, not worker messages or plain stderr',async()=>{
+  const structured=await cli('codex',[JSON.stringify({type:'turn.failed',error:{code:'usage_limit_reached'}})]);
+  expect(structured.result).toMatchObject({ok:false,failureKind:'usage_limit'});
+  const text=await cli('codex',[JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'usage limit reached'}})],'Error: usage limit reached',1);
+  expect(text.result.ok).toBe(false);expect(text.result.failureKind).toBeUndefined();
+});

@@ -14,6 +14,7 @@ import {
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PanelSessions, credentialBinding, type Binding } from './panelSessions';
 import { statusPage, loginPage, type PanelData } from './statusPanel';
+import type {Viewer} from './prBoard';
 import { prStatusTool } from './prStatus';
 import { reportPreview, STATE_EVENTS, shortPublic } from './missionNotice';
 import crypto from 'node:crypto';
@@ -147,7 +148,8 @@ export interface DotsBridgeCallbacks {
   onWorkerTool?: (worker: string, name: string, args: Record<string, unknown>) => unknown;
   workerUsed?: (worker: string) => boolean;
   standaloneBusy?: () => boolean;
-  onGetStatusPanel?: () => PanelData | Promise<PanelData>;
+  onGetStatusPanel?: (viewer?:Viewer) => PanelData | Promise<PanelData>;
+  onPanelBoardAllowed?: (repo:string,viewer?:Viewer)=>boolean;
   onWakeAttempt?: (safeLine: string) => void;
   onStatusChanged: () => void;
   onGetTeamStatus: () => Promise<unknown>;
@@ -2204,7 +2206,19 @@ export class DotsBridgeServer {
       return;
     }
     // Authenticate first; unauthorized requests must not even obtain the snapshot.
-    const data = await this.callbacks.onGetStatusPanel();
+    const who=()=>this.panelSessions.viewer(req.headers.cookie,origin,secure,this.activePanelBinding);
+    const initial=who();
+    // Private rows are bound to this precise cookie session, not just to its reusable bridge key.
+    const same=()=>{const s=who();return !!initial && s?.tag===initial.tag &&
+      (!binding || (binding.kind===s.binding.kind && binding.fingerprint===s.binding.fingerprint));};
+    const viewer:Viewer|undefined=initial && same()?{tag:initial.tag,current:same}:
+      binding?{current:()=>this.activePanelBinding(binding)}:undefined;
+    const data = await this.callbacks.onGetStatusPanel(viewer);
+    if(data.board){
+      const allow=(r:string)=>this.callbacks.onPanelBoardAllowed?.(r,viewer)===true;
+      data.board.rows=data.board.rows.filter(row=>allow(row.repo));data.board.unavailable=data.board.unavailable.filter(allow);
+      if(!viewer?.current())delete data.board;
+    }
     // Credentials can be revoked while an asynchronous snapshot is being prepared.
     if (
       required &&

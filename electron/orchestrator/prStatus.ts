@@ -12,7 +12,7 @@ type Reader = (argv: string[]) => Promise<unknown>;
 
 // gh uses the desktop's existing github.com session. Neither the MCP caller nor ACC
 // needs to obtain a token. No login, scope upgrades, user-provided queries, or shell.
-const readWithGh: Reader = async (argv) => {
+export const readWithGh: Reader = async (argv) => {
   const { stdout } = await exec('gh', ['api', '--hostname', 'github.com', ...argv], {
     shell: false, windowsHide: true, timeout: 10_000, maxBuffer: 512 * 1024,
     env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_DEBUG: '', GH_NO_UPDATE_NOTIFIER: '1' },
