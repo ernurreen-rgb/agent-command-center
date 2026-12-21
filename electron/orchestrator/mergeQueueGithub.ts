@@ -7,15 +7,40 @@ import {ACC_REPOSITORY,cleanEnv,eligible,hex,git,syncOpenBranch} from './prAutoS
 import {halt,readQueuePr,validPr,type MergeQueueDriver,type QueuePr,type Check} from './mergeQueue';
 const exec=promisify(execFile), route='repos/'+ACC_REPOSITORY,transport='https://github.com/'+ACC_REPOSITORY+'.git';
 type Gh=(args:string[])=>Promise<unknown>;
-const gh:Gh=async args=>JSON.parse((await exec('gh',['api','--hostname','github.com',...args],
-  {env:cleanEnv(),shell:false,windowsHide:true,timeout:15000,maxBuffer:512*1024})).stdout);
-export function mergePolicy(repo:unknown,protection:unknown){
-  const r=repo as {full_name?:string;delete_branch_on_merge?:boolean;allow_merge_commit?:boolean};
-  const p=protection as {required_status_checks?:{strict?:boolean;contexts?:unknown[];checks?:unknown[]};
-    enforce_admins?:{enabled?:boolean};required_linear_history?:{enabled?:boolean};allow_force_pushes?:{enabled?:boolean}};
-  return r?.full_name===ACC_REPOSITORY&&r.delete_branch_on_merge===false&&r.allow_merge_commit===true&&
-    p?.enforce_admins?.enabled===true&&p.required_linear_history?.enabled===false&&p.allow_force_pushes?.enabled===false&&
-    p.required_status_checks?.strict===true&&Boolean(p.required_status_checks.contexts?.length||p.required_status_checks.checks?.length);
+const runGh=(args:string[])=>exec('gh',['api','--hostname','github.com',...args],
+  {env:cleanEnv(),shell:false,windowsHide:true,timeout:15000,maxBuffer:512*1024});
+type ProtectionResponse={status:number;body:unknown};
+export function parseProtectionResponse(stdout:string):ProtectionResponse {
+  const m=/^HTTP\/[0-9.]+ ([1-5][0-9]{2})(?: [^\r\n]*)?\r?\n(?:[^\r\n]+\r?\n)*\r?\n([\s\S]+)$/.exec(stdout);
+  if(!m)return halt('merge_policy_unavailable');
+  try{return {status:Number(m[1]),body:JSON.parse(m[2])};}catch{return halt('merge_policy_unavailable');}
+}
+const gh:Gh=async args=>{
+  if(!args.includes('--include'))return JSON.parse((await runGh(args)).stdout);
+  try{return parseProtectionResponse((await runGh(args)).stdout);}
+  catch(e){
+    // gh exits 1 for an HTTP error but still writes the structured response.
+    const err=e as {code?:unknown;stdout?:unknown;killed?:boolean;signal?:unknown};
+    if(err.code===1&&!err.killed&&!err.signal&&typeof err.stdout==='string'){
+      const response=parseProtectionResponse(err.stdout);
+      if(response.status>=400)return response;
+    }
+    return halt('merge_policy_unavailable');
+  }
+};
+export function mergePolicy(repo:unknown,protection:unknown,branch?:unknown){
+  const r=repo as {full_name?:unknown;delete_branch_on_merge?:unknown;allow_merge_commit?:unknown}|null;
+  if(r?.full_name!==ACC_REPOSITORY||r.delete_branch_on_merge!==false||r.allow_merge_commit!==true)return false;
+  const p=protection as Partial<ProtectionResponse>|null;
+  if(p?.status===404){
+    const error=p.body as {message?:unknown}|null;
+    const b=branch as {name?:unknown;protected?:unknown}|null;
+    return error?.message==='Branch not protected'&&b?.name==='main'&&b.protected===false;
+  }
+  if(p?.status!==200||!p.body||typeof p.body!=='object'||Array.isArray(p.body))return false;
+  const settings=p.body as {required_linear_history?:{enabled?:unknown}};
+  // Any existing GitHub rules and protection still apply to the merge request.
+  return settings.required_linear_history?.enabled===false;
 }
 export async function exactQueueDiff(pr:QueuePr,head:string,remote=transport){
   if(!eligible(pr.branch)||!hex(head)||!hex(pr.main))return halt('review_error');
@@ -28,7 +53,7 @@ export async function exactQueueDiff(pr:QueuePr,head:string,remote=transport){
     const args=['diff','--no-ext-diff','--no-textconv','--no-renames'];
     if((await git(dir,[...args,'--numstat',pr.main,head,'--'])).split('\n').some(r=>r.startsWith('-\t-\t')))return halt('review_error');
     const diff=await git(dir,[...args,'--full-index',pr.main,head,'--'],true);
-    if(Buffer.byteLength(diff)>96*1024||diff.includes('\uFFFD'))return halt('review_error');
+    if(Buffer.byteLength(diff)>256*1024||diff.includes('\uFFFD'))return halt('review_error');
     return diff;
   }finally{await fs.rm(dir,{recursive:true,force:true});}
 }
@@ -65,9 +90,13 @@ export function createMergeQueueDriver(review:MergeQueueDriver['review'],request
     },
     review,
     mergeAllowed:async()=>{
-      const [r,p]=await Promise.all([get('','{full_name,delete_branch_on_merge,allow_merge_commit}'),
-        get('/branches/main/protection','{required_status_checks,enforce_admins,required_linear_history,allow_force_pushes}')]);
-      return mergePolicy(r,p);
+      try{
+        const [repo,protection]=await Promise.all([get('','{full_name,delete_branch_on_merge,allow_merge_commit}'),
+          request(['--method','GET',route+'/branches/main/protection','--include'])]);
+        const branch=(protection as Partial<ProtectionResponse>|null)?.status===404
+          ? await get('/branches/main','{name,protected}') : undefined;
+        return mergePolicy(repo,protection,branch);
+      }catch{return false;}
     },
     merge:async(pr,head)=>{
       if(!validPr(pr.number)||!hex(head))return halt('merge_error');

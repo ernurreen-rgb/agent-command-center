@@ -4,10 +4,13 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {getDefaultSettings,StateStore} from '../electron/orchestrator/store';
-import {halt,MergeQueue,readQueuePr,type MergeQueueDriver} from '../electron/orchestrator/mergeQueue';
+import {halt,MergeQueue,parseExactReview,readQueuePr,type MergeQueueDriver} from '../electron/orchestrator/mergeQueue';
 import {ACC_REPOSITORY,syncOpenBranch} from '../electron/orchestrator/prAutoSync';
-import {createMergeQueueDriver,exactQueueDiff,mergePolicy} from '../electron/orchestrator/mergeQueueGithub';
+import {createMergeQueueDriver,exactQueueDiff,mergePolicy,parseProtectionResponse} from '../electron/orchestrator/mergeQueueGithub';
 import {trustedQueueFrame} from '../electron/orchestrator/mergeQueueDesktop';
+import {OrchestratorEngine} from '../electron/orchestrator/engine';
+import * as runners from '../electron/orchestrator/runners';
+import * as queueGithub from '../electron/orchestrator/mergeQueueGithub';
 const sha=(c:string)=>c.repeat(40), verdict=(head:string,verdict='approved',openFindings=0)=>'ACC_REVIEW: '+JSON.stringify({verdict,head,openFindings});
 
 it('requires desktop main frame identity and exact trusted renderer URL',()=>{
@@ -45,6 +48,21 @@ describe('merge queue stops and durable approvals',()=>{
   });
   afterEach(()=>fs.rmSync(dir,{recursive:true,force:true}));
   async function done(){await vi.waitFor(()=>expect(q.list().running).toBe(false),{timeout:5000,interval:10});}
+  it('accepts a unique final verdict without storing reviewer prose',async()=>{
+    vi.mocked(io.review).mockResolvedValue('Review explanation\nDO NOT LOG SYNTHETIC CREDENTIAL\n\n  '+verdict(state.head)+'\r\n');
+    expect(q.start().ok).toBe(true);await done();
+    const json=JSON.stringify([q.list(),report.mock.calls,new StateStore(dir).getMergeQueueItems()]);
+    expect(json).not.toContain('DO NOT LOG');expect(json).not.toContain('Review explanation');
+    expect(q.list().items[0]).toMatchObject({stage:'awaiting_merge_approval',review:{head:state.head,verdict:'approved',openFindings:0}});
+  });
+  it('rejects duplicate marker lines, trailing prose, duplicate keys and extra fields',()=>{
+    const head=state.head,ok=verdict(head);
+    expect(parseExactReview('One note\n\n'+ok+'\n',head)).toMatchObject({head,verdict:'approved',openFindings:0});
+    for(const output of [ok+'\n'+ok,ok+'\n'+verdict(head,'changes_requested',3),'  ACC_REVIEW: invalid\n'+ok,
+      ok+'\nAnother ending',ok.replace('"openFindings":0','"openFindings":1,"openFindings":0'),
+      ok.replace('"openFindings":0','"openFindings":0,"private":"excluded"')])
+      expect(parseExactReview(output,head)).toBeUndefined();
+  });
   it('stops at default gate after the exact reviewer; exact desktop approval starts only that PR',async()=>{
     expect(getDefaultSettings().mergeQueue?.allowMergeToMain).toBe(false);
     expect(q.start().ok).toBe(true);await done();
@@ -193,7 +211,51 @@ describe('isolated bare Git queue and GitHub adapter',()=>{
     request.mockResolvedValue({total_count:301,check_runs:[]});
     await expect(driver.checks(head)).rejects.toThrow('ci_unavailable');
   });
-  it('rejects forks, protected names, closed, draft and wrong-base PRs and unknown branch deletion policy',()=>{
+  it.each([
+    [404,'Branch not protected',false,true],
+    [404,'Branch not protected',true,false],
+    [404,'Not Found',false,false],
+    [403,'Branch not protected',false,false],
+    [500,'Branch not protected',false,false],
+  ] as const)('validates protection status=%s message=%s protected=%s',async(status,message,protectedFlag,ok)=>{
+    const response=parseProtectionResponse('HTTP/2.0 '+status+' fixture\r\nContent-Type: application/json\r\n\r\n'+JSON.stringify({message}));
+    const driver=createMergeQueueDriver(async()=>'', async args=>{
+      if(args[2].endsWith('/protection')){expect(args).toContain('--include');return response;}
+      if(args[2].endsWith('/branches/main'))return {name:'main',protected:protectedFlag};
+      return {full_name:ACC_REPOSITORY,allow_merge_commit:true,delete_branch_on_merge:false};
+    });
+    expect(await driver.mergeAllowed()).toBe(ok);
+  });
+  it('rejects malformed response bodies, ambiguous errors and failed CLI reads',async()=>{
+    expect(()=>parseProtectionResponse('gh: Branch not protected (HTTP 404)')).toThrow('merge_policy_unavailable');
+    expect(()=>parseProtectionResponse('HTTP/1.1 404 Not Found\n\nnot JSON')).toThrow('merge_policy_unavailable');
+    const driver=createMergeQueueDriver(async()=>'',async()=>{throw Error('fixture request failure');});
+    expect(await driver.mergeAllowed()).toBe(false);
+  });
+  it('uses only redacted data in the real engine reviewer path',async()=>{
+    const key='sk-proj-'+'A'.repeat(31), privateBlock='fixture-synthetic-key-lines';
+    const rawDiff='diff --git a/test b/test\n+++ b/test\n+  '+key+
+      '\n+-----BEGIN OPENSSH PRIVATE KEY-----\n+'+privateBlock+'\n+-----END OPENSSH PRIVATE KEY-----';
+    const head=sha('a'),main=sha('b');
+    const diff=vi.spyOn(queueGithub,'exactQueueDiff').mockResolvedValue(rawDiff);
+    const cli=vi.spyOn(runners,'runCliAgent').mockImplementation(async opts=>{
+      expect(opts).toMatchObject({agent:'codex',isChief:false,permissionPreset:'safe',queueReview:true,bridgeToken:''});
+      expect(opts.prompt).toContain('redacted, JSON-encoded unified diff');expect(opts.prompt).toContain('[REDACTED');expect(opts.prompt).toContain(head);
+      expect(opts.prompt).not.toContain(key);expect(opts.prompt).not.toContain(privateBlock);
+      return {ok:true,aborted:false,exitCode:0,usage:{},outputText:'do not record this prose\n'+verdict(head)};
+    });
+    const engine=new OrchestratorEngine(dir,dir,{onSnapshotChanged(){},onNotify(){},onStreamEvent(){}});
+    try{
+      engine.getSnapshot().cliStatuses.codex.installed=true;
+      const pr={head,main,number:31,branch:'feat/test'};
+      const output=await (engine as any).reviewQueuedPr(pr,head,'codex',new AbortController().signal);
+      expect(diff).toHaveBeenCalledExactlyOnceWith(pr,head);expect(cli).toHaveBeenCalledTimes(1);
+      expect(parseExactReview(output,head)).toMatchObject({head,verdict:'approved'});
+      expect(JSON.stringify(engine.getSnapshot().mergeQueue)).not.toContain('do not record');
+      expect(JSON.stringify(engine.getSnapshot().mergeQueue)).not.toContain(key);
+    }finally{await engine.shutdown();vi.restoreAllMocks();}
+  });
+  it('rejects forks, protected names, closed, draft and wrong-base PRs and invalid merge policy',()=>{
     const ref={ref:'feat/test',sha:sha('a'),repo:{full_name:ACC_REPOSITORY}};
     const pr={number:1,state:'open',merged:false,draft:false,head:ref,base:{...ref,ref:'main'}};
     expect(readQueuePr(1,pr,sha('b')).head).toBe(ref.sha);
@@ -201,11 +263,17 @@ describe('isolated bare Git queue and GitHub adapter',()=>{
       {head:{...ref,repo:{full_name:'fork/repo'}}},{base:{...pr.base,ref:'other'}}])
       expect(()=>readQueuePr(1,{...pr,...patch},sha('b'))).toThrow('pr_ineligible');
     const r={full_name:ACC_REPOSITORY,delete_branch_on_merge:false,allow_merge_commit:true};
-    const p={enforce_admins:{enabled:true},required_linear_history:{enabled:false},allow_force_pushes:{enabled:false},
-      required_status_checks:{strict:true,contexts:['verify']}};
+    const p={status:200,body:{required_linear_history:{enabled:false}}};
+    const unprotected={status:404,body:{message:'Branch not protected'}};
     expect(mergePolicy(r,p)).toBe(true);
+    expect(mergePolicy(r,unprotected,{name:'main',protected:false})).toBe(true);
+    expect(mergePolicy(r,{status:200,body:{required_linear_history:{enabled:true}}})).toBe(false);
+    expect(mergePolicy(r,{status:200,body:{required_linear_history:{enabled:'false'}}})).toBe(false);
+    expect(mergePolicy(r,{status:200,body:{}})).toBe(false);
+    expect(mergePolicy(r,unprotected,{name:'other',protected:false})).toBe(false);
+    expect(mergePolicy(r,unprotected)).toBe(false);
     expect(mergePolicy({...r,delete_branch_on_merge:undefined},p)).toBe(false);
     expect(mergePolicy({...r,delete_branch_on_merge:true},p)).toBe(false);
-    expect(mergePolicy(r,{...p,enforce_admins:undefined})).toBe(false);
+    expect(mergePolicy({...r,allow_merge_commit:false},p)).toBe(false);
   });
 });

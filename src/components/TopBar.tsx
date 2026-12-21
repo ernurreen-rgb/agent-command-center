@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Globe, PanelRight, Pin } from 'lucide-react';
-import { AGENT_META, type AgentId } from '../types';
+import { Globe, ListOrdered, PanelRight, Pin } from 'lucide-react';
+import { AGENT_META, type AgentId, type MergeQueueView } from '../types';
 
 export type FeedFilter = 'all' | AgentId;
 export type AgentScopeMode = 'involved' | 'sent_only';
@@ -18,6 +18,8 @@ interface TopBarProps {
   agentScopeMode: AgentScopeMode;
   previewOpen: boolean;
   teamDrawerOpen: boolean;
+  mergeQueue: MergeQueueView;
+  onOpenMergeQueue: () => void;
   onRenameMission?: (title: string) => void;
   onSelectFeedFilter: (filter: FeedFilter) => void;
   onSelectAgentScopeMode: (mode: AgentScopeMode) => void;
@@ -40,6 +42,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   agentScopeMode,
   previewOpen,
   teamDrawerOpen,
+  mergeQueue,
+  onOpenMergeQueue,
   onRenameMission,
   onSelectFeedFilter,
   onSelectAgentScopeMode,
@@ -78,6 +82,8 @@ export const TopBar: React.FC<TopBarProps> = ({
     setEditingMissionId(undefined);
   };
 
+  const pendingPRs=mergeQueue.items.filter(i=>i.stage!=='merged').length;
+  const queueState=mergeQueue.running?'В работе':pendingPRs?'Остановлена':'Пуста';
   return (
     <header className="h-11 shrink-0 px-4 flex items-center justify-between gap-4 border-b border-[#EAEAE6] dark:border-[#2E2D2A] bg-white dark:bg-[#1F1E1D] select-none">
       {/* Left: Quiet mission title (double-click to rename) */}
@@ -173,8 +179,16 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       )}
 
-      {/* Right: Live Preview toggle + Inspector toggle */}
+      {/* Right: Merge Queue, Live Preview, and Inspector */}
       <div className="flex items-center gap-1 shrink-0">
+        <button type="button" onClick={onOpenMergeQueue} aria-haspopup="dialog"
+          aria-label={'Очередь PR: '+pendingPRs+'. '+queueState} title={queueState}
+          className="inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-[12px] text-[#7A7974] hover:bg-[#F5F4F0] dark:hover:bg-[#2A2926]">
+          <ListOrdered className="h-3.5 w-3.5" aria-hidden="true"/>
+          <span className="hidden xl:inline">Очередь PR</span>
+          <span className="rounded bg-[#F2F1ED] px-1.5 dark:bg-[#2E2D2A]">{pendingPRs}</span>
+          {mergeQueue.running&&<span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#3D8B68]"/>}
+        </button>
         <button
           onClick={onTogglePreview}
           title="Открыть / скрыть встроенный Live Preview"

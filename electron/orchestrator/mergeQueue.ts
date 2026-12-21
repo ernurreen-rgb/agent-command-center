@@ -39,8 +39,14 @@ export function readQueuePr(n:number,raw:unknown,main:unknown):QueuePr {
 }
 export function parseExactReview(output:string,head:string):MergeQueueItem['review'] {
   if(output.length>32768)return;
-  const m=/^ACC_REVIEW: (\{[^\r\n]+\})$/.exec(output.trim());
+  const lines=output.split(/\r\n?|\n/).map(s=>s.trim()).filter(Boolean);
+  if(lines.filter(s=>s.startsWith('ACC_REVIEW:')).length!==1)return;
+  const m=/^ACC_REVIEW:\s+(\{[^\r\n]+\})$/.exec(lines.at(-1)??'');
   if(!m)return;
+  // Require three flat fields so JSON.parse cannot silently collapse duplicate keys.
+  const field=/"(?:verdict|head|openFindings)"\s*:\s*(?:"(?:approved|changes_requested|inconclusive|[a-f0-9]{40})"|(?:0|[1-9]\d*))/;
+  const object=new RegExp('^\\{\\s*'+[field.source,field.source,field.source].join('\\s*,\\s*')+'\\s*\\}$');
+  if(!object.test(m[1]))return;
   try{
     const r=JSON.parse(m[1]) as Record<string,unknown>;
     if(Object.keys(r).length!==3||r.head!==head||!Number.isSafeInteger(r.openFindings)||Number(r.openFindings)<0||
@@ -189,8 +195,8 @@ export class MergeQueue {
     await same(head);if(!gate())halt('merge_gate_off');
     if(this.store.getSettings().pipeline.reviewerAgent!==reviewer)halt('review_inconclusive');
 
-    // gh merge protects head, not base. Strict main protection is a prerequisite and parent IDs
-    // are checked afterwards; no attempt is made to undo a server-side write.
+    // GitHub protects HEAD, not base. Keep provider protection as-is.
+    // The final base read can race; verify parents afterwards without trying to undo a server-side write.
     this.patch(id,{stage:'merging'});
     guard();if(!gate())halt('merge_gate_off');
     run.writing=true;

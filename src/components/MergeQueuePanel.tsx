@@ -1,6 +1,8 @@
 import React,{useState} from 'react';
 import type {CommandCenterApi,MergeQueueView} from '../types';
+import {useModalEscape} from '../hooks/useModalEscape';
 export function MergeQueuePanel({model,action,close}:{model:MergeQueueView;action:CommandCenterApi['mergeQueueAction'];close:()=>void}){
+  useModalEscape(close);
   const [number,setNumber]=useState('');
   const [note,setNote]=useState('');
   const [busy,setBusy]=useState(false);
@@ -19,7 +21,7 @@ export function MergeQueuePanel({model,action,close}:{model:MergeQueueView;actio
     ci_failed:'CI не прошла.',ci_timeout:'CI не завершилась вовремя.',ci_unavailable:'Нет полных данных CI для точного HEAD.',
     changes_requested:'Ревьюер запросил исправления.',review_inconclusive:'Ревью не подтвердило точный HEAD без замечаний.',
     review_error:'Ревьюер недоступен или diff нельзя передать целиком.',merge_gate_off:'Слияние не разрешено.',
-    merge_policy_unavailable:'Не подтверждена строгая защита main или запрет автоудаления веток.',
+    merge_policy_unavailable:'Не подтверждены настройки слияния, запрет автоудаления веток или правила main.',
     merge_unverified:'Проверьте результат на GitHub перед удалением записи.',
     merge_error:'GitHub не слил PR.',pr_ineligible:'Нужен открытый PR из этого репозитория в main.',
     interrupted:'Прервано. Возобновляйте вручную.',remote_paused:'Удалённые действия на паузе.',

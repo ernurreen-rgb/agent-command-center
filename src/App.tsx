@@ -874,6 +874,8 @@ export default function App() {
           agentScopeMode={agentScopeMode}
           previewOpen={previewOpen}
           teamDrawerOpen={teamDrawerOpen}
+          mergeQueue={snapshot.mergeQueue}
+          onOpenMergeQueue={()=>setMergeQueueOpen(true)}
           onRenameMission={
             activeMission
               ? (title) => handleUpdateMission(activeMission.id, { title })

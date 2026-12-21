@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    # Branch push runs attach checks to the actual head, not only the PR's test-merge ref.
-    branches: ['**']
+    branches: [main]
     tags: ['v*']
   pull_request:
     branches: [main]
