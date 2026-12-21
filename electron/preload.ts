@@ -13,12 +13,15 @@ const api = {
   getSnapshot: (): Promise<OrchestratorSnapshot> => ipcRenderer.invoke('cc:get-snapshot'),
   refreshClis: () => ipcRenderer.invoke('cc:refresh-clis'),
   refreshQuotas: () => ipcRenderer.invoke('cc:refresh-quotas'),
+  approveReadonlyProject: (path: string) => ipcRenderer.invoke('cc:approve-readonly-project', path),
   updateSettings: (patch: Partial<AppSettings>) => ipcRenderer.invoke('cc:update-settings', patch),
   pickFolder: (): Promise<string | null> => ipcRenderer.invoke('cc:pick-folder'),
   createMission: (params?: {
     title?: string;
     projectPath?: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
   }) => ipcRenderer.invoke('cc:create-mission', params),
@@ -32,6 +35,8 @@ const api = {
     missionId?: string;
     text: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
     projectPath?: string;

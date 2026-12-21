@@ -6,9 +6,11 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
+import { DotsBridgeServer } from '../electron/orchestrator/dotsBridge';
 import { StateStore } from '../electron/orchestrator/store';
-import { ACCEPT, REJECT } from '../electron/orchestrator/pipeline';
+import { ACCEPT, REJECT, REQUEST_FIXES } from '../electron/orchestrator/pipeline';
 import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
+import * as prSync from '../electron/orchestrator/prAutoSync';
 import * as cli from '../electron/orchestrator/cliDetect';
 import * as runners from '../electron/orchestrator/runners';
 import * as worktrees from '../electron/orchestrator/worktree';
@@ -29,10 +31,11 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
   const cliRun = vi.spyOn(runners, 'runCliAgent');
   const stages: string[] = [];
   const desktopDecision = vi.fn(async () => true);
+  const desktopNotify = vi.fn();
   function newEngine() {
     return new OrchestratorEngine(state, dir, {
       onSnapshotChanged: (snapshot) => { const stage = snapshot.missions[0]?.pipeline?.stage; if (stage) stages.push(stage); },
-      onStreamEvent: () => {}, onNotify: () => {}, onConfirmDotsConnection: async () => true,
+      onStreamEvent: () => {}, onNotify: desktopNotify, onConfirmDotsConnection: async () => true,
       onConfirmRemoteRun: desktopDecision,
     });
   }
@@ -52,6 +55,7 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     fs.writeFileSync(path.join(project, 'sample'), 'baseline\n');
     git('add', 'sample'); git('commit', '-m', 'fixture');
     stages.length = 0;
+    desktopNotify.mockClear();
     desktopDecision.mockReset().mockResolvedValue(true);
     const store = new StateStore(state);
     const defaults = store.getSettings();
@@ -174,12 +178,82 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     return { events, url: 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/hook' };
   }
 
+  it('requires desktop opt-in and defers self-update through a live turn and its acceptance card',async()=>{
+    expect(engine.getSnapshot().settings.selfUpdateWhenIdle).toBe(false);
+    expect(engine.idleForSelfUpdate()).toBe(false);
+    engine.updateSettings({selfUpdateWhenIdle:true,pipeline:localRoles});
+    expect(engine.idleForSelfUpdate()).toBe(true);
+    let finish!:(r:runners.RunAgentResult)=>void;
+    cliRun.mockImplementationOnce(()=>new Promise(r=>{finish=r;}));
+    const {missionId}=await engine.sendDirective({text:'local update fixture'});
+    await vi.waitFor(()=>expect(finish).toBeTypeOf('function'),stageWait);expect(engine.idleForSelfUpdate()).toBe(false);
+    finish(success('done'));await finishAt(missionId,'duet_acceptance');expect(engine.idleForSelfUpdate()).toBe(false);
+    expect(engine.resolveApproval(mission(missionId).approvals.at(-1)!.id,ACCEPT,undefined,'user')).toEqual({ok:true});
+    await vi.waitFor(()=>expect(engine.idleForSelfUpdate()).toBe(true),stageWait);
+    engine.updateSettings({selfUpdateWhenIdle:false});expect(engine.idleForSelfUpdate()).toBe(false);
+  });
+  it('reports a failed self-update version to desktop and Duet only once',()=>{
+    const wake=vi.spyOn(DotsBridgeServer.prototype,'fireDuetWake').mockResolvedValue({ok:true});
+    try {
+      const message='Synthetic update failure';
+      engine.reportSelfUpdateFailure(message,'version-a');
+      engine.reportSelfUpdateFailure('Another attempt at the same version','version-a');
+      engine.reportSelfUpdateFailure(message,'version-b');
+      engine.reportSelfUpdateFailure(message,'version-a');
+
+      expect(desktopNotify.mock.calls).toEqual([['Обновление ACC',message],['Обновление ACC',message]]);
+      expect(wake.mock.calls).toEqual(['version-a','version-b'].map(version=>[
+        message,{event:'self_update_failed',status:'failed'},{force:true,transition:'self-update:'+version},
+      ]));
+    } finally { wake.mockRestore(); }
+  });
+
+  it('sends an update failure to the configured Duet receiver without command output',async()=>{
+    const {events,url}=await receiver(),settings=engine.getSnapshot().settings;
+    engine.updateSettings({dotsBridge:{...settings.dotsBridge,duetWebhookUrl:url}});
+    engine.reportSelfUpdateFailure('Не удалось подготовить обновление. Текущая версия продолжает работать.','fixture');
+    await vi.waitFor(()=>expect(events).toHaveLength(1),eventWait);
+    expect(events[0]).toMatchObject({event:'self_update_failed',status:'failed',mission_id:''});
+  });
+
+  it.each([false,true])('records reviewer evidence only for the clean unchanged reviewed commit (dirty=%s)',async changed=>{
+    const head=execFileSync('git',['rev-parse','HEAD'],{cwd:project,encoding:'utf8'}).trim();
+    execFileSync('git',['remote','add','origin','https://github.com/ernurreen-rgb/agent-command-center.git'],{cwd:project});
+    engine.updateSettings({prBoard:{enabled:true},pipeline:localRoles});
+    cliRun.mockResolvedValueOnce(success('work')).mockImplementationOnce(async args=>{
+      expect(args.prompt).toContain('ACC_REVIEW:');
+      if(changed)fs.appendFileSync(path.join(project,'sample'),'during review');
+      return success('fixture review\nACC_REVIEW: {"verdict":"changes_requested","openFindings":2}');
+    });
+    const {missionId}=await engine.sendDirective({text:'Review local fixture'});
+    const m=await finishAt(missionId,'duet_acceptance');
+    if(changed)expect(m.reports.at(-1)?.prReview).toBeUndefined();
+    else expect(m.reports.at(-1)?.prReview).toEqual({repo:'ernurreen-rgb/agent-command-center',head,branch:'main',verdict:'changes_requested',openFindings:2});
+    expect(m.status).toBe('waiting_approval'); // a PR verdict never answers the acceptance card.
+  });
+  it('passes acceptance criteria and the PR-board verdict format to the same reviewer', async () => {
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/ernurreen-rgb/agent-command-center.git'], { cwd: project });
+    engine.updateSettings({ prBoard: { enabled: true }, pipeline: localRoles });
+    const criteria = 'A synthetic report must include the approved sample.';
+    cliRun.mockResolvedValueOnce(success('fixture work')).mockResolvedValueOnce(
+      success('fixture review\nACC_REVIEW: {"verdict":"approved","openFindings":0}'),
+    );
+    const { missionId } = await engine.sendDirective({ text: 'Review local fixture', acceptanceCriteria: criteria });
+    const m = await finishAt(missionId, 'duet_acceptance');
+    const reviewer = cliRun.mock.calls[1][0].prompt;
+    expect(reviewer).toContain(criteria);
+    expect(reviewer).toContain('ACC_REVIEW:');
+    expect(m.reports.at(-1)?.prReview).toMatchObject({ verdict: 'approved', openFindings: 0 });
+    expect(m.status).toBe('waiting_approval');
+  });
+
   it.each(['delegate_to_local_agent', 'start_mission'] as const)(
     '%s queues just one authenticated Dots worker, streams public progress and notifies Duet', async (name) => {
       const dots = await connectDots(true);
       const { events, url } = await receiver();
       const settings = engine.getSnapshot().settings;
       engine.updateSettings({ workspaceMode: 'worktree',
+        agents:{...settings.agents,dots:{...settings.agents.dots,fallbackAgent:'codex'}},
         remoteControl: { ...settings.remoteControl, requireDesktopConfirm: true },
         dotsBridge: { ...settings.dotsBridge, duetWebhookUrl: url } });
       engine.updateProjectContext(project, { memory: 'fixture-private-project-memory' });
@@ -198,21 +272,36 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       expect(m.worktreePath).toBeUndefined();
       expect(m.runs.map(r => [r.agent,r.isChief])).toEqual([['dots',false]]);
       expect(desktopDecision).toHaveBeenCalledWith(expect.objectContaining({ sourceAgent:'duet', action:name }));
-      const [task] = (await tool('worker', dots, 'get_pending_tasks')).tasks;
+      const hints=()=>events.filter(e=>e.data?.channel==='default');
+      // A slow receiver may see the initial hint and up to two bounded retries before it first polls.
+      // Exercise the retry deliberately on one route; generic hints are not additional tasks.
+      const minimum=name==='delegate_to_local_agent'?2:1;
+      await vi.waitFor(()=>expect(hints().length).toBeGreaterThanOrEqual(minimum),stageWait);
+      const tasks=(await tool('worker',dots,'get_pending_tasks')).tasks;
+      expect(tasks).toHaveLength(1);
+      const [task]=tasks;
       expect(task).toMatchObject({ mission_id:id, from:'duet', title:'Fixture', prompt:'Summarize the sample' });
-      await vi.waitFor(() => expect(events).toHaveLength(1), eventWait);
-      expect(events[0].data).toMatchObject({channel:'default'});
-      expect(JSON.stringify(events[0])).not.toContain(task.prompt); expect(events[0].data.task_id).toBeUndefined();
+      const checkHints=()=>{
+        expect(hints().length).toBeGreaterThanOrEqual(minimum); expect(hints().length).toBeLessThanOrEqual(3);
+        for(const hint of hints()) {expect(JSON.stringify(hint)).not.toContain(task.prompt);expect(hint.data.task_id).toBeUndefined();}
+      };
+      checkHints();
       expect((await tool('worker', dots, 'claim_task',{task_id:task.task_id,attempt_id:'execution'})).claimed).toBe(true);
       expect((await tool('worker', dots, 'report_task_progress', { task_id:task.task_id, message:'Sample checked' })).ok).toBe(true);
       const feed = () => tool('duet', duetKey, 'get_mission_feed', { mission_id:id });
       expect((await feed()).entries).toContainEqual(expect.objectContaining({ text:'[progress dots] Sample checked' }));
       const failed = name === 'delegate_to_local_agent';
-      await tool('worker', dots, 'reply_to_task', { task_id:task.task_id, response:'Synthetic result', status:failed?'failed':'completed' });
+      const body=failed?'Synthetic result: usage limit reached':'Synthetic result';
+      await tool('worker', dots, 'reply_to_task', { task_id:task.task_id, response:body, status:failed?'failed':'completed' });
       await vi.waitFor(() => expect(mission(id).status).toBe(failed?'failed':'completed'), eventWait);
+      expect(mission(id).runs.map(r=>r.agent)).toEqual(['dots']);
+      expect(cliRun).not.toHaveBeenCalled();
       expect((await feed()).entries.some((e: { text: string }) => e.text.includes('[dots → duet') && e.text.includes('Synthetic result'))).toBe(true);
-      await vi.waitFor(() => expect(events).toHaveLength(2),eventWait);
-      expect(events[1].data).toMatchObject({event:'mission_'+mission(id).status,mission_id:id,remote_source:'duet'});
+      const terminal=()=>events.filter(e=>e.data?.event==='mission_'+mission(id).status);
+      await vi.waitFor(()=>expect(terminal()).toHaveLength(1),eventWait);
+      checkHints();
+      expect(events).toHaveLength(hints().length+1);
+      expect(terminal()[0].data).toMatchObject({event:'mission_'+mission(id).status,mission_id:id,remote_source:'duet'});
       expect((await tool('worker',dots,'reply_to_task',{ task_id:task.task_id,response:'Second receipt' })).ok).toBe(false);
       expect(cliRun).not.toHaveBeenCalled();
     });
@@ -333,6 +422,250 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(m.approvals[0]).toMatchObject({ status: 'resolved', decidedBy: 'duet', selectedOption: ACCEPT });
     expect(m.status).toBe('completed');
     expect([...new Set(stages)]).toEqual(['ready', 'worker', 'reviewer', 'duet_acceptance', 'completed']);
+  });
+
+  it('serializes chief and direct runs across missions in FIFO order and reports real queue length via MCP',async()=>{
+    let release!:()=>void;
+    const hold=new Promise<void>(resolve=>{release=resolve;});
+    const order:string[]=[];
+    cliRun.mockImplementation(async o=>{order.push(o.prompt); if(order.length===1) await hold; return success('fixture');});
+    const a=await engine.sendDirective({text:'fixture-first',chiefAgent:'codex',missionMode:'chief'});
+    const b=await engine.sendDirectMessage({text:'fixture-second',targetAgent:'codex'});
+    const c=await engine.sendDirective({text:'fixture-third',chiefAgent:'codex',missionMode:'chief'});
+    try {
+      expect([a.ok,b.ok,c.ok]).toEqual([true,true,true]);
+      const info=await tool('duet',duetKey,'get_team_status');
+      expect(info.agents.find((x:{id:string})=>x.id==='codex')).toMatchObject({queue_length:2});
+      expect(order).toHaveLength(1);
+    } finally {release();}
+    await vi.waitFor(()=>expect(mission(c.missionId).status).toBe('completed'),stageWait);
+    expect(order.map(o=>o.match(/fixture-(first|second|third)/)?.[0])).toEqual(['fixture-first','fixture-second','fixture-third']);
+  });
+
+  it.each([['usage limit reached',true],['invalid API key',false]])('retries only a limit diagnostic (%s) and emits a Duet fallback notice',async(error,retry)=>{
+    const {url,events}=await receiver();
+    const settings=engine.getSnapshot().settings;
+    engine.updateSettings({agents:{...settings.agents,codex:{...settings.agents.codex,fallbackAgent:'claude'},
+      claude:{...settings.agents.claude,fallbackAgent:'antigravity'}},dotsBridge:{...settings.dotsBridge,duetWebhookUrl:url}});
+    cliRun.mockImplementation(async o=>({...success(''),ok:false,failureKind:retry?'usage_limit':undefined,errorText:o.agent==='codex'?String(error):'usage limit reached'}));
+    const m=engine.createMission({chiefAgent:'antigravity',missionMode:'chief'});
+    m.reports.push({id:'history',missionId:m.id,createdAt:m.createdAt,author:'antigravity',title:'Earlier report',
+      status:'info',summary:'unrelated earlier report',filesChanged:[],workersUsed:[],risks:[],nextSteps:[]});
+    await (engine as any).dotsBridge.fireDuetWake('prior wake',{event:'fixture_recent',mission_id:m.id});
+    await vi.waitFor(()=>expect(events.some(e=>e.event==='fixture_recent')).toBe(true),eventWait);
+    const a=await engine.sendDirectMessage({missionId:m.id,text:'fixture',targetAgent:'codex'});
+    await vi.waitFor(()=>expect(mission(a.missionId).status).toBe('failed'),stageWait);
+    expect(cliRun.mock.calls.map(([o])=>o.agent)).toEqual(retry?['codex','claude']:['codex']);
+    expect(mission(a.missionId).runs.map(r=>r.status)).toEqual(retry?['failed','failed']:['failed']);
+    await vi.waitFor(()=>expect(events.some(e=>e.event==='mission_failed')).toBe(true),eventWait);
+    const notices=events.filter(e=>e.event==='agent_fallback');expect(notices).toHaveLength(retry?1:0);
+    if(retry){expect(notices[0]).toMatchObject({mission_id:m.id,last_report_summary:expect.stringContaining('codex → claude')});
+      expect(JSON.stringify(notices[0])).not.toContain('unrelated earlier report');}
+  });
+
+  it.each([true,false])('fixed local recipient requires a separate desktop decision (%s) even when routine confirmation is off',async(allow)=>{
+    const settings=engine.getSnapshot().settings;
+    engine.updateSettings({remoteControl:{...settings.remoteControl,requireDesktopConfirm:false},
+      agents:{...settings.agents,codex:{...settings.agents.codex,fallbackAgent:'claude'}}});
+    desktopDecision.mockResolvedValue(allow);
+    cliRun.mockImplementation(async o=>o.agent==='codex'?{...success(''),ok:false,failureKind:'usage_limit',errorText:'provider diagnostic'}:success('fixture'));
+    const res=await tool('duet',duetKey,'delegate_to_local_agent',{target_agent:'codex',prompt:'fixed synthetic task'});
+    expect(res.ok).toBe(allow);
+    expect(desktopDecision).toHaveBeenCalledTimes(1);
+    expect(desktopDecision).toHaveBeenCalledWith(expect.objectContaining({action:'agent_fallback',summary:expect.stringContaining('codex → claude')}));
+    const summary=(desktopDecision.mock.calls as unknown as Array<[{summary:string}]>)[0][0].summary;
+    expect(summary).toContain(project);expect(summary).toContain('fixed synthetic task');
+    expect(cliRun.mock.calls.map(([o])=>o.agent)).toEqual(allow?['codex','claude']:['codex']);
+  });
+
+  it.each(['dots','duet','disabled','no callback','pause','revoked','different mission','changed settings'] as const)(
+    'does not dispatch the pinned fallback when authorization/route is unavailable: %s',async variant=>{
+      const cfg=engine.getSnapshot().settings, next=variant==='dots'||variant==='duet'?variant:'claude';
+      engine.updateSettings({remoteControl:{...cfg.remoteControl,requireDesktopConfirm:false},
+        agents:{...cfg.agents,codex:{...cfg.agents.codex,fallbackAgent:next},[next]:{...cfg.agents[next],enabled:variant!=='disabled'}}});
+      const m=engine.createMission({title:'fixed fixture',chiefAgent:'antigravity',missionMode:'chief'});
+      if(variant==='no callback')(engine as any).callbacks.onConfirmRemoteRun=undefined;
+      else desktopDecision.mockImplementationOnce(async()=>{
+        if(variant==='pause')engine.updateSettings({remoteControl:{...engine.getSnapshot().settings.remoteControl,paused:true}});
+        if(variant==='revoked')engine.generateDuetApiKey();
+        if(variant==='different mission')engine.createMission({title:'another selected fixture',missionMode:'chief'});
+        if(variant==='changed settings')engine.updateSettings({agents:{...engine.getSnapshot().settings.agents,codex:{...cfg.agents.codex,fallbackAgent:'antigravity'}}});
+        return true;
+      });
+      cliRun.mockResolvedValue({...success(''),ok:false,failureKind:'usage_limit',errorText:'provider fixture'});
+      const result=await tool('duet',duetKey,'delegate_to_local_agent',{target_agent:'codex',task_title:'fixture title',prompt:'fixture payload'});
+      expect(result.ok).toBe(false);expect(cliRun.mock.calls.map(([o])=>o.agent)).toEqual(['codex']);
+      expect(m.runs.map(r=>r.agent)).toEqual(['codex']);const status=engine.getSnapshot().dotsStatus;
+      expect([status.pendingTasksCount,status.duetPendingTasksCount]).toEqual([0,0]);
+    });
+  it('uses fresh authorization for a new local delegation on a mission whose earlier start grant was revoked',async()=>{
+    const b=(engine as any).dotsBridge,cfg=engine.getSnapshot().settings;
+    engine.updateSettings({remoteControl:{...cfg.remoteControl,requireDesktopConfirm:true}});
+    const started=await tool('duet',duetKey,'start_mission',{prompt:'old start',mission_mode:'chief',chief_agent:'claude'});
+    expect(started.ok).toBe(true);
+    await vi.waitFor(()=>expect(mission(started.mission_id).status).toBe('completed'),stageWait);
+    const m=mission(started.mission_id), map=(engine as any).cloudRoute,oldGrant=map.get(m);
+    expect(oldGrant()).toBe(true);
+    const fresh=engine.generateDuetApiKey().apiKey;expect(oldGrant()).toBe(false);
+    const call={target_agent:'codex',task_title:'new local review',prompt:'newly approved synthetic input'};
+    const old=await postLocal('/mcp/duet',JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'delegate_to_local_agent',arguments:call}}),duetKey);
+    expect(old.status).toBe(401);
+    const result=await tool('duet',fresh,'delegate_to_local_agent',call);
+    expect(result).toMatchObject({ok:true,agent:'codex'});expect(m.runs.map(r=>r.agent)).toEqual(['claude','codex']);
+    expect(map.get(m)).toBe(oldGrant);expect(oldGrant()).toBe(false);
+    b.revokeDuetApiKey();expect((await postLocal('/mcp/duet','{}',fresh)).status).toBe(401);
+  });
+  it('queues a pipeline worker and fresh fixed delegation on the same FIFO seat as chief and direct turns',async()=>{
+    engine.updateSettings({pipeline:localRoles});let release!:()=>void;const hold=new Promise<void>(r=>{release=r;});
+    const order:string[]=[];cliRun.mockImplementation(async o=>{
+      if(o.agent==='codex'){order.push(o.prompt.match(/seat-(chief|direct|pipeline|delegate)/)?.[0]||'unexpected');if(order.length===1)await hold;}
+      return success('fixture');
+    });
+    const a=await engine.sendDirective({text:'seat-chief',chiefAgent:'codex',missionMode:'chief'});
+    const d=await engine.sendDirectMessage({targetAgent:'codex',text:'seat-direct'});
+    const p=await engine.sendDirective({text:'seat-pipeline',missionMode:'pipeline'});
+    const q=async()=>(await tool('duet',duetKey,'get_team_status')).agents.find((v:{id:string})=>v.id==='codex').queue_length;
+    let delegated:Promise<any>|undefined;
+    try{
+      expect([a.ok,d.ok,p.ok]).toEqual([true,true,true]);await vi.waitFor(async()=>expect(await q()).toBe(2),stageWait);
+      engine.createMission({title:'fresh target',chiefAgent:'antigravity',missionMode:'chief'});
+      delegated=tool('duet',duetKey,'delegate_to_local_agent',{target_agent:'codex',task_title:'seat-delegate',prompt:'seat-delegate'});
+      await vi.waitFor(async()=>expect(await q()).toBe(3),stageWait);expect(order).toEqual(['seat-chief']);
+    }finally{release();}
+    expect((await delegated).ok).toBe(true);await finishAt(p.missionId,'duet_acceptance');
+    expect(order).toEqual(['seat-chief','seat-direct','seat-pipeline','seat-delegate']);
+  });
+  it('never treats the text of a failed cloud reply as confirmed provider exhaustion',async()=>{
+    const dots=await connectDots();
+    const settings=engine.getSnapshot().settings;
+    engine.updateSettings({agents:{...settings.agents,dots:{...settings.agents.dots,fallbackAgent:'codex'}}});
+    const res=await engine.sendDirectMessage({targetAgent:'dots',text:'synthetic cloud task'});
+    expect(res.ok).toBe(true);
+    const [task]=(await tool('dots',dots,'get_pending_tasks')).tasks;
+    await tool('dots',dots,'reply_to_task',{task_id:task.task_id,status:'failed',response:'usage limit reached'});
+    await vi.waitFor(()=>expect(mission(res.missionId).status).toBe('failed'),stageWait);
+    expect(mission(res.missionId).runs).toHaveLength(1);expect(cliRun).not.toHaveBeenCalled();
+  });
+
+  it('removes queued work on stop without cancelling another mission occupying the seat',async()=>{
+    let release!:()=>void;
+    cliRun.mockImplementationOnce(async()=>{await new Promise<void>(r=>{release=r});return success('fixture')});
+    const first=await engine.sendDirectMessage({text:'first',targetAgent:'codex'});
+    const stopped=await engine.sendDirectMessage({text:'never-run',targetAgent:'codex'});
+    engine.abortMission(stopped.missionId);release();
+    await vi.waitFor(()=>expect(mission(first.missionId).status).toBe('completed'),stageWait);
+    expect(mission(stopped.missionId).status).toBe('aborted');expect(cliRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes criteria from MCP, counts actual reviewer rounds, stops once at the cap and notifies Duet', async () => {
+    const {url,events} = await receiver();
+    engine.updateSettings({pipeline:localRoles, dotsBridge:{...engine.getSnapshot().settings.dotsBridge,duetWebhookUrl:url}});
+    const criteria = 'Synthetic result must contain the word violet.';
+    const res = await tool('duet',duetKey,'start_mission',{prompt:'Write a sample',mission_mode:'pipeline',
+      chief_agent:'codex',acceptanceCriteria:criteria,maxReviewRounds:2});
+    expect(res.ok).toBe(true);
+    const m = await finishAt(res.mission_id,'duet_acceptance');
+    expect(m).toMatchObject({acceptanceCriteria:criteria,maxReviewRounds:2,pipeline:{reviewRound:1}});
+    expect(cliRun.mock.calls[1][0].prompt).toContain('только по следующим критериям');
+    expect(cliRun.mock.calls[1][0].prompt).toContain(criteria);
+    const first = m.pipeline!.approvalId!;
+    expect(first).toBeTruthy();
+    const decide=(approval_id:string)=>tool('duet',duetKey,'answer_approval',{approval_id,option:REQUEST_FIXES,comment:'Add violet'});
+    expect((await decide(first)).ok).toBe(true);
+    expect((await decide(first)).ok).toBe(false);
+    await finishAt(m.id,'duet_acceptance');
+    expect(m.pipeline!.reviewRound).toBe(2);
+    expect(cliRun.mock.calls[2][0].prompt).toContain('Add violet');
+    expect(cliRun.mock.calls[3][0].prompt).toContain(criteria);
+    const last=m.pipeline!.approvalId!; expect(last).not.toBe(first);
+    expect((await decide(last)).ok).toBe(true);
+    expect(m).toMatchObject({status:'failed',pipeline:{stage:'failed',reviewRound:2}});
+    expect(m.pipeline!.detail).toContain('Лимит раундов');
+    expect((await decide(last)).ok).toBe(false);
+    expect(cliRun).toHaveBeenCalledTimes(4);
+    await vi.waitFor(()=>expect(events.filter(e=>e.event==='mission_finished')).toHaveLength(1),eventWait);
+  });
+
+  it('reloads two open acceptance cards, advances once below the saved budget, then stops and notifies at the saved cap',async()=>{
+    const {url,events}=await receiver();
+    engine.updateSettings({pipeline:localRoles,dotsBridge:{...engine.getSnapshot().settings.dotsBridge,duetWebhookUrl:url}});
+    const criteria='Fixture: preserve the approved budget on restart.';
+    const request=await tool('duet',duetKey,'start_mission',{prompt:'Review fixture',mission_mode:'pipeline',maxReviewRounds:2,acceptanceCriteria:criteria});
+    expect(request.ok).toBe(true);const id=request.mission_id;
+    for(const round of [1,2]){
+      const open=await finishAt(id,'duet_acceptance'),card=open.pipeline!.approvalId!;
+      expect(open.approvals.at(-1)).toMatchObject({id:card,kind:'pipeline_acceptance',status:'pending'});
+      await engine.shutdown();engine=newEngine();await engine.init();base=engine.getSnapshot().dotsStatus.localUrl;
+      const restored=mission(id);
+      expect(restored).toMatchObject({acceptanceCriteria:criteria,maxReviewRounds:2,status:'waiting_approval',pipeline:{approvalId:card,reviewRound:round,stage:'duet_acceptance'}});
+      expect(restored.approvals.filter(a=>a.status==='pending').map(a=>a.id)).toEqual([card]);
+      expect(cliRun).toHaveBeenCalledTimes(round*2);
+      const decided=await tool('duet',duetKey,'answer_approval',{approval_id:card,option:REQUEST_FIXES});
+      expect(decided.ok).toBe(true);
+      expect((await tool('duet',duetKey,'answer_approval',{approval_id:card,option:REQUEST_FIXES})).ok).toBe(false);
+    }
+    expect(mission(id)).toMatchObject({status:'failed',maxReviewRounds:2,pipeline:{stage:'failed',reviewRound:2}});
+    expect(mission(id).pipeline!.detail).toContain('Лимит раундов');
+    expect(mission(id).approvals.filter(a=>a.status==='pending')).toHaveLength(0);
+    await vi.waitFor(()=>expect(events.filter(e=>e.event==='mission_finished'&&e.mission_id===id)).toHaveLength(1),stageWait);
+    expect(cliRun.mock.calls.map(([r])=>r.agent)).toEqual(['codex','claude','codex','claude']);
+  });
+  it.each([REQUEST_FIXES,ACCEPT])('refuses %s from Dots and non-dedicated credentials without mutating an open card',async option=>{
+    const dots=await connectDots(),generic='acc_at_'+crypto.randomBytes(16).toString('hex');
+    // Existing general/legacy grants can authenticate to a route, but are not a dedicated Duet decision grant.
+    (engine as any).dotsBridge.state.tokens.push({agent:'any',role:'general',resource:base+'/mcp/duet',accessToken:generic,refreshToken:'fixture-only',expiresAt:Date.now()+120_000});
+    engine.updateSettings({pipeline:localRoles});
+    const {missionId}=await engine.sendDirective({text:'local acceptance fixture'}),m=await finishAt(missionId,'duet_acceptance');
+    const id=m.pipeline!.approvalId!,before=structuredClone({card:m.approvals.at(-1),pipeline:m.pipeline,runs:m.runs.length,status:m.status});
+    const args={approval_id:id,option,comment:'test'};
+    for(const attempt of [()=>tool('dots',dots,'answer_approval',args),()=>tool('duet',generic,'answer_approval',args),
+      ()=>engine.resolveApproval(id,option,'fixture','dots')]){
+      expect(await attempt()).toMatchObject({ok:false});
+      expect({card:m.approvals.at(-1),pipeline:m.pipeline,runs:m.runs.length,status:m.status}).toEqual(before);
+      expect(cliRun).toHaveBeenCalledTimes(2);
+    }
+  });
+  it('defaults to three reviews and accepts on the final allowed round without scheduling a fix', async () => {
+    engine.updateSettings({pipeline:localRoles});
+    const m=engine.createMission({acceptanceCriteria:'Fixture'});
+    expect(m.maxReviewRounds).toBe(3);
+    await engine.sendDirective({missionId:m.id,text:'Fixture'});
+    for (let round=1;round<=3;round++) {
+      await finishAt(m.id,'duet_acceptance');
+      expect(m.pipeline!.reviewRound).toBe(round);
+      expect(engine.resolveApproval(m.pipeline!.approvalId!,round===3?ACCEPT:REQUEST_FIXES)).toEqual({ok:true});
+    }
+    expect(m.status).toBe('completed'); expect(cliRun).toHaveBeenCalledTimes(6);
+  });
+
+  it('rejects invalid review settings before consent, mission creation or execution',async()=>{
+    for (const args of [{maxReviewRounds:0},{maxReviewRounds:1.5},{maxReviewRounds:101},{acceptanceCriteria:'a'.repeat(8001)}])
+      expect((await tool('duet',duetKey,'start_mission',{prompt:'fixture',...args})).ok).toBe(false);
+    expect(engine.getSnapshot().missions).toHaveLength(0);
+    expect(desktopDecision).not.toHaveBeenCalled(); expect(cliRun).not.toHaveBeenCalled();
+  });
+
+  it('defaults sync off, ignores unowned worktrees and sends one conflict task and Duet wake per head pair',async()=>{
+    const dots=await connectDots();
+    const {url,events}=await receiver(), cfg=engine.getSnapshot().settings;
+    const m=engine.createMission();
+    m.worktreeBranch='cc/mission-'+m.id.replace(/[^a-zA-Z0-9]/g,'').slice(0,8).toLowerCase();
+    const head='1'.repeat(40),main='2'.repeat(40);
+    const identity=vi.spyOn(prSync,'verifiedMissionBranch').mockResolvedValue({branch:m.worktreeBranch,localHead:head});
+    const origin=vi.spyOn(prSync,'isAccProject').mockResolvedValue(true);
+    vi.spyOn(prSync,'readOpenAccPr').mockResolvedValue({number:12,branch:m.worktreeBranch,head});
+    const merge=vi.spyOn(prSync,'syncOpenBranch').mockResolvedValue({kind:'conflict',main,head});
+    try {
+      expect(cfg.prAutoSync).toBe(false);await engine.checkMissionPullRequests();expect(origin).not.toHaveBeenCalled();
+      engine.updateSettings({prAutoSync:true,dotsBridge:{...cfg.dotsBridge,duetWebhookUrl:url}});
+      await engine.checkMissionPullRequests();expect(merge).not.toHaveBeenCalled();
+      m.worktreeOwned=true;await engine.checkMissionPullRequests();await engine.checkMissionPullRequests();
+      const pending=(await tool('dots',dots,'get_pending_tasks')).tasks;
+      expect(pending).toHaveLength(1);expect(pending[0].prompt).toContain('PR #12');
+      expect(m.reports.filter(r=>r.title.includes('PR #12'))).toHaveLength(1);
+      expect(m.prSyncConflict?.dispatched).toBe(true);
+      await vi.waitFor(()=>expect(events.filter(e=>e.event==='pr_sync_conflict')).toHaveLength(1),eventWait);
+    } finally {identity.mockRestore();origin.mockRestore();vi.mocked(prSync.readOpenAccPr).mockRestore();merge.mockRestore();}
   });
 
   it('keeps configured roles for the mission, accepts without a live Duet even after restart, and does not drain on rejection', async () => {

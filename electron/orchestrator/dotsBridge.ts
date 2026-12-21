@@ -1,4 +1,4 @@
-import { getCloudControlToolDefs, isCloudControlTool } from './remoteControl';
+import { getCloudControlToolDefs, isCloudControlTool, PAUSE_GATED_READONLY_TOOLS } from './remoteControl';
 import { redactSecrets } from './driveSync';
 import {
   buildCloudInstructions,
@@ -14,6 +14,7 @@ import {
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PanelSessions, credentialBinding, type Binding } from './panelSessions';
 import { statusPage, loginPage, type PanelData } from './statusPanel';
+import type {Viewer} from './prBoard';
 import { prStatusTool } from './prStatus';
 import { reportPreview, STATE_EVENTS, shortPublic } from './missionNotice';
 import crypto from 'node:crypto';
@@ -58,6 +59,12 @@ export function bridgeRequestBase(host: string | undefined, port: number, public
 type BridgeResource = '/mcp' | '/mcp/duet' | '/mcp/worker';
 
 export type CloudBridgeAgent = 'dots' | 'duet';
+
+/** Per-request hooks. Neither the hooks nor the credential enter the RPC result. */
+export interface ReadonlyHttpRequest {
+  credentialValid(): boolean;
+  auditUnauthorized?: (bodyBytes: number) => Promise<void>;
+}
 
 interface RegisteredClient {
   clientId: string;
@@ -141,7 +148,8 @@ export interface DotsBridgeCallbacks {
   onWorkerTool?: (worker: string, name: string, args: Record<string, unknown>) => unknown;
   workerUsed?: (worker: string) => boolean;
   standaloneBusy?: () => boolean;
-  onGetStatusPanel?: () => PanelData | Promise<PanelData>;
+  onGetStatusPanel?: (viewer?:Viewer) => PanelData | Promise<PanelData>;
+  onPanelBoardAllowed?: (repo:string,viewer?:Viewer)=>boolean;
   onWakeAttempt?: (safeLine: string) => void;
   onStatusChanged: () => void;
   onGetTeamStatus: () => Promise<unknown>;
@@ -169,6 +177,7 @@ export interface DotsBridgeCallbacks {
     sourceAgent: CloudBridgeAgent;
     duetCredential: boolean;
     owner?: string;
+    readonlyHttp?: ReadonlyHttpRequest;
     name: string;
     args: Record<string, unknown>;
   }) => Promise<unknown>;
@@ -819,13 +828,24 @@ export class DotsBridgeServer {
     }
   }
 
+  /** Internal redaction policy only. Never include these values in a result, log or IPC to a renderer. */
+  readonlyRedactionValues(): string[] {
+    return [this.settings.duetWebhookToken, this.settings.duetWebhookUrl, this.settings.publicUrl, this.tunnelUrl,
+      this.state.duetApiKey, ...this.state.subscriptions.flatMap(s => [s.url, s.secret]),
+      ...this.state.clients.map(c => c.clientSecret), ...this.state.tokens.flatMap(t => [t.accessToken, t.refreshToken])]
+      .filter((v): v is string => !!v);
+  }
+
   /** Remove configured opaque credentials even when quoted without a recognizable prefix. */
   redactForSharing(value: string): string {
-    const secrets = [this.settings.duetWebhookToken, this.settings.duetWebhookUrl, this.settings.publicUrl, this.tunnelUrl,
-      this.state.duetApiKey, ...this.state.subscriptions.flatMap(s => [s.url, s.secret]),
-      ...this.state.clients.map(c => c.clientSecret), ...this.state.tokens.flatMap(t => [t.accessToken, t.refreshToken])];
-    for (const secret of secrets) if (secret) value = value.split(secret).join('[REDACTED]');
-    return redactSecrets(value);
+    return redactSecrets(this.redactOpaqueForSharing(value));
+  }
+
+  redactOpaqueForSharing(value: string): string {
+    for (const opaque of this.readonlyRedactionValues()) {
+      if (opaque) value=value.split(opaque).join('[REDACTED]');
+    }
+    return value;
   }
 
   private loadState(): PersistedDotsState {
@@ -1696,6 +1716,8 @@ export class DotsBridgeServer {
   }
 
   dispatchTask(params: {
+    /** Internal stable key for a saved conflict task; never taken from a cloud tool argument. */
+    conflictKey?: string;
     targetAgent?: CloudBridgeAgent;
     missionId: string;
     from: AgentId | 'user';
@@ -1721,7 +1743,9 @@ export class DotsBridgeServer {
       return {taskId: '', promise: Promise.resolve({ok:false, outputText:'', errorText:'Dots slot is reserved.'}), abort:()=>{}, dismiss:()=>{}};
     }
     const prefix = targetAgent === 'duet' ? 'duet' : 'dot';
-    const taskId = `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+    const taskId = params.conflictKey && targetAgent==='dots'
+      ? 'dot_sync_'+crypto.createHash('sha256').update(JSON.stringify([params.missionId,params.conflictKey])).digest('hex').slice(0,24)
+      : `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
     const record: DotsTaskRecord = {
       id: taskId,
       targetAgent,
@@ -2203,7 +2227,19 @@ export class DotsBridgeServer {
       return;
     }
     // Authenticate first; unauthorized requests must not even obtain the snapshot.
-    const data = await this.callbacks.onGetStatusPanel();
+    const who=()=>this.panelSessions.viewer(req.headers.cookie,origin,secure,this.activePanelBinding);
+    const initial=who();
+    // Private rows are bound to this precise cookie session, not just to its reusable bridge key.
+    const same=()=>{const s=who();return !!initial && s?.tag===initial.tag &&
+      (!binding || (binding.kind===s.binding.kind && binding.fingerprint===s.binding.fingerprint));};
+    const viewer:Viewer|undefined=initial && same()?{tag:initial.tag,current:same}:
+      binding?{current:()=>this.activePanelBinding(binding)}:undefined;
+    const data = await this.callbacks.onGetStatusPanel(viewer);
+    if(data.board){
+      const allow=(r:string)=>this.callbacks.onPanelBoardAllowed?.(r,viewer)===true;
+      data.board.rows=data.board.rows.filter(row=>allow(row.repo));data.board.unavailable=data.board.unavailable.filter(allow);
+      if(!viewer?.current())delete data.board;
+    }
     // Credentials can be revoked while an asynchronous snapshot is being prepared.
     if (
       required &&
@@ -2807,7 +2843,23 @@ export class DotsBridgeServer {
           if (!current()) {
             this.sendJson(res, 401, {error:'unauthorized'}); return;
           }
-          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent, duetCredential, Boolean(oauth && cloudAgent === 'dots' && (oauth.agent ?? 'dots') === 'dots'), owner, worker, binding, current);
+          const isProjectRead = msg.method === 'tools/call' && PAUSE_GATED_READONLY_TOOLS.has(String(msg.params?.name));
+          // Re-evaluate the exact presented credential (including rotation, revoke or expiry)
+          // after reading the body and again immediately before writing the response.
+          const credentialStillValid = () => duetCredential && current();
+          const readonlyHttp: ReadonlyHttpRequest | undefined = isProjectRead ? { credentialValid: credentialStillValid } : undefined;
+          const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent,
+            isProjectRead ? credentialStillValid() : duetCredential,
+            Boolean(oauth && cloudAgent === 'dots' && (oauth.agent ?? 'dots') === 'dots'),
+            owner, worker, binding, current, readonlyHttp);
+          if (readonlyHttp && duetCredential && !credentialStillValid()) {
+            const denial = { error: 'unauthorized' };
+            // A failed audit sink must never replace this denial with a tool response or an error detail.
+            try { await readonlyHttp.auditUnauthorized?.(Buffer.byteLength(JSON.stringify(denial))); }
+            catch { /* even the fallback sink was unavailable */ }
+            this.sendJson(res, 401, denial);
+            return;
+          }
           if (rpcRes === null) {
             res.writeHead(202);
             res.end();
@@ -2848,7 +2900,8 @@ export class DotsBridgeServer {
     owner?: string,
     worker?: string,
     binding?: string,
-    current: () => boolean = () => false
+    current: () => boolean = () => false,
+    readonlyHttp?: ReadonlyHttpRequest
   ): Promise<unknown | null> {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg) ||
         (msg.params !== undefined && (!msg.params || typeof msg.params !== 'object' || Array.isArray(msg.params)))) {
@@ -2923,7 +2976,7 @@ export class DotsBridgeServer {
       const args = input as Record<string, unknown>;
       const result = await (worker ? (WORKER_TOOLS.includes(toolName) && this.acceptsWorker(worker) ?
         this.callbacks.onWorkerTool?.(worker, toolName, args) ?? {ok:false} : {ok:false, error:'Worker tool not available.'}) :
-        this.executeTool(toolName, args, cloudAgent, duetCredential, owner, current));
+        this.executeTool(toolName, args, cloudAgent, duetCredential, owner, current, readonlyHttp));
       return {
         jsonrpc: '2.0',
         id,
@@ -3092,7 +3145,8 @@ export class DotsBridgeServer {
     cloudAgent: CloudBridgeAgent,
     duetCredential: boolean,
     owner?: string,
-    current: () => boolean = () => false
+    current: () => boolean = () => false,
+    readonlyHttp?: ReadonlyHttpRequest
   ): Promise<unknown> {
     const tag = cloudAgent === 'duet' ? '[duet]' : '[dots]';
     const agentDisplay = cloudAgent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
@@ -3231,7 +3285,7 @@ export class DotsBridgeServer {
       if (!this.callbacks.onCloudControl) {
         return { ok: false, error: `Tool ${name} is not available in this ACC build.` };
       }
-      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args, current });
+      return this.callbacks.onCloudControl({ sourceAgent: cloudAgent, duetCredential, owner, name, args, current, ...(readonlyHttp ? { readonlyHttp } : {}) });
     }
 
     return { ok: false, error: `Unknown tool: ${name}` };

@@ -49,7 +49,7 @@ export class PanelSessions {
       .digest();
     return crypto.timingSafeEqual(sig, Buffer.from(fields[3], 'hex'));
   }
-  private sessions = new Map<string, { binding: Binding; until: number; origin: string }>();
+  private sessions = new Map<string, { binding: Binding; until: number; origin: string; tag:string }>();
   private failures = new Map<string, { count: number; until: number }>();
   constructor(private readonly now = () => Date.now()) {}
   issue(binding: Binding, origin: string, secure: boolean) {
@@ -57,7 +57,7 @@ export class PanelSessions {
     for (const [id, s] of this.sessions) if (s.until <= now) this.sessions.delete(id);
     if (this.sessions.size >= LIMIT) this.sessions.delete(this.sessions.keys().next().value!);
     const id = 'ps_' + crypto.randomBytes(32).toString('hex');
-    this.sessions.set(hash(id), { binding, origin, until: now + TTL });
+    this.sessions.set(hash(id), { binding, origin, tag:crypto.randomBytes(8).toString('hex').toUpperCase(), until: now + TTL });
     return (
       (secure ? '__Host-acc_status' : 'acc_status') +
       '=' +
@@ -67,23 +67,27 @@ export class PanelSessions {
       (secure ? '; Secure' : '')
     );
   }
-  valid(cookie: string | undefined, origin: string, secure: boolean, active: (b: Binding) => boolean) {
+  valid(cookie:string|undefined,origin:string,secure:boolean,active:(b:Binding)=>boolean) {
+    return Boolean(this.viewer(cookie,origin,secure,active));
+  }
+  // This display label cannot log in, mint a session, or authorize a request.
+  viewer(cookie: string | undefined, origin: string, secure: boolean, active: (b: Binding) => boolean) {
     const name = (secure ? '__Host-acc_status' : 'acc_status') + '=';
     const parts = (cookie || '')
       .split(';')
       .map((p) => p.trim())
       .filter((p) => p.startsWith(name));
-    if (parts.length !== 1) return false;
+    if (parts.length !== 1) return undefined;
     const id = parts[0].slice(name.length);
-    if (!/^ps_[a-f0-9]{64}$/.test(id)) return false;
+    if (!/^ps_[a-f0-9]{64}$/.test(id)) return undefined;
     const key = hash(id),
       s = this.sessions.get(key);
-    if (!s || s.origin !== origin) return false;
+    if (!s || s.origin !== origin) return undefined;
     if (s.until <= this.now() || !active(s.binding)) {
       this.sessions.delete(key);
-      return false;
+      return undefined;
     }
-    return true;
+    return {tag:s.tag,binding:s.binding};
   }
   locked(peer: string) {
     const s = this.failures.get(peer);

@@ -42,6 +42,7 @@ export function getDefaultSettings(): AppSettings {
   const defaultProject = os.homedir();
 
   return {
+    prBoard: {enabled:true},
     projectPath: defaultProject,
     missionMode: 'chief',
     pipeline: { workerAgent: 'dots', reviewerAgent: 'antigravity' },
@@ -51,10 +52,12 @@ export function getDefaultSettings(): AppSettings {
     notificationsEnabled: true,
     minimizeToTray: true,
     launchAtLogin: false,
+    selfUpdateWhenIdle:false,
     theme: 'light',
     uiZoom: 100,
     quotaWarningThreshold: 90,
     autoQuotaFallback: true,
+    prAutoSync: false,
     dotsBridge: {
       enabled: false,
       port: 47821,
@@ -75,6 +78,7 @@ export function getDefaultSettings(): AppSettings {
       fullJournal: true,
     },
     remoteControl: {
+      readonlyProjectRoots: [],
       paused: false,
       requireDesktopConfirm: false,
       maxPreset: 'standard',

@@ -62,6 +62,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshClis,
   onToggleAgyMcp,
 }) => {
+  const [boardViewer,setBoardViewer]=useState('');
+  const [boardNote,setBoardNote]=useState('');
+  const [grantNote, setGrantNote] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const driveCfg = settings.driveSync ?? { enabled: false, rootPath: '', inboxPollSeconds: 30, fullJournal: true };
   const remoteCfg = settings.remoteControl ?? {
@@ -387,6 +390,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </div>
 
+                    <label className="block text-xs">Резервный агент при исчерпании лимита
+                      <select className="ml-2 rounded border px-2" value={cfg.fallbackAgent ?? ''}
+                        onChange={e=>onUpdateSettings({agents:{...settings.agents,[id]:{...cfg,
+                          fallbackAgent:(e.target.value || undefined) as AgentId | undefined}}})}>
+                        <option value="">Не повторять</option>
+                        {AGENTS.filter(a=>a!==id && settings.agents[a].enabled).map(a=>
+                          <option key={a} value={a}>{AGENT_META[a].label}</option>)}
+                      </select>
+                    </label>
                     <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
                       <input
                         type="text"
@@ -1150,6 +1162,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="pt-2 border-t border-[#EAEAE6] dark:border-[#2E2D2A] space-y-2">
               <div className="text-[11px] font-medium text-[#5C5B57] dark:text-[#BDBCB4]">Задачи из Claude Duet / OpenAI Dots</div>
+              <div className="space-y-1 text-[11px]">
+                <div>Папки для проверки Claude Duet (по умолчанию нет доступа)</div>
+                <div>
+                  Разрешайте только доверенный локальный проект с данными, которыми можно делиться.
+                  Рабочая копия ACC наследует доступ только от разрешённого проекта после проверки связи.
+                </div>
+                {(remoteCfg.readonlyProjectRoots ?? []).map((root) => (
+                  <div key={root} className="flex gap-2 items-center break-all">
+                    <code>{root}</code>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateSettings({
+                          remoteControl: {
+                            ...remoteCfg,
+                            readonlyProjectRoots: (remoteCfg.readonlyProjectRoots ?? []).filter(
+                              (p) => p !== root
+                            ),
+                          },
+                        })
+                      }
+                    >
+                      Убрать
+                    </button>
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  className="underline"
+                  disabled={!settings.projectPath}
+                  onClick={async () => {
+                    const result = await window.commandCenter.approveReadonlyProject(settings.projectPath).catch(() => null);
+                    setGrantNote(result?.ok ? 'Доступ подтверждён для этой папки.' : 'Не удалось подтвердить папку. Выберите её заново.');
+                  }}
+                >
+                  {(remoteCfg.readonlyProjectRoots ?? []).includes(settings.projectPath)
+                    ? 'Подтвердить папку заново' : 'Разрешить проверку выбранной папки'}: {settings.projectPath}
+                </button>
+                <div>После замены папки или обновления старого разрешения подтвердите папку заново.</div>
+                {grantNote && <div role="status">{grantNote}</div>}
+              </div>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1249,6 +1302,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </section>
 
+          <section className="text-xs">
+            <label className="inline-flex items-center gap-2"><input type="checkbox" checked={settings.prAutoSync===true}
+              onChange={e=>onUpdateSettings({prAutoSync:e.target.checked})} />
+              Вливать main в открытые PR миссий ACC (без rebase или force-push)
+            </label>
+            <p className="text-xs opacity-70">Только выбранный проект ernurreen-rgb/agent-command-center. При конфликте ветка не меняется: задача поступит в Dots, уведомление в Duet.</p>
+          </section>
           {/* Quota Guard & Auto-Fallback */}
           <section className="space-y-2.5">
             <h4 className="text-xs font-medium text-[#8A8983]">Квоты и авто-фолбэк</h4>
@@ -1309,6 +1369,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>Сворачивать в системный трей при закрытии окна</span>
               </label>
 
+              <label className="flex items-center gap-2 text-xs">
+                <input type="checkbox" checked={settings.selfUpdateWhenIdle===true}
+                  onChange={e=>onUpdateSettings({selfUpdateWhenIdle:e.target.checked})} />
+                Обновлять ACC из main при простое (распакованная установка Windows)
+              </label>
+
+              <div className="text-xs space-y-2">
+                <label><input type="checkbox" checked={settings.prBoard?.enabled!==false}
+                  onChange={e=>{onUpdateSettings({prBoard:{enabled:e.target.checked}});setBoardViewer('');setBoardNote('');}} />
+                  Показывать открытые PR публичного ACC в авторизованной панели телефона</label>
+                {settings.prBoard?.enabled!==false && <div className="space-y-2">
+                  <p>Для личной доски введите метку из панели на своём телефоне. Другие сессии видят только публичную доску ACC.</p>
+                  <input aria-label="Метка сессии телефона" placeholder="Метка с телефона" value={boardViewer} onChange={e=>setBoardViewer(e.target.value)} />
+                  <button type="button" onClick={()=>{
+                    const ownerSession=boardViewer.trim().toUpperCase();
+                    if(!/^[A-F0-9]{16}$/.test(ownerSession)){setBoardNote('Введите полную метку сессии телефона.');return;}
+                    onUpdateSettings({prBoard:{enabled:true,ownerSession}});setBoardNote('Привязана только указанная сессия.');setBoardViewer('');
+                  }}>Привязать мой телефон</button>
+                  {settings.prBoard?.ownerSession && <button type="button" onClick={()=>{onUpdateSettings({prBoard:{enabled:true}});setBoardNote('Доступ отозван.');}}>Отозвать личный доступ</button>}
+                  {boardNote && <p>{boardNote}</p>}
+                </div>}
+              </div>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"

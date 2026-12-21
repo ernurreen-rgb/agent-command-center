@@ -72,6 +72,7 @@ export interface CliStatus {
 }
 
 export interface AgentRoleConfig {
+  fallbackAgent?: AgentId;
   enabled: boolean;
   role: string;
   model?: string;
@@ -159,6 +160,9 @@ export interface DriveSyncSettings {
 }
 
 export interface RemoteControlSettings {
+  /** Exact folders explicitly shared in desktop Settings. Mission creation never grants access. */
+  readonlyProjectRoots?: string[];
+  readonlyProjectGrants?: { path: string; dev: string; ino: string; birth: string }[];
   /** Kill switch: refuse every run started from Claude Duet / OpenAI Dots. */
   paused: boolean;
   /** Ask at the desktop before a cloud-originated run starts. */
@@ -170,6 +174,7 @@ export interface RemoteControlSettings {
 }
 
 export interface AppSettings {
+  prBoard?: {enabled:boolean;ownerSession?:string};
   missionMode: MissionMode;
   pipeline: PipelineRoles;
   projectPath: string;
@@ -179,10 +184,12 @@ export interface AppSettings {
   notificationsEnabled: boolean;
   minimizeToTray: boolean;
   launchAtLogin: boolean;
+  selfUpdateWhenIdle?:boolean;
   theme: ThemeMode;
   uiZoom: number;
   quotaWarningThreshold: number;
   autoQuotaFallback: boolean;
+  prAutoSync?: boolean;
   dotsBridge: DotsBridgeSettings;
   driveSync: DriveSyncSettings;
   remoteControl: RemoteControlSettings;
@@ -289,6 +296,12 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  acceptanceCriteria?: string;
+  maxReviewRounds?: number;
+  /** Last normal sync push; lets the checked-out branch stay untouched across subsequent main updates. */
+  prSyncProof?: {number:number;branch:string;localHead:string;lastPushed:string};
+  /** Only written for a verified conflict on this mission's ACC-owned remote PR. */
+  prSyncConflict?: { key:string; notified:boolean; dispatched:boolean; finished?:boolean };
   /** Absent only on records written before mission modes were introduced. */
   missionMode?: MissionMode;
   pipeline?: MissionPipeline;
@@ -479,12 +492,15 @@ export interface CommandCenterApi {
   getSnapshot: () => Promise<OrchestratorSnapshot>;
   refreshClis: () => Promise<Record<AgentId, CliStatus>>;
   refreshQuotas: () => Promise<Record<AgentId, AgentAuthQuota>>;
+  approveReadonlyProject: (path: string) => Promise<{ ok: boolean }>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
   pickFolder: () => Promise<string | null>;
   createMission: (params?: {
     title?: string;
     projectPath?: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
   }) => Promise<Mission>;
@@ -497,6 +513,8 @@ export interface CommandCenterApi {
     missionId?: string;
     text: string;
     chiefAgent?: AgentId;
+    acceptanceCriteria?: string;
+    maxReviewRounds?: number;
     missionMode?: MissionMode;
     workspaceMode?: WorkspaceMode;
     projectPath?: string;
