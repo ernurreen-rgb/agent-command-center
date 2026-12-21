@@ -173,6 +173,7 @@ export interface RemoteControlSettings {
 }
 
 export interface AppSettings {
+  prBoard?: {enabled:boolean;ownerSession?:string};
   missionMode: MissionMode;
   pipeline: PipelineRoles;
   projectPath: string;

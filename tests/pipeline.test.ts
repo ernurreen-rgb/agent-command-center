@@ -175,6 +175,37 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     return { events, url: 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/hook' };
   }
 
+  it.each([false,true])('records reviewer evidence only for the clean unchanged reviewed commit (dirty=%s)',async changed=>{
+    const head=execFileSync('git',['rev-parse','HEAD'],{cwd:project,encoding:'utf8'}).trim();
+    execFileSync('git',['remote','add','origin','https://github.com/ernurreen-rgb/agent-command-center.git'],{cwd:project});
+    engine.updateSettings({prBoard:{enabled:true},pipeline:localRoles});
+    cliRun.mockResolvedValueOnce(success('work')).mockImplementationOnce(async args=>{
+      expect(args.prompt).toContain('ACC_REVIEW:');
+      if(changed)fs.appendFileSync(path.join(project,'sample'),'during review');
+      return success('fixture review\nACC_REVIEW: {"verdict":"changes_requested","openFindings":2}');
+    });
+    const {missionId}=await engine.sendDirective({text:'Review local fixture'});
+    const m=await finishAt(missionId,'duet_acceptance');
+    if(changed)expect(m.reports.at(-1)?.prReview).toBeUndefined();
+    else expect(m.reports.at(-1)?.prReview).toEqual({repo:'ernurreen-rgb/agent-command-center',head,branch:'main',verdict:'changes_requested',openFindings:2});
+    expect(m.status).toBe('waiting_approval'); // a PR verdict never answers the acceptance card.
+  });
+  it('passes acceptance criteria and the PR-board verdict format to the same reviewer', async () => {
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/ernurreen-rgb/agent-command-center.git'], { cwd: project });
+    engine.updateSettings({ prBoard: { enabled: true }, pipeline: localRoles });
+    const criteria = 'A synthetic report must include the approved sample.';
+    cliRun.mockResolvedValueOnce(success('fixture work')).mockResolvedValueOnce(
+      success('fixture review\nACC_REVIEW: {"verdict":"approved","openFindings":0}'),
+    );
+    const { missionId } = await engine.sendDirective({ text: 'Review local fixture', acceptanceCriteria: criteria });
+    const m = await finishAt(missionId, 'duet_acceptance');
+    const reviewer = cliRun.mock.calls[1][0].prompt;
+    expect(reviewer).toContain(criteria);
+    expect(reviewer).toContain('ACC_REVIEW:');
+    expect(m.reports.at(-1)?.prReview).toMatchObject({ verdict: 'approved', openFindings: 0 });
+    expect(m.status).toBe('waiting_approval');
+  });
+
   it.each(['delegate_to_local_agent', 'start_mission'] as const)(
     '%s queues just one authenticated Dots worker, streams public progress and notifies Duet', async (name) => {
       const dots = await connectDots(true);

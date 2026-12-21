@@ -176,6 +176,7 @@ export interface RemoteControlSettings {
 }
 
 export interface AppSettings {
+  prBoard?: {enabled:boolean;ownerSession?:string};
   missionMode: MissionMode;
   pipeline: PipelineRoles;
   projectPath: string;
@@ -228,6 +229,7 @@ export interface DirectiveItem {
 }
 
 export interface ReportItem {
+  prReview?: import('./prBoard').ReviewEvidence;
   id: string;
   missionId: string;
   createdAt: string;
@@ -297,6 +299,8 @@ export interface AgentRunLog {
 }
 
 export interface Mission {
+  /** Never expose this mission's free-text cards in the phone projection. */
+  privateBoardMission?:boolean;
   acceptanceCriteria?: string;
   maxReviewRounds?: number;
   /** Last normal sync push; lets the checked-out branch stay untouched across subsequent main updates. */

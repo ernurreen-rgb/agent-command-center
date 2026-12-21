@@ -62,6 +62,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshClis,
   onToggleAgyMcp,
 }) => {
+  const [boardViewer,setBoardViewer]=useState('');
+  const [boardNote,setBoardNote]=useState('');
   const [grantNote, setGrantNote] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const driveCfg = settings.driveSync ?? { enabled: false, rootPath: '', inboxPollSeconds: 30, fullJournal: true };
@@ -1358,6 +1360,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span>Сворачивать в системный трей при закрытии окна</span>
               </label>
 
+              <div className="text-xs space-y-2">
+                <label><input type="checkbox" checked={settings.prBoard?.enabled!==false}
+                  onChange={e=>{onUpdateSettings({prBoard:{enabled:e.target.checked}});setBoardViewer('');setBoardNote('');}} />
+                  Показывать открытые PR публичного ACC в авторизованной панели телефона</label>
+                {settings.prBoard?.enabled!==false && <div className="space-y-2">
+                  <p>Для личной доски введите метку из панели на своём телефоне. Другие сессии видят только публичную доску ACC.</p>
+                  <input aria-label="Метка сессии телефона" placeholder="Метка с телефона" value={boardViewer} onChange={e=>setBoardViewer(e.target.value)} />
+                  <button type="button" onClick={()=>{
+                    const ownerSession=boardViewer.trim().toUpperCase();
+                    if(!/^[A-F0-9]{16}$/.test(ownerSession)){setBoardNote('Введите полную метку сессии телефона.');return;}
+                    onUpdateSettings({prBoard:{enabled:true,ownerSession}});setBoardNote('Привязана только указанная сессия.');setBoardViewer('');
+                  }}>Привязать мой телефон</button>
+                  {settings.prBoard?.ownerSession && <button type="button" onClick={()=>{onUpdateSettings({prBoard:{enabled:true}});setBoardNote('Доступ отозван.');}}>Отозвать личный доступ</button>}
+                  {boardNote && <p>{boardNote}</p>}
+                </div>}
+              </div>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"

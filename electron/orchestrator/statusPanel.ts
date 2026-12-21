@@ -2,6 +2,7 @@ import type { AgentId, AgentRoleConfig, CliStatus, LiveAgentState, Mission } fro
 import { publicApprovalDescription, publicMissionTitle, shortPublic } from './missionNotice';
 
 type PanelInput = {
+  board?:import('./prBoard').Board;
   missions: Mission[];
   live: Record<AgentId, LiveAgentState>;
   cli: Record<AgentId, CliStatus>;
@@ -11,13 +12,14 @@ type PanelInput = {
 };
 
 export function buildPanelData(
-  { missions, live, cli, config, remotePaused, clean }: PanelInput,
+  { missions, live, cli, config, remotePaused, clean, board }: PanelInput,
   now = new Date()
 ) {
   const txt = (v: unknown, max = 200) => shortPublic(v, max, clean);
   const visible = missions.filter((m) => !m.archived).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const agents: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
   return {
+    ...(board?{board}:{}),
     generatedAt: txt(now.toISOString()),
     remotePaused: !!remotePaused,
     missions: visible.map((m) => {
@@ -69,7 +71,7 @@ export function buildPanelData(
   };
 }
 export type PanelData = ReturnType<typeof buildPanelData>;
-type Card = { title: string; badge: string; lines: string[]; pills?: string[] };
+type Card = { title: string; badge: string; lines: string[]; pills?: string[]; prHref?:string };
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 const labels: Record<string, string> = {
@@ -123,7 +125,7 @@ function cards(items: Card[]) {
         .map(
           (c) =>
             '<article><h3>' +
-            esc(c.title) +
+            (c.prHref?'<a rel="noreferrer" href="'+esc(c.prHref)+'">'+esc(c.title)+'</a>':esc(c.title)) +
             '</h3><span class="badge">' +
             esc(display(c.badge)) +
             '</span>' +
@@ -142,17 +144,26 @@ function section(id: string, title: string, items: Card[]) {
     '<section><h2>' + title + '</h2><div class="grid" id="' + id + '">' + cards(items) + '</div></section>'
   );
 }
+const boardLabels:Record<string,string>={SUCCESS:'CI прошла',FAILURE:'CI не прошла',ERROR:'Ошибка CI',PENDING:'CI идёт',EXPECTED:'CI ожидается',UNKNOWN:'Нет данных CI',
+  approved:'Одобрено',changes_requested:'Нужны исправления',inconclusive:'Недостаточно данных'};
+const boardCard=(r:import('./prBoard').BoardRow):Card=>({title:r.repo+' #'+r.number,badge:boardLabels[r.ci]||'Нет данных CI',prHref:'https://github.com/'+r.repo+'/pull/'+r.number,
+  lines:['HEAD: '+r.head,'Ревью ACC: '+(r.verdict?boardLabels[r.verdict]:'нет для этого HEAD'),'Открытые замечания: '+(r.openFindings??'нет данных')]});
 const client = `
-const labels=${JSON.stringify(labels)};
+const labels=${JSON.stringify(labels)}, boardLabels=${JSON.stringify(boardLabels)};
 const $=id=>document.getElementById(id);
 const el=(tag,text,cls)=>{const node=document.createElement(tag);node.textContent=text;if(cls)node.className=cls;return node};
 function render(id,rows){
  const list=document.createDocumentFragment();
- rows.forEach(([title,badge,lines,pills=[]])=>{const a=document.createElement('article');a.append(el('h3',title),el('span',labels[badge] || badge,'badge'));
+ rows.forEach(([title,badge,lines,pills=[],prHref])=>{const a=document.createElement('article'),h=el('h3',title);
+  if(prHref){const link=el('a',title);link.href=prHref;link.rel='noreferrer';h.replaceChildren(link)}a.append(h,el('span',labels[badge] || badge,'badge'));
   lines.filter(Boolean).forEach(v=>a.append(el('p',v)));pills.forEach(v=>a.append(el('span',v,'pill')));list.append(a)});
  if(!rows.length)list.append(el('p','Пока нет.','muted'));$(id).replaceChildren(list);
 }
 function update(s){
+ const board=s.board;$('board-wrap').hidden=!board;
+ render('board',board?board.rows.map(r=>[r.repo+' #'+r.number,boardLabels[r.ci]||'Нет данных CI',['HEAD: '+r.head,'Ревью ACC: '+(r.verdict?boardLabels[r.verdict]:'нет для этого HEAD'),'Открытые замечания: '+(r.openFindings??'нет данных')],[],'https://github.com/'+r.repo+'/pull/'+r.number]):[]);
+ $('board-state').textContent=board?.unavailable.length?'Недоступно: '+board.unavailable.join(', '):'';
+ $('board-viewer').textContent=board?.viewer?'Метка этой сессии: '+board.viewer:'';
  $('missionsCount').textContent=s.missions.length;$('busyCount').textContent=s.agents.filter(a=>a.state==='working').length;$('approvalCount').textContent=s.pendingApprovals.length;
  render('pending',s.pendingApprovals.map(a=>[a.title,a.author,[a.missionTitle,a.description],a.options]));
  render('agents',s.agents.map(a=>[a.name,a.state,[a.currentTask,(!a.enabled?'Отключён':!a.installed?'Недоступен':'')]]));
@@ -163,7 +174,7 @@ async function poll(){
  try{const r=await fetch('/api/status',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(10000)});
   if(r.status===401){document.body.replaceChildren();location.replace('/status');return}
   if(!r.ok)throw Error();update(await r.json());
- }catch{$('updated').textContent='Нет связи. Показаны последние данные.'}
+ }catch{$('board-wrap').hidden=true;render('board',[]);$('board-state').textContent='';$('board-viewer').textContent='';$('updated').textContent='Нет связи. Показаны последние данные.'}
  setTimeout(poll,5000);
 }
 setTimeout(poll,5000);
@@ -223,6 +234,9 @@ export function statusPage(s: PanelData, nonce: string) {
           ],
         }))
       ) +
+      '<div id="board-wrap"'+(s.board?'':' hidden')+'>'+section('board','Открытые PR',(s.board?.rows||[]).map(boardCard))+
+      '<p id="board-state">'+esc(s.board?.unavailable.length?'Недоступно: '+s.board.unavailable.join(', '):'')+
+      '</p><small id="board-viewer">'+esc(s.board?.viewer?'Метка этой сессии: '+s.board.viewer:'')+'</small></div>'+
       '<script nonce="' +
       esc(nonce) +
       '">' +
