@@ -21,6 +21,8 @@ export class BridgeEventWindow {
   private cursor(seq: number) { return `cur_${this.eventEpoch}_${seq}`; }
   get latestCursor() { return this.seq ? this.cursor(this.seq) : null; }
 
+  sequenceOf(eventId:string) { return this.entries.find(x=>x.event.eventId===eventId)?.seq; }
+
   append(data: Record<string, string>): BridgeEvent {
     const seq = ++this.seq;
     const event = { eventId: 'evt_' + randomBytes(8).toString('hex'), name: TASK_EVENT,

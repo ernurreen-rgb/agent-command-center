@@ -1,5 +1,5 @@
 import { getCloudControlToolDefs, isCloudControlTool, PAUSE_GATED_READONLY_TOOLS } from './remoteControl';
-import { BridgeEventWindow, TASK_EVENT } from './bridgeEvents';
+import { BridgeEventWindow, TASK_EVENT, type BridgeEvent } from './bridgeEvents';
 import { redactSecrets } from './driveSync';
 import {
   buildCloudInstructions,
@@ -718,9 +718,25 @@ type SseClient = {
   current(): boolean;
   cleanup(): void;
   send(frame: string): void;
+  seen: WeakSet<BridgeEvent>;
+  lastReplay?:number;
 };
 
+type PendingNotice = {
+  task: DotsTaskRecord; event: BridgeEvent; replayBudget: number;
+  receipts: Map<string,{attempts:number; last:number; sending:boolean}>;
+};
+const REPLAY_COOLDOWN = 30_000;
+const MAX_ATTEMPTS_PER_RECIPIENT = 3;
+const MAX_EXTRA_SENDS_PER_TASK = 64; // A churn of fresh subscriptions/connections must not create an endless wake loop.
+
 export class DotsBridgeServer {
+  // Only actually published, still-pending ordinary tasks are eligible. Receipt-only
+  // notices and standalone leases never enter this index. IDs/cursors are not reissued.
+  private readonly pendingNotices = new Map<string,PendingNotice>();
+  private readonly replaying = new WeakSet<StoredSubscription>();
+  private readonly lastSweep = new WeakMap<StoredSubscription,number>();
+  private readonly recipientKey = new WeakMap<StoredSubscription,string>();
   private readonly eventWindows = { dots: new BridgeEventWindow(), duet: new BridgeEventWindow() };
   private readonly sseClients = { dots: new Set<SseClient>(), duet: new Set<SseClient>() };
   private readonly statePath: string;
@@ -917,11 +933,11 @@ export class DotsBridgeServer {
     }
   }
 
-  private saveState(): void {
+  private saveState(candidate = this.state): void {
     try {
       const tmp = this.statePath + '.' + crypto.randomUUID() + '.tmp';
       try {
-        fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), {mode:0o600,flag:'wx',flush:true});
+        fs.writeFileSync(tmp, JSON.stringify(candidate, null, 2), {mode:0o600,flag:'wx',flush:true});
         fs.renameSync(tmp, this.statePath);
       } finally { fs.rmSync(tmp, {force:true}); }
     } catch {
@@ -1056,6 +1072,7 @@ export class DotsBridgeServer {
     this.isShuttingDown = true;
     this.pendingPortRestart = undefined;
     this.wakeAbort.abort();
+    this.pendingNotices.clear();
     this.panelSessions.clear();
     this.clearReconnectTimer();
     for (const [taskId, waiter] of Array.from(this.waiters.entries())) {
@@ -1307,15 +1324,15 @@ export class DotsBridgeServer {
       dotsSubscriptions: dotsSubs,
       duetSubscriptions: duetSubs,
       pendingTasksCount: allTasks.filter(
-        (t) => t.targetAgent === 'dots' && (t.status === 'pending' || t.status === 'in_progress')
+        (t) => !t.workerOnly && t.targetAgent === 'dots' && (t.status === 'pending' || t.status === 'in_progress')
       ).length,
       duetPendingTasksCount: allTasks.filter(
-        (t) => t.targetAgent === 'duet' && (t.status === 'pending' || t.status === 'in_progress')
+        (t) => !t.workerOnly && t.targetAgent === 'duet' && (t.status === 'pending' || t.status === 'in_progress')
       ).length,
       duetApiKeySet: Boolean(this.state.duetApiKey),
       duetWebhookConfigured: isAllowedRedirectUri((this.settings.duetWebhookUrl || '').trim()),
-      dotsSseClientsCount: this.sseClients.dots.size,
-      duetSseClientsCount: this.sseClients.duet.size,
+      dotsSseClientsCount: [...this.sseClients.dots].filter(c=>c.current()).length,
+      duetSseClientsCount: [...this.sseClients.duet].filter(c=>c.current()).length,
       duetApiKeyPreview: maskApiKey(this.state.duetApiKey),
       lastActivityAt: this.lastActivityAt,
       duetLastActivityAt: this.duetLastActivityAt,
@@ -1786,6 +1803,7 @@ export class DotsBridgeServer {
   cancelTask(id: string, reason: string): boolean {
     const t = this.tasks.get(id);
     if (!t || t.workerOnly || (t.status !== 'pending' && t.status !== 'in_progress')) return false;
+    this.pendingNotices.delete(id);
     t.status = 'aborted';
     t.cancelledAt = new Date().toISOString();
     t.cancelReason = shortPublic(reason, 200, s => this.redactWakeText(s));
@@ -1871,6 +1889,7 @@ export class DotsBridgeServer {
       const waiter = this.waiters.get(taskId);
       if (!waiter) return;
       this.waiters.delete(taskId);
+      this.pendingNotices.delete(taskId);
       record.status = 'completed';
       waiter.resolve({ ok: true, outputText: 'Уведомление закрыто.' });
       this.callbacks.onStatusChanged();
@@ -1890,15 +1909,11 @@ export class DotsBridgeServer {
     const event = this.eventWindows[task.targetAgent].append(Object.fromEntries(
       Object.entries(data).map(([key, value]) => [key, this.redactForSharing(value)])
     ));
+    const notice: PendingNotice = {task,event,receipts:new Map(),replayBudget:MAX_EXTRA_SENDS_PER_TASK};
+    this.pendingNotices.set(task.id,notice);
     const clients = this.sseClients[task.targetAgent];
     if (clients.size) {
-      const notification = { jsonrpc: '2.0', method: 'notifications/message',
-        params: { level: 'info', logger: 'agent-command-center', data: event } };
-      const frame = `event: message\nid: ${event.eventId}\ndata: ${JSON.stringify(notification)}\n\n`;
-      for (const client of clients) {
-        if (client.current()) client.send(frame);
-        else client.cleanup();
-      }
+      for (const client of clients) this.sendStreamNotice(client,notice);
     }
     const tag = task.targetAgent === 'duet' ? '[duet]' : '[dots]';
     const subs = this.state.subscriptions.filter(
@@ -1996,56 +2011,133 @@ export class DotsBridgeServer {
       onProgress?.(
         task.targetAgent === 'duet'
           ? `${tag} Задача поставлена в очередь get_pending_tasks() для Claude Duet. Проверь задачи в Duet или укажи Routine Webhook в Настройках для мгновенного пробуждения.`
-          : `${tag} Задача поставлена в очередь get_pending_tasks(). Нет активных webhook-подписок — попроси свой Dot подписаться на app.message.created или вызвать get_pending_tasks().`
+          : this.getPushReadiness('dots').sse_clients > 0
+            ? `${tag} Задача передана через SSE; доступна в get_pending_tasks().`
+            : `${tag} Нет активной подписки или SSE. Задача в get_pending_tasks(); переподключи Dots или проверь очередь вручную.`
       );
       return;
     }
 
-    const eventId = event.eventId;
-    const timestamp = new Date().toISOString();
-    for (const sub of subs) {
-      if (!this.deliverable(sub, task.targetAgent)) continue;
-      const payload = {
-        eventId,
-        name: 'app.message.created',
-        timestamp,
-        data: {
-          task_id: task.id,
-          mission_id: task.missionId,
-          channel: sub.channel || (task.targetAgent === 'duet' ? 'duet' : 'default'),
-          from: task.from,
-          title: task.title,
-          prompt: task.prompt,
-          ...cloudTaskProjectFields(task),
-          created_at: task.createdAt,
-        },
-        cursor: event.cursor,
-      };
-      const rawBody = JSON.stringify(payload);
-      const tsSec = Math.floor(Date.now() / 1000);
-      const signature = signStandardWebhook(sub.secret, eventId, tsSec, rawBody);
-      try {
-        const res = await postWebhookJson(
-          sub.url,
-          {
-            'webhook-id': eventId,
-            'webhook-timestamp': String(tsSec),
-            'webhook-signature': signature,
-            'X-MCP-Subscription-Id': sub.id,
-          },
-          rawBody
-        );
-        if (res.status >= 200 && res.status < 300) {
-          if (!task.workerOnly && this.deliverable(sub, task.targetAgent)) this.recordVerifiedSuccess(task.targetAgent);
-          const agentLabel = task.targetAgent === 'duet' ? 'Duet' : 'Dot';
-          onProgress?.(`${tag} Отправлено MCP-событие app.message.created → ${sub.id} (ожидаю ответ ${agentLabel}…)`);
-        } else {
-          onProgress?.(`${tag} Webhook ${sub.id} вернул HTTP ${res.status}`);
+    for (const sub of subs) await this.sendTaskCallback(notice,sub,false,onProgress);
+  }
+
+  getPushReadiness(agent: CloudBridgeAgent) {
+    if (!this.runningPort || !this.settings.enabled || this.isShuttingDown || this.waitingForStaticTunnel())
+      return {webhook_subscriptions:0,sse_clients:0,ready:false};
+    const webhook_subscriptions = this.state.subscriptions.filter(s=>s.eventName===TASK_EVENT && this.deliverable(s,agent)).length;
+    const sse_clients = [...this.sseClients[agent]].filter(c=>c.current()).length;
+    return {webhook_subscriptions,sse_clients,ready:webhook_subscriptions+sse_clients>0};
+  }
+
+  private pending(notice:PendingNotice) {
+    const t = notice.task;
+    return !this.isShuttingDown && this.runningPort>0 && this.settings.enabled && !t.workerOnly && t.status==='pending' &&
+      this.pendingNotices.get(t.id)===notice && this.waiters.has(t.id);
+  }
+
+  private sendStreamNotice(client:SseClient, notice:PendingNotice) {
+    if (!client.current()) { client.cleanup(); return; }
+    if (!this.pending(notice) || client.seen.has(notice.event)) return;
+    const event = notice.event;
+    client.seen.add(event);
+    const frame = {jsonrpc:'2.0',method:'notifications/message',params:{level:'info',logger:'agent-command-center',data:event}};
+    client.send(`event: message\nid: ${event.eventId}\ndata: ${JSON.stringify(frame)}\n\n`);
+  }
+
+  private replayStream(agent:CloudBridgeAgent,client:SseClient,lastId?:string) {
+    if (!client.binding || !client.current()) return;
+    if (client.lastReplay!==undefined && Date.now()-client.lastReplay<REPLAY_COOLDOWN) return;
+    client.lastReplay=Date.now();
+    const window = this.eventWindows[agent];
+    let after = lastId && window.sequenceOf(lastId) || 0;
+    if (lastId && !after) for (const {task,event} of this.pendingNotices.values()) {
+      if (task.targetAgent===agent && event.eventId===lastId) {after=Number(event.cursor.split('_').at(-1));break;}
+    }
+    for (const n of this.pendingNotices.values()) if (n.task.targetAgent===agent) {
+      // Retain the resume boundary for later tool calls on this connection, too.
+      if (Number(n.event.cursor.split('_').at(-1))<=after) client.seen.add(n.event);
+      else if (!client.seen.has(n.event) && this.pending(n)) {
+        const attempt=this.admitDelivery(n,'sse:'+client.binding,true);
+        if (attempt) {
+          this.sendStreamNotice(client,n);
+          attempt.sending=false;
         }
-      } catch {
-        onProgress?.(`${tag} Ошибка сети при доставке webhook ${sub.id}.`);
       }
     }
+  }
+
+  private async replaySubscription(agent:CloudBridgeAgent,sub:StoredSubscription) {
+    if (this.replaying.has(sub) || !this.deliverable(sub,agent)) return;
+    const last=this.lastSweep.get(sub);
+    if (last!==undefined && Date.now()-last<REPLAY_COOLDOWN) return;
+    this.lastSweep.set(sub,Date.now());
+    this.replaying.add(sub);
+    try {
+      // Snapshot the finite backlog. New tasks follow the live dispatch path.
+      for (const n of [...this.pendingNotices.values()]) {
+        if (!this.deliverable(sub,agent)) return;
+        if (n.task.targetAgent===agent) await this.sendTaskCallback(n,sub,true);
+      }
+    } finally { this.replaying.delete(sub); }
+  }
+
+  private admitDelivery(notice:PendingNotice,key:string,replay:boolean) {
+    const prior=notice.receipts.get(key), now=Date.now();
+    if (prior && (prior.sending || prior.attempts>=MAX_ATTEMPTS_PER_RECIPIENT || now-prior.last<REPLAY_COOLDOWN)) return;
+    if (replay && notice.replayBudget<=0) return;
+    if (replay) notice.replayBudget--;
+    const attempt={attempts:(prior?.attempts ?? 0)+1,last:now,sending:true};
+    notice.receipts.set(key,attempt);
+    return attempt;
+  }
+
+  private async sendTaskCallback(notice:PendingNotice,sub:StoredSubscription,replay:boolean,onProgress?:(line:string)=>void) {
+    const {task,event}=notice;
+    if (!this.pending(notice) || !this.deliverable(sub,task.targetAgent)) return;
+    const attempt=this.admitDelivery(notice,this.recipientKey.get(sub) ?? sub.id,replay);
+    if (!attempt) return;
+    const {eventId,timestamp}=event;
+    const tag=task.targetAgent==='dots'?'[dots]':'[duet]';
+    const payload = {
+      eventId,
+      name: 'app.message.created',
+      timestamp,
+      data: {
+        task_id: task.id,
+        mission_id: task.missionId,
+        channel: sub.channel || (task.targetAgent === 'duet' ? 'duet' : 'default'),
+        from: task.from,
+        title: task.title,
+        prompt: task.prompt,
+        ...cloudTaskProjectFields(task),
+        created_at: task.createdAt,
+      },
+      cursor: event.cursor,
+    };
+    const rawBody = JSON.stringify(payload);
+    const tsSec = Math.floor(Date.now() / 1000);
+    try {
+      const signature = signStandardWebhook(sub.secret, eventId, tsSec, rawBody);
+      const res = await postWebhookJson(
+        sub.url,
+        {
+          'webhook-id': eventId,
+          'webhook-timestamp': String(tsSec),
+          'webhook-signature': signature,
+          'X-MCP-Subscription-Id': sub.id,
+        },
+        rawBody
+      );
+      if (res.status >= 200 && res.status < 300) {
+        if (!task.workerOnly && this.deliverable(sub, task.targetAgent)) this.recordVerifiedSuccess(task.targetAgent);
+        const agentLabel = task.targetAgent === 'duet' ? 'Duet' : 'Dot';
+        onProgress?.(`${tag} Отправлено MCP-событие app.message.created → ${sub.id} (ожидаю ответ ${agentLabel}…)`);
+      } else {
+        onProgress?.(`${tag} Webhook ${sub.id} вернул HTTP ${res.status}`);
+      }
+    } catch {
+      onProgress?.(`${tag} Ошибка сети при доставке webhook ${sub.id}.`);
+    } finally { attempt.sending=false; }
   }
 
   /** True when the bridge is reachable from the internet (tunnel running or public URL set). */
@@ -2377,7 +2469,7 @@ export class DotsBridgeServer {
       if (res.destroyed || res.writableEnded || res.writableNeedDrain) { cleanup(); return; }
       try { res.write(frame); } catch { cleanup(); }
     };
-    const client = { binding, current, cleanup, send };
+    const client = { binding, current, cleanup, send, seen:new WeakSet<BridgeEvent>() };
     const heartbeat = setInterval(() => {
       if (current()) send(': keepalive\n\n');
       else cleanup();
@@ -2392,7 +2484,11 @@ export class DotsBridgeServer {
       'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive',
     });
     send(': connected\n\n');
-    if (clients && !closed) this.callbacks.onStatusChanged();
+    if (clients && !closed) {
+      const last=req.headers['last-event-id'];
+      this.replayStream(agent,client,typeof last==='string' ? last : undefined);
+      this.callbacks.onStatusChanged();
+    }
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -2829,7 +2925,7 @@ export class DotsBridgeServer {
         if (grantType === 'refresh_token') {
           const rt = params.refresh_token || '';
           const existing = this.state.tokens.find((t) => t.refreshToken === rt);
-          if (!addressCurrent() || !existing || existing.scope === WORKER_SCOPE || !this.generalResource(existing) ||
+          if (!addressCurrent() || !existing || existing.scope === WORKER_SCOPE || existing.role === 'worker' || !this.generalResource(existing) ||
               (params.resource !== undefined && params.resource !== existing.resource) || (params.scope !== undefined && params.scope !== existing.scope)) {
             this.sendJson(res, 400, { error: 'invalid_grant', error_description: 'Unknown refresh_token' });
             return;
@@ -2845,10 +2941,23 @@ export class DotsBridgeServer {
           }
           const accessToken = `acc_at_${crypto.randomBytes(24).toString('hex')}`;
           const expiresIn = 30 * 24 * 3600;
-          existing.accessToken = accessToken;
-          existing.expiresAt = Date.now() + expiresIn * 1000;
+          const oldBinding = 'oauth:' + this.fingerprint(existing);
+          const rotated = {...existing,accessToken,expiresAt:Date.now()+expiresIn*1000};
+          const newBinding = 'oauth:' + this.fingerprint(rotated);
+          const next = {...this.state,tokens:this.state.tokens.map(t=>t===existing ? rotated : t),
+            subscriptions:this.state.subscriptions.map(sub=>{
+              if (sub.worker || sub.binding!==oldBinding || (sub.owner && sub.owner!==oldBinding) ||
+                  !this.generalResource(existing,sub.agent ?? 'dots') || !(Date.parse(sub.refreshBefore)>Date.now())) return sub;
+              const replacement = {...sub,binding:newBinding,...(sub.owner ? {owner:newBinding} : {})};
+              this.recipientKey.set(replacement,this.recipientKey.get(sub) ?? sub.id);
+              return replacement;
+            })};
+          // A failed write must not leave a half-migrated live grant. Old in-flight
+          // callbacks reference the replaced object and fail the membership check.
+          this.saveState(next);
+          this.state = next;
           this.closeSseClients();
-          this.saveState();
+          this.callbacks.onStatusChanged();
 
           this.sendJson(res, 200, {
             access_token: accessToken,
@@ -3105,6 +3214,10 @@ export class DotsBridgeServer {
       }
       const toolName = params.name;
       const args = input as Record<string, unknown>;
+      if (!worker && toolName==='get_connection_status' && binding && current()) {
+        for (const sub of this.state.subscriptions) if (sub.binding===binding) void this.replaySubscription(cloudAgent,sub);
+        for (const client of this.sseClients[cloudAgent]) if (client.binding===binding) this.replayStream(cloudAgent,client);
+      }
       const result = await (worker ? (WORKER_TOOLS.includes(toolName) && this.acceptsWorker(worker) ?
         this.callbacks.onWorkerTool?.(worker, toolName, args) ?? {ok:false} : {ok:false, error:'Worker tool not available.'}) :
         this.executeTool(toolName, args, cloudAgent, duetCredential, owner, current, readonlyHttp));
@@ -3219,28 +3332,18 @@ export class DotsBridgeServer {
 
       if (!current() || (owner && !this.validOwner(owner)) || (worker && !canSubscribe())) return {jsonrpc:'2.0', id, error:{code:-32001, message:'Worker grant unavailable.'}};
       // Replace previous subscription with same agent + URL + eventName to avoid duplicates
-      this.state.subscriptions = this.state.subscriptions.filter(
-        (s) =>
-          !(
-            (s.agent ?? 'dots') === cloudAgent &&
+      const same=(s:StoredSubscription)=>(s.agent ?? 'dots') === cloudAgent &&
             s.binding === binding && s.owner === owner && s.worker === worker && (worker || s.url === callbackUrl) &&
-            s.eventName === eventName
-          )
-      );
-      this.state.subscriptions.push({
-        id: subId,
-        agent: cloudAgent,
-        scoped: duetCredential || dotsCredential,
-        worker, owner, binding,
-        eventName,
-        channel,
-        url: callbackUrl,
-        secret,
-        createdAt: now.toISOString(),
-        refreshBefore,
-      });
-      this.saveState();
+            s.eventName === eventName;
+      const previous=this.state.subscriptions.find(same);
+      const sub:StoredSubscription = {id:subId,agent:cloudAgent,scoped:duetCredential || dotsCredential,
+        worker,owner,binding,eventName,channel,url:callbackUrl,secret,createdAt:now.toISOString(),refreshBefore};
+      if (previous) this.recipientKey.set(sub,this.recipientKey.get(previous) ?? previous.id);
+      const next={...this.state,subscriptions:[...this.state.subscriptions.filter(s=>!same(s)),sub]};
+      this.saveState(next);
+      this.state=next;
       this.callbacks.onStatusChanged();
+      if (!worker) void this.replaySubscription(cloudAgent,sub);
 
       return {
         jsonrpc: '2.0',
@@ -3324,6 +3427,9 @@ export class DotsBridgeServer {
       return {
         connected: true,
         agent: cloudAgent,
+        pending_tasks_count: [...this.pendingNotices.values()].filter(n=>n.task.targetAgent===cloudAgent && this.pending(n)).length,
+        push: this.getPushReadiness(cloudAgent),
+        pending_tasks_tool: 'get_pending_tasks',
         bridge: this.getStatus(),
         team,
         ...(instructions ? { system_instructions: instructions } : {}),
@@ -3367,6 +3473,7 @@ export class DotsBridgeServer {
       if (!task || task.targetAgent !== cloudAgent || !this.waiters.has(taskId) || task.workerOnly) {
         return { ok: false, error: `Unknown task_id: ${taskId}` };
       }
+      this.pendingNotices.delete(taskId);
       task.status = 'in_progress';
       if (message) {
         if (!task.workerOnly) task.progressLines.push(message);
@@ -3385,6 +3492,7 @@ export class DotsBridgeServer {
         return { ok: false, error: `Unknown task_id: ${taskId}` };
       }
 
+      this.pendingNotices.delete(taskId);
       task.status = status;
       if (!task.workerOnly) task.response = response;
       const waiter = this.waiters.get(taskId);

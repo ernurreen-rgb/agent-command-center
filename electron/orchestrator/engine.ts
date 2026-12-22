@@ -707,6 +707,7 @@ export class OrchestratorEngine {
     };
     if (st.running && (st.dotsSseClientsCount ?? 0) > 0)
       this.cliStatuses.dots.version += ' · SSE';
+    else if (st.running && !dotsSubCount) this.cliStatuses.dots.version += ' · нужен опрос';
     this.authQuotas.dots = {
       agent: 'dots',
       checkedAt: nowIso,
@@ -809,6 +810,7 @@ export class OrchestratorEngine {
       const state = observedAgentStatus(settings.agents[id].enabled, this.cliStatuses[id].installed,
         visible ? agent.liveState : 'idle', this.authQuotas[id], history.get(id), now, visible ? live.errorAt : undefined);
       return {...agent, ...state,
+        ...(id==='dots' ? {push:this.dotsBridge.getPushReadiness('dots')} : {}),
         currentTask: visible ? agent.currentTask : null,
         // Work already reported by the team inventory remains busy, even during recovery.
         ...(id === 'dots' && !!agent.active_tasks?.length ? {liveState:'working',availability:{...state.availability,state:'busy'}} : {})};
