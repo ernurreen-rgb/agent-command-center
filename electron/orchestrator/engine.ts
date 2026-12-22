@@ -62,6 +62,7 @@ import {
 import { LocalBridgeServer } from './bridgeServer';
 import { inspectMissionContext } from './contextInspector';
 import { DotsBridgeServer, type DuetWakeResult, projectNameFromPath, type CloudBridgeAgent, type ReadonlyHttpRequest } from './dotsBridge';
+import { MissionScratch, scratchInstruction } from './missionScratch';
 import { runCliAgent, type RunAgentResult } from './runners';
 import {
   createMissionWorktree,
@@ -174,6 +175,7 @@ export class OrchestratorEngine {
   }
 
   private readonly store: StateStore;
+  private readonly scratch: MissionScratch;
   readonly mergeQueue:MergeQueue;
   private readonly bridge: LocalBridgeServer;
   private readonly dotsBridge: DotsBridgeServer;
@@ -231,6 +233,14 @@ export class OrchestratorEngine {
     bridgeResourcesDir?: string
   ) {
     this.store = new StateStore(dataDir);
+    this.scratch = new MissionScratch(dataDir, () => {
+      const missions = this.store.getMissions();
+      return {
+        projects: [this.store.getSettings().projectPath, ...Object.keys(this.store.getProjectContexts()),
+          ...missions.map(m => m.projectPath)],
+        worktrees: missions.flatMap(m => m.worktreePath ? [m.worktreePath] : []),
+      };
+    });
     this.readonlyAuditDir = path.join(dataDir, 'readonly-audit');
     this.runLogger = new RunLogger(value => this.cleanPublicText(value), () => {
       if (!this.isShutdown) this.emitSnapshot();
@@ -393,6 +403,7 @@ export class OrchestratorEngine {
       () => this.dotsBridge.hasReverseDelegation() || this.dotsBridge.getStatus().pendingTasksCount > 0 ||
         (this.lanes.busy('dots') || ['working','waiting_approval'].includes(this.liveAgents.dots.state)),
       () => this.emitSnapshot(), s => this.cleanPublicText(s), m => {
+        this.scratch.finish(m.id);
         const current=()=>!this.isShutdown && this.store.getSettings().remoteControl.paused === false &&
           this.store.getSettings().remoteControl.wakeDuetOnEvents && this.store.getMission(m.id)?.standalone?.phase===m.standalone?.phase;
         if (current()) this.dispatchMissionWake(m, 'Open the mission feed for the result.',
@@ -675,6 +686,11 @@ export class OrchestratorEngine {
     for (const missionId of toAbort) {
       this.abortMission(missionId);
     }
+    // An undecided acceptance is durable. Transfer only idle scratch, never a live
+    // process's directory, so restart can accept or request changes without losing files.
+    for (const m of this.store.getMissions()) {
+      if (m.status === 'waiting_approval' && m.approvals.some(a => isOpenAcceptance(m, a))) this.scratch.handoffIdle(m.id);
+    }
     this.dotsBridge.shutdown();
     this.bridge.stop();
     this.store.flushSync();
@@ -683,7 +699,7 @@ export class OrchestratorEngine {
     const settledPrep = Promise.allSettled(preparing).then(() => {
       if (preparing.length) this.store.flushSync();
     });
-    return Promise.allSettled([checksClosed, logs, settledPrep, ...this.pendingProjectReads]).then(() => undefined);
+    return Promise.allSettled([checksClosed, logs, settledPrep, ...this.pendingProjectReads]).then(() => this.scratch.settled());
   }
 
   private syncDotsStatusIntoAgentMaps(): void {
@@ -2117,6 +2133,7 @@ export class OrchestratorEngine {
         const removed = await removeMissionWorktree(mission.projectPath, mission.worktreePath, mission.worktreeBranch);
         if (!removed.ok) return false; // Keep the record so the owner can recover local changes.
       }
+      this.scratch.finish(missionId);
       const deleted = this.store.deleteMission(missionId);
       this.emitSnapshot();
       return deleted;
@@ -2129,6 +2146,7 @@ export class OrchestratorEngine {
     const direct = this.store.getMission(missionId);
     if (direct && !direct.standalone && !this.isShutdown && !this.deleting.has(missionId) &&
         ['completed','failed','blocked','aborted'].includes(direct.status)) {
+      this.scratch.finish(missionId);
       // Terminal recovery only abandons residual Dots work, not other agents or prior decisions.
       return this.abandonDotsTasks(direct, 'Stop requested');
     }
@@ -2654,6 +2672,19 @@ export class OrchestratorEngine {
     if (wt.fallbackDirect) mission.workspaceMode = 'direct';
   }
 
+  private async withMissionScratch(
+    m: Mission, agent: AgentId, base: string,
+    launch: (prompt: string, scratchDir?: string) => Promise<RunAgentResult>
+  ) {
+    // A standalone worker sees only the exact consented text, never host data paths.
+    if (m.dotsWorkerOnly || m.standalone) return launch(base);
+    const lease = this.scratch.acquire(m.id);
+    try {
+      const rule = scratchInstruction(lease.dir, agent === 'dots' || agent === 'duet');
+      return await launch(base + '\n\n' + rule, lease.dir);
+    } finally { lease.release(); }
+  }
+
   private async executeDirectTurn(missionId: string, directive: DirectiveItem, canRetry:boolean): Promise<AgentId|void> {
     const mission = this.store.getMission(missionId);
     if (!mission || !directive.targetAgent) return;
@@ -2715,7 +2746,7 @@ export class OrchestratorEngine {
       settings.agents[target].effort
     );
 
-    const result = await (target === 'dots' || target === 'duet'
+    const result = await this.withMissionScratch(mission, target, prompt, (prompt, scratchDir) => target === 'dots' || target === 'duet'
         ? this.runCloudAgentTurn({
             targetAgent: target,
             missionId,
@@ -2726,6 +2757,7 @@ export class OrchestratorEngine {
             runLog,
           })
         : runCliAgent({
+            scratchDir,
             agent: target,
             cliStatus: this.cliStatuses[target],
             prompt,
@@ -3165,7 +3197,7 @@ ${directiveBody}`;
       settings.agents[chief].effort
     );
 
-    const result = await (chief === 'dots' || chief === 'duet'
+    const result = await this.withMissionScratch(mission, chief, prompt, (prompt, scratchDir) => chief === 'dots' || chief === 'duet'
         ? this.runCloudAgentTurn({
             targetAgent: chief,
             missionId,
@@ -3176,6 +3208,7 @@ ${directiveBody}`;
             runLog,
           })
         : runCliAgent({
+            scratchDir,
             agent: chief,
             cliStatus: this.cliStatuses[chief],
             prompt,
@@ -3491,7 +3524,7 @@ ${directiveBody}`;
         settings.agents[target].effort
       );
 
-      const result = await (target === 'dots' || target === 'duet'
+      const result = await this.withMissionScratch(mission, target, workerPrompt, (workerPrompt, scratchDir) => target === 'dots' || target === 'duet'
           ? this.runCloudAgentTurn({
               targetAgent: target,
               missionId: mission.id,
@@ -3502,6 +3535,7 @@ ${directiveBody}`;
               runLog,
             })
           : runCliAgent({
+              scratchDir,
               agent: target,
               cliStatus: this.cliStatuses[target],
               prompt: workerPrompt,
@@ -3999,6 +4033,7 @@ ${directiveBody}`;
 
   private notifyTerminal(m: Mission, body = ''): void {
     if (!['completed', 'aborted', 'failed', 'blocked'].includes(m.status)) return;
+    this.scratch.finish(m.id);
     this.abandonDotsTasks(m, 'Mission ' + m.status);
     if (this.isShutdown) return;
     const key = (m.directives.at(-1)?.id ?? m.pipeline?.directiveId ?? 'initial') + ':' + m.status;
