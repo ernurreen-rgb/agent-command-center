@@ -705,6 +705,8 @@ export class OrchestratorEngine {
         ? st.mcpEndpointUrl || st.localUrl
         : 'Включи встроенный MCP-мост в Настройках',
     };
+    if (st.running && (st.dotsSseClientsCount ?? 0) > 0)
+      this.cliStatuses.dots.version += ' · SSE';
     this.authQuotas.dots = {
       agent: 'dots',
       checkedAt: nowIso,
@@ -746,6 +748,8 @@ export class OrchestratorEngine {
         ? st.duetEndpointUrl || (st.localUrl ? `${st.localUrl}/mcp/duet` : '')
         : 'Включи встроенный MCP-мост в Настройках',
     };
+    if (st.running && (st.duetWebhookConfigured || duetSubCount > 0 || (st.duetSseClientsCount ?? 0) > 0))
+      this.cliStatuses.duet.version += ' · Push ✓';
     this.authQuotas.duet = {
       agent: 'duet',
       checkedAt: nowIso,
@@ -1616,6 +1620,15 @@ export class OrchestratorEngine {
     this.syncDotsStatusIntoAgentMaps();
     this.emitSnapshot();
     return { ok: true };
+  }
+
+  async testDuetWebhook(): Promise<{ ok: boolean; status?: number; message: string; sessionUrl?: string }> {
+    try {
+      return await this.dotsBridge.testDuetWebhook();
+    } finally {
+      this.syncDotsStatusIntoAgentMaps();
+      this.emitSnapshot();
+    }
   }
 
   generateDuetApiKey(): { ok: boolean; apiKey: string } {

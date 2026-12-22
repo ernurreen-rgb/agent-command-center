@@ -144,6 +144,10 @@ export interface DotsBridgeStatus {
   duetSubscriptions: DotsSubscriptionSummary[];
   pendingTasksCount: number;
   duetPendingTasksCount: number;
+  /** Push transports, not evidence of OAuth login or agent availability. */
+  duetWebhookConfigured?: boolean;
+  dotsSseClientsCount?: number;
+  duetSseClientsCount?: number;
   duetApiKeySet: boolean;
   duetApiKeyPreview?: string;
   lastActivityAt?: string;

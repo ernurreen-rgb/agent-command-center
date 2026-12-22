@@ -109,6 +109,7 @@ const api = {
   configureNgrokToken: (token: string) => ipcRenderer.invoke('cc:configure-ngrok-token', token),
   revokeDotsConnections: (scope?: 'all' | 'dots' | 'duet') =>
     ipcRenderer.invoke('cc:revoke-dots-connections', scope),
+  testDuetWebhook: () => ipcRenderer.invoke('cc:test-duet-webhook'),
   generateDuetApiKey: () => ipcRenderer.invoke('cc:generate-duet-api-key'),
   revokeDuetApiKey: () => ipcRenderer.invoke('cc:revoke-duet-api-key'),
 

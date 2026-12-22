@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -18,6 +18,7 @@ import {
   type AgentId,
   type AppSettings,
   type CliStatus,
+  type CommandCenterApi,
   type DotsBridgeStatus,
   type EffortLevel,
   type ModelOption,
@@ -49,6 +50,90 @@ const AGENTS: AgentId[] = ['claude', 'codex', 'antigravity', 'dots', 'duet'];
 // "Reset to default" restore the pre-PR #1 Duet prompt that does not mention the new tools).
 const DUET_SETUP_PROMPT = DEFAULT_DUET_SYSTEM_PROMPT;
 const DOT_SETUP_PROMPT = DEFAULT_DOTS_SYSTEM_PROMPT;
+
+// Only a renderer action can open a returned link; never pass a path or non-HTTPS
+// scheme to openExternalUrl (which also supports local files in other workflows).
+function sessionLink(value: string | undefined): string | undefined {
+  if (!value || /[?#\s\\]/.test(value)) return;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password) return url.href;
+  } catch { /* no session link */ }
+}
+
+type WebhookResult = Awaited<ReturnType<CommandCenterApi['testDuetWebhook']>>;
+export function DuetWebhookSettings({ cfg, onUpdateSettings }: {
+  cfg: AppSettings['dotsBridge'];
+  onUpdateSettings: SettingsModalProps['onUpdateSettings'];
+}) {
+  const savedUrl = cfg.duetWebhookUrl ?? '';
+  const savedToken = cfg.duetWebhookToken ?? '';
+  const [draft, setDraft] = useState<{ url: string; token: string } | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<WebhookResult | null>(null);
+  const requestSeq = useRef(0);
+  const inFlight = useRef(false);
+  const url = draft?.url ?? savedUrl;
+  const token = draft?.token ?? savedToken;
+
+  // The parent saves via IPC on each change. Older snapshots may arrive while
+  // typing: keep both edited fields together and test only the acknowledged pair.
+  useLayoutEffect(() => {
+    setDraft(d => d?.url === savedUrl && d.token === savedToken ? null : d);
+    setResult(null);
+    return () => { requestSeq.current++; };
+  }, [savedUrl, savedToken]);
+
+  const edit = (next: { url: string; token: string }) => {
+    requestSeq.current++;
+    setResult(null);
+    setDraft(next.url === savedUrl && next.token === savedToken ? null : next);
+    onUpdateSettings({ dotsBridge: { ...cfg, duetWebhookUrl: next.url, duetWebhookToken: next.token } });
+  };
+  const pendingSave = url !== savedUrl || token !== savedToken;
+  const testWebhook = async () => {
+    if (!url.trim() || pendingSave || inFlight.current) return;
+    const seq = ++requestSeq.current;
+    inFlight.current = true;
+    setTesting(true);
+    setResult(null);
+    try {
+      const response = await window.commandCenter.testDuetWebhook();
+      if (seq === requestSeq.current) setResult(response);
+    } catch {
+      if (seq === requestSeq.current) setResult({ ok: false, message: 'Не удалось проверить webhook.' });
+    } finally {
+      inFlight.current = false;
+      setTesting(false);
+    }
+  };
+  const link = result?.ok ? sessionLink(result.sessionUrl) : undefined;
+  const field = 'px-2.5 py-1.5 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#E2E1DC] dark:border-[#3A3935] text-[11px] font-code focus:outline-none focus:border-[#B25480]';
+  return (
+    <div className="space-y-1.5">
+      <div className="text-[11px] text-[#5C5B57] dark:text-[#BDBCB4]">Webhook пробуждения Claude Duet (необязательно)</div>
+      <p className="text-[11px] text-[#7A7974]">Вставь URL и токен API-триггера Routine. Заголовки anthropic-version и anthropic-beta ACC добавит сам. Тест отправляет один запрос и может запустить сессию.</p>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+        <input type="text" aria-label="URL webhook Duet" value={url} onChange={e => edit({ url: e.target.value, token })}
+          placeholder="https://api.anthropic.com/v1/claude_code/routines/.../fire" className={field} />
+        <input type="password" aria-label="Токен webhook Duet" value={token} onChange={e => edit({ url, token: e.target.value })}
+          placeholder="Bearer token триггера (если нужен)" className={field} />
+      </div>
+      <div className="flex flex-wrap items-center gap-3 text-[11px]">
+        <button type="button" disabled={testing || pendingSave || !url.trim()} onClick={() => void testWebhook()}
+          className="rounded border px-2 py-1 cursor-pointer disabled:cursor-default disabled:opacity-50">
+          {testing ? 'Проверка…' : 'Тест webhook'}
+        </button>
+        <button type="button" className="underline cursor-pointer"
+          onClick={() => void window.commandCenter.openExternalUrl('https://claude.ai/code/routines')}>Создать Routine ↗</button>
+      </div>
+      {result && <div role="status" className={result.ok ? 'text-[11px] text-[#2F7A57] dark:text-[#7CD3A8]' : 'text-[11px] text-[#B84A39] dark:text-[#E28F72]'}>
+        {result.message}{link && <button type="button" className="ml-2 underline cursor-pointer"
+          onClick={() => void window.commandCenter.openExternalUrl(link)}>Открыть сессию ↗</button>}
+      </div>}
+    </div>
+  );
+}
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
@@ -838,6 +923,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             Подписки: <strong className="text-[#1F1F1E] dark:text-[#ECEBE4]">{dotsStatus?.duetSubscriptions?.length}</strong>
                           </>
                         )}
+                        {dotsStatus?.running && (dotsStatus.duetWebhookConfigured ||
+                          (dotsStatus.duetSubscriptions?.length ?? 0) > 0 || (dotsStatus.duetSseClientsCount ?? 0) > 0) && (
+                          <strong className="ml-2 rounded bg-[#EAF6F0] dark:bg-[#1D3228] px-1.5 py-0.5 text-[#2F7A57] dark:text-[#7CD3A8]"
+                            title="Настроен webhook, есть подписка или открыто SSE-соединение Duet">Push ✓</strong>
+                        )}
                         {dotsStatus?.duetApiKeySet && (
                           <>
                             {' · '}
@@ -990,36 +1080,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           onChange={e => onUpdateSettings({ dotsBridge: { ...dotsCfg, notifyOnMissionFinish: e.target.checked } })} />
                         Уведомлять о завершении миссии или ожидании решения
                       </label>
-                      {/* Optional Claude Routine /fire wake-up webhook */}
-                      <div className="space-y-1.5">
-                        <div className="text-[11px] text-[#5C5B57] dark:text-[#BDBCB4]">
-                          Webhook-триггер пробуждения (опционально · например Claude Routine `/fire`)
-                        </div>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                          <input
-                            type="text"
-                            value={dotsCfg.duetWebhookUrl || ''}
-                            onChange={(e) =>
-                              onUpdateSettings({
-                                dotsBridge: { ...dotsCfg, duetWebhookUrl: e.target.value },
-                              })
-                            }
-                            placeholder="https://api.anthropic.com/v1/claude_code/routines/.../fire"
-                            className="px-2.5 py-1.5 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#E2E1DC] dark:border-[#3A3935] text-[11px] font-code focus:outline-none focus:border-[#B25480]"
-                          />
-                          <input
-                            type="password"
-                            value={dotsCfg.duetWebhookToken || ''}
-                            onChange={(e) =>
-                              onUpdateSettings({
-                                dotsBridge: { ...dotsCfg, duetWebhookToken: e.target.value },
-                              })
-                            }
-                            placeholder="Bearer token триггера (если нужен)"
-                            className="px-2.5 py-1.5 rounded-lg bg-[#F7F7F5] dark:bg-[#262523] border border-[#E2E1DC] dark:border-[#3A3935] text-[11px] font-code focus:outline-none focus:border-[#B25480]"
-                          />
-                        </div>
-                      </div>
+                      <DuetWebhookSettings cfg={dotsCfg} onUpdateSettings={onUpdateSettings} />
                     </div>
                   )}
 

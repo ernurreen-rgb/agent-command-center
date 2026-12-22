@@ -893,6 +893,14 @@ function registerIpcHandlers(): void {
     return engine?.revokeDotsConnections(scope);
   });
 
+  ipcMain.handle('cc:test-duet-webhook', (event) => {
+    const rendererUrl = process.env.VITE_DEV_SERVER_URL
+      ? new URL(process.env.VITE_DEV_SERVER_URL).href : pathToFileURL(path.join(app.getAppPath(), 'dist', 'index.html')).href;
+    if (!engine || !trustedQueueFrame(event.sender, event.senderFrame, mainWindow, rendererUrl))
+      return { ok: false, message: 'Проверка доступна только из настроек ACC.' };
+    return engine.testDuetWebhook();
+  });
+
   ipcMain.handle('cc:generate-duet-api-key', () => {
     return engine?.generateDuetApiKey();
   });
