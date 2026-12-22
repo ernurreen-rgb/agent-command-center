@@ -793,6 +793,18 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect(await status()).toEqual(before);
   });
 
+  it('keeps Dots unknown after a successful private worker reply', async () => {
+    const status = async () => (await control('get_team_status')).agents.find((a:{id:string})=>a.id==='dots');
+    const before = await status();
+    expect(before.availability.state).toBe('unknown');
+    const w = await connect(), task = await submit('private-success');
+    expect((await wt(w,'get_pending_tasks')).count).toBe(1);
+    expect((await claim(w,task.task_id)).claimed).toBe(true);
+    expect((await wt(w,'reply_to_task',{task_id:task.task_id,response:'synthetic private reply'})).delivered).toBe(true);
+    expect(engine.getSnapshot().dotsStatus.lastActivityAt).toBeUndefined();
+    expect(await status()).toEqual(before);
+  });
+
   it('uses a localhost worker grant for consent, queue eligibility and authenticated worker RPC', async () => {
     const localhost = base.replace('127.0.0.1', 'localhost');
     const worker = await connect('/mcp/worker', localhost, localhost);

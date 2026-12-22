@@ -33,7 +33,7 @@ import type {
 import { ACCEPT, REJECT, REQUEST_FIXES, reviewSettings, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { FINISH_EVENTS, missionNotice, noticeText, publicMissionTitle, publicApprovalDescription, shortPublic } from './missionNotice';
 import { AgentLanes } from './agentLanes';
-import { availability, runSignals } from './agentAvailability';
+import { noteSuccess, observedAgentStatus, runSignals } from './agentAvailability';
 import { ACC_REPOSITORY, boundPr, isAccProject, readOpenAccPr, syncOpenBranch, verifiedMissionBranch } from './prAutoSync';
 import { createPrStatusReader } from './prStatus';
 import {allowed as boardAllowed,createBoardReader,reviewedSource,parseReview,reviewFormat,PUBLIC_REPO} from './prBoard';
@@ -292,13 +292,17 @@ export class OrchestratorEngine {
         this.syncDotsStatusIntoAgentMaps();
         this.emitSnapshot();
       },
+      onCloudSuccess: (agent, previous) => {
+        const live = this.liveAgents[agent];
+        if (!previous || (live.state === 'error' && (!live.errorAt || previous <= live.errorAt))) this.emitSnapshot();
+      },
       onPanelBoardAllowed:(repo,viewer)=>boardAllowed(repo,this.store.getSettings().prBoard,viewer),
       onGetStatusPanel: async viewer => {
         this.syncDotsStatusIntoAgentMaps();
         const config=()=>this.store.getSettings().prBoard;
         const board=boardAllowed(PUBLIC_REPO,config(),viewer)?await this.readBoard(config,viewer,()=>this.store.getMissions()):undefined;
         const visible=this.store.getMissions().filter(m=>!m.dotsWorkerOnly && !m.privateBoardMission && !m.reports.some(r=>r.prReview && r.prReview.repo!==PUBLIC_REPO));
-        return buildPanelData({ board,missions:visible,live:this.liveAgents,cli:this.cliStatuses,
+        return buildPanelData({ board,missions:visible,live:this.agentLiveView(),cli:this.cliStatuses,
           config:this.store.getSettings().agents,remotePaused:this.store.getSettings().remoteControl.paused,
           clean:s=>this.cleanPublicText(s),mergeQueue:this.mergeQueue.list() });
       },
@@ -767,7 +771,7 @@ export class OrchestratorEngine {
       authQuotas: this.authQuotas,
       missions: this.store.getMissions(),
       mergeQueue:this.mergeQueue.list(),
-      liveAgents: this.liveAgents,
+      liveAgents: this.agentLiveView(),
       projectContexts: this.store.getProjectContexts(),
       dotsStatus: this.dotsBridge.getStatus(),
       bridgePort: this.bridge.port,
@@ -2698,7 +2702,7 @@ export class OrchestratorEngine {
       const next=await this.fallbackFor(target, freshMission, result.failureKind);
       if (this.isShutdown || this.store.getMission(missionId)!==freshMission || this.cancelledRuns.has(runLog)) return;
       if (next) {
-        this.liveAgents[target]={agent:target,state:'error'};
+        this.liveAgents[target]={agent:target,state:'error',errorAt:runLog.finishedAt};
         this.store.upsertMission(freshMission); this.emitSnapshot();
         return next;
       }
@@ -2740,6 +2744,7 @@ export class OrchestratorEngine {
     this.liveAgents[target] = {
       agent: target,
       state: result.ok || result.aborted ? 'idle' : 'error',
+      errorAt: result.ok || result.aborted ? undefined : runLog.finishedAt,
     };
     this.emitSnapshot();
     if (!result.aborted) {
@@ -3142,7 +3147,7 @@ ${directiveBody}`;
       const next=await this.fallbackFor(chief, freshMission, result.failureKind);
       if (this.isShutdown || this.store.getMission(missionId)!==freshMission || this.cancelledRuns.has(runLog)) return;
       if (next) {
-        this.liveAgents[chief]={agent:chief,state:'error'};
+        this.liveAgents[chief]={agent:chief,state:'error',errorAt:runLog.finishedAt};
         this.store.upsertMission(freshMission); this.emitSnapshot();
         return next;
       }
@@ -3200,6 +3205,7 @@ ${directiveBody}`;
     this.liveAgents[chief] = {
       agent: chief,
       state: result.ok || result.aborted ? 'idle' : 'error',
+      errorAt: result.ok || result.aborted ? undefined : runLog.finishedAt,
     };
     this.workersUsedInTurn.delete(missionId);
     this.reportSubmittedInTurn.delete(missionId);
@@ -3495,7 +3501,8 @@ ${directiveBody}`;
       }
 
       if (this.liveAgents[target]?.runId === runId) {
-        this.liveAgents[target] = { agent: target, state: result.ok || stopped ? 'idle' : 'error' };
+        this.liveAgents[target] = { agent: target, state: result.ok || stopped ? 'idle' : 'error',
+          errorAt:result.ok || stopped ? undefined : runLog.finishedAt };
       }
       this.emitSnapshot();
 
@@ -3661,26 +3668,49 @@ ${directiveBody}`;
     });
   }
 
+  private agentSignals() {
+    const history = runSignals(this.store.getMissions());
+    for (const id of ['dots','duet'] as const) {
+      const signal = history.get(id) ?? {};
+      noteSuccess(signal, this.dotsBridge.getVerifiedSuccess(id));
+      history.set(id, signal);
+    }
+    return history;
+  }
+
+  private agentLiveView(): Record<AgentId,LiveAgentState> {
+    if (!ALL_AGENTS.some(id=>this.liveAgents[id].state==='error')) return this.liveAgents;
+    const history = this.agentSignals(), agents = {...this.liveAgents};
+    for (const id of ALL_AGENTS) {
+      const live = agents[id];
+      if (live.state !== 'error') continue;
+      const {liveState} = observedAgentStatus(this.store.getSettings().agents[id].enabled, this.cliStatuses[id].installed,
+        live.state, this.authQuotas[id], history.get(id), Date.now(), live.errorAt);
+      if (liveState !== live.state) agents[id] = {agent:id,state:liveState};
+    }
+    return agents;
+  }
+
   private async handleGetTeamStatus(missionId: string): Promise<unknown> {
-    const history = runSignals(this.store.getMissions().filter(m => !m.dotsWorkerOnly));
+    const history = this.agentSignals();
     const mission = this.store.getMission(missionId);
-    const settings = this.store.getSettings();
+    const settings = this.store.getSettings(), now = Date.now();
+    const publicMission = mission?.dotsWorkerOnly || mission?.standalone ? undefined : mission;
     return {
-      missionId,
-      chiefAgent: mission?.chiefAgent ?? settings.chiefAgent,
-      workspaceMode: mission?.workspaceMode ?? settings.workspaceMode,
-      cwd: mission ? this.getMissionCwd(mission) : settings.projectPath,
-      agents: ALL_AGENTS.map((id) => ({
-        id,
-        name: this.cliStatuses[id].name,
-        installed: this.cliStatuses[id].installed,
-        enabled: settings.agents[id].enabled,
-        role: settings.agents[id].role,
-        queue_length: this.lanes.length(id),
-        liveState: this.liveAgents[id].state,
-        currentTask: this.liveAgents[id].currentTask ? shortPublic(this.liveAgents[id].currentTask, 200, s => this.cleanPublicText(s)) : null,
-        availability: availability(settings.agents[id].enabled, this.cliStatuses[id].installed, this.liveAgents[id].state, this.authQuotas[id], history.get(id)),
-      })),
+      missionId: publicMission?.id ?? '',
+      chiefAgent: publicMission?.chiefAgent ?? settings.chiefAgent,
+      workspaceMode: publicMission?.workspaceMode ?? settings.workspaceMode,
+      cwd: publicMission ? this.getMissionCwd(publicMission) : settings.projectPath,
+      agents: ALL_AGENTS.map(id => {
+        const live = this.liveAgents[id], cfg=settings.agents[id], cli=this.cliStatuses[id];
+        const m = live.missionId ? this.store.getMission(live.missionId) : undefined;
+        const visible = !m?.dotsWorkerOnly && !m?.standalone;
+        const state = observedAgentStatus(cfg.enabled, cli.installed, visible ? live.state : 'idle',
+          this.authQuotas[id], history.get(id), now, visible ? live.errorAt : undefined);
+        return {id,name:cli.name,installed:cli.installed,enabled:cfg.enabled,role:cfg.role,
+          queue_length:this.lanes.length(id),...state,
+          currentTask:visible && live.currentTask ? shortPublic(live.currentTask, 200, s => this.cleanPublicText(s)) : null};
+      }),
     };
   }
 
