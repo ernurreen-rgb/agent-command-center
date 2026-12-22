@@ -42,7 +42,8 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
   let hooks:http.Server[] = [];
   const approve=vi.fn(async()=>true);
   const connectionConsent=vi.fn(async()=>true);
-  const newEngine=()=>new OrchestratorEngine(dir,dir,{onSnapshotChanged:()=>{},onStreamEvent:()=>{},onNotify:()=>{},
+  const snapshots = new EventEmitter();
+  const newEngine=()=>new OrchestratorEngine(dir,dir,{onSnapshotChanged:()=>{ snapshots.emit('change'); },onStreamEvent:()=>{},onNotify:()=>{},
     onConfirmRemoteRun:approve,onConfirmDotsConnection:connectionConsent});
   async function start(){
     engine=newEngine();
@@ -1102,7 +1103,13 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await control('send_directive',{mission_id:remote.id,text:'fixture'})).ok).toBe(false);
     engine.updateSettings({chiefAgent:'dots'});const local=engine.createMission({chiefAgent:'claude',workspaceMode:'direct'});
     expect((await control('send_directive',{mission_id:local.id,text:'fixture'})).ok).toBe(true);
-    expect(engine.getSnapshot().missions.find(x=>x.id===local.id)?.chiefAgent).toBe('claude');
+    const current = () => engine.getSnapshot().missions.find(x=>x.id===local.id);
+    // HTTP acknowledges scheduling, not completion. The synthetic chief still reads
+    // the workspace for its report; on Windows that Git process can hold the cwd.
+    while (current()?.status === 'running') await once(snapshots,'change');
+    expect(current()?.chiefAgent).toBe('claude');
+    expect(current()?.status).toBe('completed');
+    expect(runners.runCliAgent).toHaveBeenCalledWith(expect.objectContaining({agent:'claude',missionId:local.id}));
   });
   it.each([null,0,false,{},[]])('rejects a non-string mission selector without resolving another mission: %j',async selector=>{
     const local=engine.createMission({chiefAgent:'claude',workspaceMode:'direct'});
