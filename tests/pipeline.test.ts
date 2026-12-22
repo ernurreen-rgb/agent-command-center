@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrchestratorEngine } from '../electron/orchestrator/engine';
 import { DotsBridgeServer } from '../electron/orchestrator/dotsBridge';
 import { StateStore } from '../electron/orchestrator/store';
+import { STALE_ERROR_WINDOW_MS } from '../electron/orchestrator/agentAvailability';
 import { ACCEPT, REJECT, REQUEST_FIXES } from '../electron/orchestrator/pipeline';
 import type { AgentId, Mission, PipelineRoles, WorktreeDiffInfo } from '../electron/orchestrator/types';
 import * as prSync from '../electron/orchestrator/prAutoSync';
@@ -177,6 +178,108 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     });
     return { events, url: 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/hook' };
   }
+
+  const statusOf = async (observer:'dots'|'duet', key:string, agent:'dots'|'duet') =>
+    (await tool(observer,key,'get_team_status')).agents.find((a:{id:string})=>a.id===agent);
+  const noKey = {jsonrpc:'2.0',id:1,method:'ping'};
+  function cloudBridge() { return (engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge; }
+
+  async function failedDuetRun() {
+    const cfg=engine.getSnapshot().settings;
+    engine.updateSettings({agents:{...cfg.agents,duet:{...cfg.agents.duet,enabled:true}},
+      remoteControl:{...cfg.remoteControl,wakeDuetOnEvents:false}});
+    const res=await engine.sendDirectMessage({targetAgent:'duet',text:'synthetic Duet failure'});
+    expect(res.ok).toBe(true);
+    const pending=(await tool('duet',duetKey,'get_pending_tasks')).tasks[0];
+    expect(await tool('duet',duetKey,'reply_to_task',{task_id:pending.task_id,response:'synthetic diagnostic',status:'failed'}))
+      .toMatchObject({ok:true});
+    await vi.waitFor(()=>expect(mission(res.missionId).status).toBe('failed'),stageWait);
+    return mission(res.missionId);
+  }
+
+  it('recovers a failed Duet run on a real successful webhook while keeping the failure history',async()=>{
+    const dots=await connectDots(), failed=await failedDuetRun(), at=failed.runs[0].finishedAt!;
+    const before=await statusOf('dots',dots,'duet');
+    expect(before).toMatchObject({liveState:'error',availability:{state:'error',last_error:'run_error',last_error_at:at}});
+    const last=cloudBridge().getVerifiedSuccess('duet');
+    expect((await postLocal('/mcp/duet',JSON.stringify(noKey),'invalid-fixture-key')).status).toBe(401);
+    expect(cloudBridge().getVerifiedSuccess('duet')).toBe(last);
+    expect(await statusOf('dots',dots,'duet')).toEqual(before);
+    const {url,events}=await receiver(), config=engine.getSnapshot().settings;
+    const marker='synthetic-webhook-query-private';
+    engine.updateSettings({dotsBridge:{...config.dotsBridge,duetWebhookUrl:url+'?token='+marker}});
+    await vi.waitFor(()=>expect(Date.now()).toBeGreaterThan(Date.parse(at)));
+    expect(await cloudBridge().fireDuetWake('Synthetic wake',{event:'mission_completed',mission_id:failed.id},{force:true}))
+      .toMatchObject({ok:true,status:200});
+    expect(events).toHaveLength(1);
+    const after=await statusOf('dots',dots,'duet');
+    expect(after).toMatchObject({liveState:'idle',availability:{state:'available',last_error:'run_error',last_error_at:at}});
+    expect(engine.getSnapshot().liveAgents.duet.state).toBe('idle');
+    expect(JSON.stringify(after)).not.toContain(marker);
+    expect(JSON.stringify(after)).not.toContain(duetKey);
+    const log=fs.readFileSync(path.join(state,'duet-webhook.log'),'utf8');
+    expect(log).not.toContain(marker);
+    expect(log).not.toContain(duetKey);
+  });
+
+  it('uses a strictly newer completed run to project recovery even with a stale live error flag',async()=>{
+    const dots=await connectDots(), failed=await failedDuetRun(), at=failed.runs[0].finishedAt!;
+    const live=(engine as any).liveAgents.duet;
+    const atBefore=await statusOf('dots',dots,'duet');
+    expect(atBefore.liveState).toBe('error');
+    failed.runs.push({...failed.runs[0],id:'fixture-new-run',status:'completed',errorText:undefined,finishedAt:at});
+    expect((await statusOf('dots',dots,'duet')).liveState).toBe('error'); // same timestamp
+    failed.runs.at(-1)!.finishedAt=new Date(Date.parse(at)+1).toISOString();
+    expect((engine as any).liveAgents.duet).toBe(live);
+    expect(await statusOf('dots',dots,'duet')).toMatchObject({liveState:'idle',availability:{state:'available',last_error_at:at}});
+    (engine as any).liveAgents.duet={agent:'duet',state:'waiting_approval'};
+    expect(await statusOf('dots',dots,'duet')).toMatchObject({liveState:'waiting_approval',availability:{state:'busy'}});
+  });
+
+  it('keeps unknown without verified activity and distinguishes denied MCP calls from a real Dots success',async()=>{
+    const bridge=cloudBridge();
+    expect((await statusOf('duet',duetKey,'dots')).availability.state).toBe('unknown');
+    for (const key of [undefined,'invalid-fixture-key']) {
+      expect((await postLocal('/mcp',JSON.stringify(noKey),key)).status).toBe(401);
+    }
+    expect(bridge.getVerifiedSuccess('dots')).toBeUndefined();
+    expect((await statusOf('duet',duetKey,'dots')).availability.state).toBe('unknown');
+    const dots=await connectDots();
+    expect(bridge.getVerifiedSuccess('dots')).toBeUndefined(); // obtaining a token is not a call
+    expect(await tool('dots',dots,'unknown_fixture')).toMatchObject({ok:false});
+    const rejected=await postLocal('/mcp',JSON.stringify({...noKey,method:'unknown_fixture'}),dots);
+    expect(JSON.parse(rejected.body).error).toBeDefined(); // HTTP 200 with JSON-RPC failure
+    expect(bridge.getVerifiedSuccess('dots')).toBeUndefined();
+    expect(await tool('dots',dots,'get_pending_tasks')).toMatchObject({ok:true});
+    expect(bridge.getVerifiedSuccess('dots')).toEqual(expect.any(String));
+    engine.revokeDotsConnections('dots');
+    expect(engine.getSnapshot().authQuotas.dots.loggedIn).toBeNull();
+    expect((await statusOf('duet',duetKey,'dots')).availability.state).toBe('available');
+  });
+
+  it('does not count anonymously permitted local MCP calls as verified activity', async () => {
+    const config=engine.getSnapshot().settings;
+    engine.updateSettings({dotsBridge:{...config.dotsBridge,requireOAuth:false}});
+    expect((await postLocal('/mcp',JSON.stringify(noKey))).status).toBe(200);
+    expect((await postLocal('/mcp/duet',JSON.stringify(noKey))).status).toBe(200);
+    expect(cloudBridge().getVerifiedSuccess('dots')).toBeUndefined();
+    expect(cloudBridge().getVerifiedSuccess('duet')).toBeUndefined();
+    expect((await statusOf('duet',duetKey,'dots')).availability.state).toBe('unknown');
+  });
+
+  it('recovers stale live errors at the defined boundary without losing the last-error label',async()=>{
+    const cfg=engine.getSnapshot().settings;
+    engine.updateSettings({agents:{...cfg.agents,duet:{...cfg.agents.duet,enabled:true}}});
+    const dots=await connectDots(), at=new Date(Date.now()-STALE_ERROR_WINDOW_MS).toISOString();
+    (engine as any).liveAgents.duet={agent:'duet',state:'error',errorAt:at};
+    const now=vi.spyOn(Date,'now').mockReturnValue(Date.parse(at)+STALE_ERROR_WINDOW_MS-1);
+    try {
+      expect(await statusOf('dots',dots,'duet')).toMatchObject({liveState:'error',availability:{state:'error',last_error_at:at}});
+      now.mockReturnValue(Date.parse(at)+STALE_ERROR_WINDOW_MS);
+      expect(await statusOf('dots',dots,'duet')).toMatchObject({liveState:'idle',availability:{state:'available',last_error_at:at,
+        summary:'available (last error at '+at+')'}});
+    } finally { now.mockRestore(); }
+  });
 
   it('requires desktop opt-in and defers self-update through a live turn and its acceptance card',async()=>{
     expect(engine.getSnapshot().settings.selfUpdateWhenIdle).toBe(false);

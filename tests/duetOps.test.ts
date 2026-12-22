@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createPrStatusReader } from '../electron/orchestrator/prStatus';
-import { availability, runSignals } from '../electron/orchestrator/agentAvailability';
+import { availability, observedAgentStatus, runSignals, STALE_ERROR_WINDOW_MS } from '../electron/orchestrator/agentAvailability';
 import type { AgentAuthQuota, AgentRunLog, Mission } from '../electron/orchestrator/types';
 
 const repo = 'ernurreen-rgb/sample', head = '1'.repeat(40);
@@ -82,5 +82,45 @@ describe('observed agent availability', () => {
     expect(availability(true,true,'working',auth).state).toBe('busy');
     expect(availability(true,true,'idle',{...auth,loggedIn:null}).state).toBe('unknown');
     expect(availability(true,true,'idle',{...auth,loggedIn:false,error:'not logged in'})).toMatchObject({state:'unauthenticated',last_error_at:t,last_error:'authentication_error'});
+  });
+});
+
+describe('verified recovery', () => {
+  it('merges public delivery receipts with runs and never uses a private or unsuccessful delivery',()=>{
+    const future='2026-01-04T00:00:00.000Z', publicRun={...run('failed',t),agent:'duet'};
+    const delivered={outcome:'delivered',at:later,httpStatus:200};
+    const signals=runSignals([
+      {runs:[publicRun],webhookDeliveries:[delivered,{...delivered,at:future,outcome:'unknown'},{...delivered,at:future,httpStatus:429}]},
+      {dotsWorkerOnly:true,runs:[{...run('completed',future),agent:'dots'}],webhookDeliveries:[{...delivered,at:future}]},
+    ] as Mission[]);
+    expect(signals.get('duet')).toEqual({failure:publicRun,success:later});
+    expect(signals.get('dots')).toBeUndefined();
+  });
+
+  it('clears an earlier probe error using newer evidence, including when login status is unknown',()=>{
+    const signal={success:later};
+    const failedAuth={...auth,loggedIn:null,error:'synthetic provider error'};
+    expect(observedAgentStatus(true,true,'error',failedAuth,signal,Date.parse(later),t)).toMatchObject({
+      liveState:'idle',availability:{state:'available',last_error:'run_error',last_error_at:t}});
+    expect(availability(true,true,'idle',failedAuth,{success:t},now).state).toBe('error');
+    expect(availability(true,true,'idle',{...failedAuth,loggedIn:false},signal,Date.parse(later)).state).toBe('unauthenticated');
+  });
+
+  it.each(['insufficient credits','usage limit reached'])('preserves active %s with a future reset and normalizes once expired',msg=>{
+    const signal={failure:run('failed',t,msg+' resets at '+later)};
+    expect(observedAgentStatus(true,true,'error',auth,signal,now+STALE_ERROR_WINDOW_MS)).toMatchObject({liveState:'error',
+      availability:{reset_at:later,state:msg.startsWith('usage')?'usage_limit':'out_of_credit'}});
+    expect(observedAgentStatus(true,true,'error',auth,signal,Date.parse(later))).toMatchObject({
+      liveState:'idle',availability:{state:'available',reset_at:null,last_error_at:t}});
+  });
+
+  it('does not expire an explicit authentication failure or a still exhausted quota window',()=>{
+    const at=now+STALE_ERROR_WINDOW_MS;
+    expect(availability(true,true,'error',auth,{failure:run('failed',t,'insufficient credits')},at))
+      .toMatchObject({state:'out_of_credit',reset_at:null});
+    expect(availability(true,true,'error',{...auth,error:'authentication failed'},undefined,at)).toMatchObject({
+      state:'error',last_error:'authentication_error'});
+    expect(availability(true,true,'error',{...auth,quotas:[{group:'all',label:'window',percentRemaining:0,resetsAt:later}]},
+      {failure:run('failed',t)},at)).toMatchObject({state:'usage_limit',reset_at:later});
   });
 });

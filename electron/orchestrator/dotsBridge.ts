@@ -155,6 +155,7 @@ export interface DotsBridgeCallbacks {
   onPanelBoardAllowed?: (repo:string,viewer?:Viewer)=>boolean;
   onWakeAttempt?: (safeLine: string) => void;
   onStatusChanged: () => void;
+  onCloudSuccess?: (agent: CloudBridgeAgent, previous: string | undefined) => void;
   onGetTeamStatus: () => Promise<unknown>;
   onGetPrStatus?: (args: Record<string, unknown>) => Promise<unknown>;
   onGetProjectDiff: () => Promise<unknown>;
@@ -771,6 +772,20 @@ export class DotsBridgeServer {
     this.webhookLogPath = path.join(dataDir, 'duet-webhook.log');
     this.settings = { ...initialSettings };
     this.state = this.loadState();
+  }
+
+  /** These timestamps describe verified, non-worker traffic only, never a credential or task. */
+  getVerifiedSuccess(agent: CloudBridgeAgent): string | undefined {
+    return agent === 'duet' ? this.duetLastActivityAt : this.lastActivityAt;
+  }
+
+  private recordVerifiedSuccess(agent: CloudBridgeAgent) {
+    const at = new Date().toISOString();
+    const previous = this.getVerifiedSuccess(agent);
+    if (previous && at <= previous) return;
+    if (agent === 'duet') this.duetLastActivityAt = at;
+    else this.lastActivityAt = at;
+    this.callbacks.onCloudSuccess?.(agent, previous);
   }
 
   private appendDuetWebhookLog(entry: {
@@ -1909,8 +1924,8 @@ export class DotsBridgeServer {
             detail: verdict.ok ? undefined : 'HTTP ' + res.status,
           });
           if (verdict.ok) {
-            this.duetLastActivityAt = new Date().toISOString();
-            this.callbacks.onStatusChanged();
+            if (!task.workerOnly && !this.isShuttingDown && this.settings.duetWebhookUrl?.trim() === duetHookUrl &&
+                (this.settings.duetWebhookToken || '').trim() === hookTok) this.recordVerifiedSuccess('duet');
             onProgress?.(
               `${tag} Отправлен webhook-триггер пробуждения (HTTP ${res.status}) — ожидаю ответ Claude Duet через reply_to_task…`
             );
@@ -1953,7 +1968,6 @@ export class DotsBridgeServer {
 
     const eventId = `evt_${crypto.randomBytes(8).toString('hex')}`;
     const timestamp = new Date().toISOString();
-    let delivered = 0;
     for (const sub of subs) {
       if (!this.deliverable(sub, task.targetAgent)) continue;
       const payload = {
@@ -1987,7 +2001,7 @@ export class DotsBridgeServer {
           rawBody
         );
         if (res.status >= 200 && res.status < 300) {
-          delivered++;
+          if (!task.workerOnly && this.deliverable(sub, task.targetAgent)) this.recordVerifiedSuccess(task.targetAgent);
           const agentLabel = task.targetAgent === 'duet' ? 'Duet' : 'Dot';
           onProgress?.(`${tag} Отправлено MCP-событие app.message.created → ${sub.id} (ожидаю ответ ${agentLabel}…)`);
         } else {
@@ -1996,16 +2010,6 @@ export class DotsBridgeServer {
       } catch {
         onProgress?.(`${tag} Ошибка сети при доставке webhook ${sub.id}.`);
       }
-    }
-
-    if (delivered > 0) {
-      const nowIso = new Date().toISOString();
-      if (task.targetAgent === 'duet') {
-        this.duetLastActivityAt = nowIso;
-      } else {
-        this.lastActivityAt = nowIso;
-      }
-      this.callbacks.onStatusChanged();
     }
   }
 
@@ -2725,11 +2729,6 @@ export class DotsBridgeServer {
             expiresAt: Date.now() + expiresIn * 1000,
           });
           this.saveState();
-          if (tokenAgent === 'duet') {
-            this.duetLastActivityAt = nowIso;
-          } else {
-            this.lastActivityAt = nowIso;
-          }
           this.callbacks.onStatusChanged();
 
           this.sendJson(res, 200, {
@@ -2871,13 +2870,6 @@ export class DotsBridgeServer {
             params?: Record<string, unknown>;
           };
 
-          const nowIso = new Date().toISOString();
-          if (cloudAgent === 'duet') {
-            this.duetLastActivityAt = nowIso;
-          } else {
-            this.lastActivityAt = nowIso;
-          }
-
           // A request that declares a protocol revision we do not implement — in practice the
           // MCP 2026-07-28 `server/discover` probe (`MCP-Protocol-Version: 2026-07-28`) that OpenAI Dots
           // and Claude send first — gets the reference SDK's legacy-server answer (400 / -32000), so
@@ -2899,10 +2891,11 @@ export class DotsBridgeServer {
           // after reading the body and again immediately before writing the response.
           const credentialStillValid = () => duetCredential && current();
           const readonlyHttp: ReadonlyHttpRequest | undefined = isProjectRead ? { credentialValid: credentialStillValid } : undefined;
+          let toolSucceeded = false;
           const rpcRes = await this.handleMcpJsonRpc(msg, cloudAgent,
             isProjectRead ? credentialStillValid() : duetCredential,
             Boolean(oauth && cloudAgent === 'dots' && (oauth.agent ?? 'dots') === 'dots'),
-            owner, worker, binding, current, readonlyHttp);
+            owner, worker, binding, current, readonlyHttp, () => {toolSucceeded = true;});
           if (readonlyHttp && duetCredential && !credentialStillValid()) {
             const denial = { error: 'unauthorized' };
             // A failed audit sink must never replace this denial with a tool response or an error detail.
@@ -2927,6 +2920,14 @@ export class DotsBridgeServer {
               : String(req.headers['mcp-session-id'] || '').trim();
           if (sessionId) res.setHeader('Mcp-Session-Id', sessionId);
           this.sendJson(res, 200, rpcRes);
+          // Tool rejections are JSON-RPC results too. Neither those, notifications, a local
+          // auth bypass nor a grant revoked during the call prove that an agent is available.
+          if (!workerRoute && binding && current() && msg?.jsonrpc === '2.0' &&
+              (typeof msg.id === 'number' || typeof msg.id === 'string') &&
+              typeof rpcRes === 'object' && 'result' in rpcRes &&
+              (msg.method !== 'tools/call' || toolSucceeded)) {
+            this.recordVerifiedSuccess(cloudAgent);
+          }
           return;
         }
       }
@@ -2952,7 +2953,8 @@ export class DotsBridgeServer {
     worker?: string,
     binding?: string,
     current: () => boolean = () => false,
-    readonlyHttp?: ReadonlyHttpRequest
+    readonlyHttp?: ReadonlyHttpRequest,
+    onToolSuccess?: () => void
   ): Promise<unknown | null> {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg) ||
         (msg.params !== undefined && (!msg.params || typeof msg.params !== 'object' || Array.isArray(msg.params)))) {
@@ -3028,11 +3030,15 @@ export class DotsBridgeServer {
       const result = await (worker ? (WORKER_TOOLS.includes(toolName) && this.acceptsWorker(worker) ?
         this.callbacks.onWorkerTool?.(worker, toolName, args) ?? {ok:false} : {ok:false, error:'Worker tool not available.'}) :
         this.executeTool(toolName, args, cloudAgent, duetCredential, owner, current, readonlyHttp));
+      const content = JSON.stringify(result, null, 2);
+      if (result && typeof result === 'object' && !(('ok' in result && result.ok === false) ||
+          ('success' in result && result.success === false) || ('error' in result && result.error) ||
+          (toolName === 'reply_to_task' && args.status === 'failed'))) onToolSuccess?.();
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          content: [{ type: 'text', text: content }],
         },
       };
     }
@@ -3256,12 +3262,6 @@ export class DotsBridgeServer {
         if (!task.workerOnly) task.progressLines.push(message);
         this.waiters.get(taskId)?.onProgress?.(`[progress] ${message}`);
       }
-      const nowIso = new Date().toISOString();
-      if (cloudAgent === 'duet') {
-        this.duetLastActivityAt = nowIso;
-      } else {
-        this.lastActivityAt = nowIso;
-      }
       this.callbacks.onStatusChanged();
       return { ok: true, task_id: taskId };
     }
@@ -3285,12 +3285,6 @@ export class DotsBridgeServer {
           outputText: response,
           errorText: status === 'failed' ? response : undefined,
         });
-      }
-      const nowIso = new Date().toISOString();
-      if (cloudAgent === 'duet') {
-        this.duetLastActivityAt = nowIso;
-      } else {
-        this.lastActivityAt = nowIso;
       }
       this.callbacks.onStatusChanged();
       return { ok: true, task_id: taskId, delivered: true };
@@ -3431,7 +3425,6 @@ export class DotsBridgeServer {
       this.recentlyWoken.set(key, Date.now());
       this.lastDuetWakeAt = Date.now();
       if (Date.now() >= this.rateLimitedUntil) this.lastDuetWakeRateLimited = false;
-      this.duetLastActivityAt = new Date().toISOString();
       this.callbacks.onStatusChanged();
       return r;
     };
@@ -3497,6 +3490,8 @@ export class DotsBridgeServer {
           retryAfter: result.retryAfter,
           detail: result.error || 'delivered',
         });
+        // A private standalone notification is deliberately not a general Duet health sample.
+        if (result.ok && !options?.owner && enabled() && permitted() && !signal.aborted) this.recordVerifiedSuccess('duet');
         if (
           result.ok ||
           result.rateLimited ||

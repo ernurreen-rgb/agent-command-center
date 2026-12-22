@@ -378,6 +378,7 @@ export interface LiveAgentState {
   isChief?: boolean;
   currentTask?: string;
   startedAt?: string;
+  errorAt?: string;
 }
 
 export interface WorktreeDiffInfo {

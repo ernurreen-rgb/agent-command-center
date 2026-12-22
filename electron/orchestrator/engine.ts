@@ -33,7 +33,7 @@ import type {
 import { ACCEPT, REJECT, REQUEST_FIXES, reviewSettings, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { FINISH_EVENTS, missionNotice, noticeText, publicMissionTitle, publicApprovalDescription, shortPublic } from './missionNotice';
 import { AgentLanes } from './agentLanes';
-import { availability, runSignals } from './agentAvailability';
+import { availability, noteSuccess, observedAgentStatus, runSignals } from './agentAvailability';
 import { ACC_REPOSITORY, boundPr, isAccProject, readOpenAccPr, syncOpenBranch, verifiedMissionBranch } from './prAutoSync';
 import { createPrStatusReader } from './prStatus';
 import {allowed as boardAllowed,createBoardReader,reviewedSource,parseReview,reviewFormat,PUBLIC_REPO} from './prBoard';
@@ -292,13 +292,17 @@ export class OrchestratorEngine {
         this.syncDotsStatusIntoAgentMaps();
         this.emitSnapshot();
       },
+      onCloudSuccess: (agent, previous) => {
+        const live = this.liveAgents[agent];
+        if (!previous || (live.state === 'error' && (!live.errorAt || previous <= live.errorAt))) this.emitSnapshot();
+      },
       onPanelBoardAllowed:(repo,viewer)=>boardAllowed(repo,this.store.getSettings().prBoard,viewer),
       onGetStatusPanel: async viewer => {
         this.syncDotsStatusIntoAgentMaps();
         const config=()=>this.store.getSettings().prBoard;
         const board=boardAllowed(PUBLIC_REPO,config(),viewer)?await this.readBoard(config,viewer,()=>this.store.getMissions()):undefined;
         const visible=this.store.getMissions().filter(m=>!m.dotsWorkerOnly && !m.privateBoardMission && !m.reports.some(r=>r.prReview && r.prReview.repo!==PUBLIC_REPO));
-        return buildPanelData({ board,missions:visible,live:this.liveAgents,cli:this.cliStatuses,
+        return buildPanelData({ board,missions:visible,live:this.agentLiveView(),cli:this.cliStatuses,
           config:this.store.getSettings().agents,remotePaused:this.store.getSettings().remoteControl.paused,
           clean:s=>this.cleanPublicText(s),mergeQueue:this.mergeQueue.list() });
       },
@@ -306,7 +310,7 @@ export class OrchestratorEngine {
       onGetPrStatus: createPrStatusReader(undefined, s => this.cleanPublicText(s)),
       onGetTeamStatus: async () => {
         const active = this.store.getMissions().find(m=>!m.dotsWorkerOnly);
-        return this.handleGetTeamStatus(active?.id || '');
+        return this.observedTeamStatus(active?.id || '');
       },
       onGetProjectDiff: async () => {
         const active = this.store.getMissions().find(m=>!m.dotsWorkerOnly);
@@ -400,7 +404,7 @@ export class OrchestratorEngine {
       onDelegateParallel: (payload) => this.handleDelegateParallel(payload),
       onReport: (payload) => this.handleReport(payload),
       onRequestApproval: (payload) => this.handleRequestApproval(payload),
-      onGetTeamStatus: (missionId) => this.handleGetTeamStatus(missionId),
+      onGetTeamStatus: (missionId) => this.observedTeamStatus(missionId),
       onGetProjectDiff: (missionId) => this.getMissionDiff(missionId),
       onOpenInBrowser: async ({ missionId, target }) => {
         const clean = target.trim();
@@ -761,6 +765,52 @@ export class OrchestratorEngine {
     };
   }
 
+  private agentSignals() {
+    const history = runSignals(this.store.getMissions());
+    for (const id of ['dots','duet'] as const) {
+      const signal = history.get(id) ?? {};
+      noteSuccess(signal, this.dotsBridge.getVerifiedSuccess(id));
+      history.set(id, signal);
+    }
+    return history;
+  }
+
+  private agentLiveView(): Record<AgentId,LiveAgentState> {
+    if (!ALL_AGENTS.some(id=>this.liveAgents[id].state==='error')) return this.liveAgents;
+    const history = this.agentSignals(), agents = {...this.liveAgents};
+    for (const id of ALL_AGENTS) {
+      const live = agents[id];
+      if (live.state !== 'error') continue;
+      const {liveState} = observedAgentStatus(this.store.getSettings().agents[id].enabled, this.cliStatuses[id].installed,
+        live.state, this.authQuotas[id], history.get(id), Date.now(), live.errorAt);
+      if (liveState !== live.state) agents[id] = {agent:id,state:liveState};
+    }
+    return agents;
+  }
+
+  /** Keep the team inventory independent of the health projection (including any reported active tasks). */
+  private async observedTeamStatus(missionId: string) {
+    const raw = this.store.getMission(missionId);
+    const scopedId = raw?.dotsWorkerOnly || raw?.standalone ? '' : missionId;
+    const team = await this.handleGetTeamStatus(scopedId) as {agents:{
+      id:AgentId; liveState:LiveAgentState['state']; currentTask:string|null; active_tasks?:unknown[];
+    }[]};
+    const history = this.agentSignals();
+    const settings = this.store.getSettings(), now = Date.now();
+    return {...team, agents:team.agents.map(agent=>{
+      const {id} = agent;
+      const live = this.liveAgents[id];
+      const mission = live.missionId ? this.store.getMission(live.missionId) : undefined;
+      const visible = !mission?.dotsWorkerOnly && !mission?.standalone;
+      const state = observedAgentStatus(settings.agents[id].enabled, this.cliStatuses[id].installed,
+        visible ? agent.liveState : 'idle', this.authQuotas[id], history.get(id), now, visible ? live.errorAt : undefined);
+      return {...agent, ...state,
+        currentTask: visible ? agent.currentTask : null,
+        // Work already reported by the team inventory remains busy, even during recovery.
+        ...(id === 'dots' && !!agent.active_tasks?.length ? {liveState:'working',availability:{...state.availability,state:'busy'}} : {})};
+    })};
+  }
+
   getSnapshot(): OrchestratorSnapshot {
     this.syncDotsStatusIntoAgentMaps();
     return {
@@ -770,7 +820,7 @@ export class OrchestratorEngine {
       authQuotas: this.authQuotas,
       missions: this.store.getMissions(),
       mergeQueue:this.mergeQueue.list(),
-      liveAgents: this.liveAgents,
+      liveAgents: this.agentLiveView(),
       projectContexts: this.store.getProjectContexts(),
       dotsStatus: this.dotsBridge.getStatus(),
       activeDotsMissionIds: [...new Set([
@@ -2721,7 +2771,7 @@ export class OrchestratorEngine {
       const next=await this.fallbackFor(target, freshMission, result.failureKind);
       if (this.isShutdown || this.store.getMission(missionId)!==freshMission || this.cancelledRuns.has(runLog)) return;
       if (next) {
-        this.liveAgents[target]={agent:target,state:'error'};
+        this.liveAgents[target]={agent:target,state:'error',errorAt:runLog.finishedAt};
         this.store.upsertMission(freshMission); this.emitSnapshot();
         return next;
       }
@@ -2763,6 +2813,7 @@ export class OrchestratorEngine {
     this.liveAgents[target] = {
       agent: target,
       state: result.ok || result.aborted ? 'idle' : 'error',
+      errorAt: result.ok || result.aborted ? undefined : runLog.finishedAt,
     };
     this.emitSnapshot();
     if (!result.aborted) {
@@ -3166,7 +3217,7 @@ ${directiveBody}`;
       const next=await this.fallbackFor(chief, freshMission, result.failureKind);
       if (this.isShutdown || this.store.getMission(missionId)!==freshMission || this.cancelledRuns.has(runLog)) return;
       if (next) {
-        this.liveAgents[chief]={agent:chief,state:'error'};
+        this.liveAgents[chief]={agent:chief,state:'error',errorAt:runLog.finishedAt};
         this.store.upsertMission(freshMission); this.emitSnapshot();
         return next;
       }
@@ -3224,6 +3275,7 @@ ${directiveBody}`;
     this.liveAgents[chief] = {
       agent: chief,
       state: result.ok || result.aborted ? 'idle' : 'error',
+      errorAt: result.ok || result.aborted ? undefined : runLog.finishedAt,
     };
     this.workersUsedInTurn.delete(missionId);
     this.reportSubmittedInTurn.delete(missionId);
@@ -3524,7 +3576,8 @@ ${directiveBody}`;
       }
 
       if (this.liveAgents[target]?.runId === runId) {
-        this.liveAgents[target] = { agent: target, state: result.ok || stopped ? 'idle' : 'error' };
+        this.liveAgents[target] = { agent: target, state: result.ok || stopped ? 'idle' : 'error',
+          errorAt:result.ok || stopped ? undefined : runLog.finishedAt };
       }
       this.emitSnapshot();
 
