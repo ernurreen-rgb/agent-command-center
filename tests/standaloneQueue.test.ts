@@ -258,12 +258,12 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
 
   // updateSettings starts applySettings without returning its promise. Await the
   // actual operation so listener assertions never depend on a polling interval.
-  async function updateBridge(patch: Parameters<typeof engine.updateSettings>[0]) {
+  function updateBridge(patch: Parameters<typeof engine.updateSettings>[0]) {
     const apply = vi.spyOn(server(),'applySettings');
     const next = apply.mock.calls.length;
     engine.updateSettings(patch);
     expect(apply).toHaveBeenCalledTimes(next+1);
-    await apply.mock.results[next].value;
+    return apply.mock.results[next].value;
   }
 
   function setStatic(autoStartTunnel: boolean | undefined) {
@@ -339,7 +339,8 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     const saved = readBridgeState();
     const cfg = engine.getSnapshot().settings.dotsBridge;
     const settings = (patch:Partial<typeof cfg>) => updateBridge({dotsBridge:{...cfg,...patch}});
-    await settings({enabled:false});
+    // Disabling must take effect in this turn; only enabling waits for listen().
+    void settings({enabled:false});
     expect(server().getStatus().running).toBe(false);
     expect(server().acceptsWorker((engine.getSnapshot().missions.find(m=>m.id === t.mission_id)!).standalone!.worker)).toBe(false);
     expect(readBridgeState()).toEqual(saved);
@@ -350,8 +351,8 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await server().startTunnel()).ok).toBe(true);
     expect((await rpc('/mcp',d,'ping')).status).toBe(200);
     expect(readBridgeState()).toEqual(saved);
-    await settings({enabled:false});
-    await settings({enabled:false,ngrokDomain:'changed.fixture.invalid'});
+    void settings({enabled:false});
+    void settings({enabled:false,ngrokDomain:'changed.fixture.invalid'});
     expect(readBridgeState()).toMatchObject({bridgeAddress:'https://changed.fixture.invalid',tokens:[],subscriptions:[]});
     expect(leasePhase(t.mission_id)).toBe('aborted');
     await settings({enabled:true});
