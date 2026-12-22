@@ -141,6 +141,10 @@ export interface DotsBridgeStatus {
   duetSubscriptions: DotsSubscriptionSummary[];
   pendingTasksCount: number;
   duetPendingTasksCount: number;
+  /** Push transports, not evidence of OAuth login or agent availability. */
+  duetWebhookConfigured?: boolean;
+  dotsSseClientsCount?: number;
+  duetSseClientsCount?: number;
   duetApiKeySet: boolean;
   duetApiKeyPreview?: string;
   lastActivityAt?: string;
@@ -636,6 +640,7 @@ export interface CommandCenterApi {
   stopDotsTunnel: () => Promise<{ ok: boolean }>;
   configureNgrokToken: (token: string) => Promise<{ ok: boolean; error?: string }>;
   revokeDotsConnections: (scope?: 'all' | 'dots' | 'duet') => Promise<{ ok: boolean }>;
+  testDuetWebhook: () => Promise<{ ok: boolean; status?: number; message: string; sessionUrl?: string }>;
   generateDuetApiKey: () => Promise<{ ok: boolean; apiKey?: string }>;
   revokeDuetApiKey: () => Promise<{ ok: boolean }>;
   onSnapshot: (callback: (snapshot: OrchestratorSnapshot) => void) => () => void;

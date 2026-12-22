@@ -1,4 +1,5 @@
 import { getCloudControlToolDefs, isCloudControlTool, PAUSE_GATED_READONLY_TOOLS } from './remoteControl';
+import { BridgeEventWindow, TASK_EVENT } from './bridgeEvents';
 import { redactSecrets } from './driveSync';
 import {
   buildCloudInstructions,
@@ -669,14 +670,14 @@ export function cloudTaskProjectFields(task: Pick<DotsTaskRecord, 'projectPath' 
   };
 }
 
-function getMcpEventCatalogForAgent(agent: CloudBridgeAgent) {
+function getMcpEventCatalogForAgent(agent: CloudBridgeAgent, worker: boolean) {
   const agentLabel = agent === 'duet' ? 'Claude Duet' : 'OpenAI Dots';
   const defaultChannel = agent === 'duet' ? 'duet' : 'default';
   return [
     {
       name: 'app.message.created',
       description: `Fired whenever Agent Command Center (the user or Chief AI) sends a new task or message to ${agentLabel}. Subscribe with channel="${defaultChannel}", then answer via reply_to_task(task_id, response).`,
-      delivery: ['webhook'],
+      delivery: worker ? ['webhook'] : ['webhook', 'poll'],
       inputSchema: {
         type: 'object',
         properties: {
@@ -711,7 +712,16 @@ function getMcpEventCatalogForAgent(agent: CloudBridgeAgent) {
   ];
 }
 
+type SseClient = {
+  binding?: string;
+  current(): boolean;
+  cleanup(): void;
+  send(frame: string): void;
+};
+
 export class DotsBridgeServer {
+  private readonly eventWindows = { dots: new BridgeEventWindow(), duet: new BridgeEventWindow() };
+  private readonly sseClients = { dots: new Set<SseClient>(), duet: new Set<SseClient>() };
   private readonly statePath: string;
   private readonly webhookLogPath: string;
   private state: PersistedDotsState;
@@ -1019,6 +1029,7 @@ export class DotsBridgeServer {
     this.serverStarting = undefined;
     this.runningPort = 0;
     this.clearTransientGrants();
+    this.closeSseClients('all');
     try {
       srv.close();
       // close() only stops accepting new connections; drop keep-alive too.
@@ -1287,6 +1298,9 @@ export class DotsBridgeServer {
         (t) => t.targetAgent === 'duet' && (t.status === 'pending' || t.status === 'in_progress')
       ).length,
       duetApiKeySet: Boolean(this.state.duetApiKey),
+      duetWebhookConfigured: isAllowedRedirectUri((this.settings.duetWebhookUrl || '').trim()),
+      dotsSseClientsCount: this.sseClients.dots.size,
+      duetSseClientsCount: this.sseClients.duet.size,
       duetApiKeyPreview: maskApiKey(this.state.duetApiKey),
       lastActivityAt: this.lastActivityAt,
       duetLastActivityAt: this.duetLastActivityAt,
@@ -1625,6 +1639,7 @@ export class DotsBridgeServer {
   generateDuetApiKey(): string {
     const key = `acc_duet_${crypto.randomBytes(24).toString('hex')}`;
     this.state.duetApiKey = key;
+    this.closeSseClients();
     this.saveState();
     this.callbacks.onStatusChanged();
     return key;
@@ -1632,6 +1647,7 @@ export class DotsBridgeServer {
 
   revokeDuetApiKey(): void {
     delete this.state.duetApiKey;
+    this.closeSseClients();
     this.saveState();
     this.callbacks.onStatusChanged();
   }
@@ -1665,6 +1681,7 @@ export class DotsBridgeServer {
         (s.agent ?? 'dots') === other && (s.worker ? this.retainsWorkerLease(s.worker) : this.liveCallback(s.binding, other)));
       if (scope === 'duet') delete this.state.duetApiKey;
     }
+    this.closeSseClients(scope);
     this.saveState();
     this.callbacks.onStatusChanged();
   }
@@ -1850,6 +1867,24 @@ export class DotsBridgeServer {
     task: DotsTaskRecord,
     onProgress?: (line: string) => void
   ): Promise<void> {
+    if (task.workerOnly || this.isShuttingDown) return;
+    const data = {
+      task_id: task.id, mission_id: task.missionId, channel: task.targetAgent === 'duet' ? 'duet' : 'default',
+      from: task.from, title: task.title, prompt: task.prompt, ...cloudTaskProjectFields(task), created_at: task.createdAt,
+    };
+    const event = this.eventWindows[task.targetAgent].append(Object.fromEntries(
+      Object.entries(data).map(([key, value]) => [key, this.redactForSharing(value)])
+    ));
+    const clients = this.sseClients[task.targetAgent];
+    if (clients.size) {
+      const notification = { jsonrpc: '2.0', method: 'notifications/message',
+        params: { level: 'info', logger: 'agent-command-center', data: event } };
+      const frame = `event: message\nid: ${event.eventId}\ndata: ${JSON.stringify(notification)}\n\n`;
+      for (const client of clients) {
+        if (client.current()) client.send(frame);
+        else client.cleanup();
+      }
+    }
     const tag = task.targetAgent === 'duet' ? '[duet]' : '[dots]';
     const subs = this.state.subscriptions.filter(
       (s) => s.eventName === 'app.message.created' && this.deliverable(s, task.targetAgent)
@@ -1951,7 +1986,7 @@ export class DotsBridgeServer {
       return;
     }
 
-    const eventId = `evt_${crypto.randomBytes(8).toString('hex')}`;
+    const eventId = event.eventId;
     const timestamp = new Date().toISOString();
     let delivered = 0;
     for (const sub of subs) {
@@ -1970,7 +2005,7 @@ export class DotsBridgeServer {
           ...cloudTaskProjectFields(task),
           created_at: task.createdAt,
         },
-        cursor: null,
+        cursor: event.cursor,
       };
       const rawBody = JSON.stringify(payload);
       const tsSec = Math.floor(Date.now() / 1000);
@@ -2304,6 +2339,56 @@ export class DotsBridgeServer {
       res.setHeader('Set-Cookie', this.panelSessions.issue(binding, origin, secure));
     if (api) this.sendJson(res, 200, data);
     else html(200, statusPage(data, nonce));
+  }
+
+  /** Revocation drops only the affected audience/grants, including ambiguous grants removed by selective revoke. */
+  private closeSseClients(scope?: CloudBridgeAgent | 'all'): void {
+    for (const agent of ['dots', 'duet'] as const) {
+      for (const client of this.sseClients[agent]) {
+        if (scope === 'all' || scope === agent || !client.current()) client.cleanup();
+      }
+    }
+  }
+
+  private openEventStream(req: http.IncomingMessage, res: http.ServerResponse, agent: CloudBridgeAgent,
+      workerRoute: boolean, binding: string | undefined, current: () => boolean): void {
+    if (!current()) { this.sendJson(res, 401, {error:'unauthorized'}); return; }
+    // Workers retain their idle transport, but never join an ordinary audience.
+    const clients = workerRoute ? undefined : this.sseClients[agent];
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      clients?.delete(client);
+      if (!res.destroyed && !res.writableEnded) {
+        if (res.writableNeedDrain) res.destroy();
+        else res.end();
+      }
+      if (clients) this.callbacks.onStatusChanged();
+    };
+    const send = (frame: string) => {
+      if (closed) return;
+      // Do not accumulate frames on a stalled socket. An ordinary client can recover with poll.
+      if (res.destroyed || res.writableEnded || res.writableNeedDrain) { cleanup(); return; }
+      try { res.write(frame); } catch { cleanup(); }
+    };
+    const client = { binding, current, cleanup, send };
+    const heartbeat = setInterval(() => {
+      if (current()) send(': keepalive\n\n');
+      else cleanup();
+    }, 20_000);
+    heartbeat.unref();
+    for (const connection of [req, res]) {
+      connection.once('close', cleanup);
+      connection.once('error', cleanup);
+    }
+    clients?.add(client);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive',
+    });
+    send(': connected\n\n');
+    if (clients && !closed) this.callbacks.onStatusChanged();
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -2763,6 +2848,7 @@ export class DotsBridgeServer {
           const expiresIn = 30 * 24 * 3600;
           existing.accessToken = accessToken;
           existing.expiresAt = Date.now() + expiresIn * 1000;
+          this.closeSseClients();
           this.saveState();
 
           this.sendJson(res, 200, {
@@ -2787,6 +2873,7 @@ export class DotsBridgeServer {
           this.state.tokens = this.state.tokens.filter(
             (t) => t.accessToken !== tok && t.refreshToken !== tok
           );
+          this.closeSseClients();
           this.saveState();
           this.callbacks.onStatusChanged();
         }
@@ -2849,16 +2936,7 @@ export class DotsBridgeServer {
         }
 
         if (req.method === 'GET') {
-          res.writeHead(200, {
-            'Content-Type': 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Connection: 'keep-alive',
-          });
-          res.write(': connected\n\n');
-          const hb = setInterval(() => {
-            if (!res.writableEnded) res.write(': keepalive\n\n');
-          }, 20_000);
-          req.on('close', () => clearInterval(hb));
+          this.openEventStream(req, res, cloudAgent, workerRoute, binding, current);
           return;
         }
 
@@ -2933,9 +3011,9 @@ export class DotsBridgeServer {
 
       this.sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      this.sendJson(res, 500, {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      if (!res.headersSent && !res.writableEnded) {
+        this.sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
     }
   }
 
@@ -3042,12 +3120,12 @@ export class DotsBridgeServer {
       return {
         jsonrpc: '2.0',
         id,
-        result: { events: getMcpEventCatalogForAgent(cloudAgent) },
+        result: { events: getMcpEventCatalogForAgent(cloudAgent, !!worker) },
       };
     }
 
     if (method === 'events/subscribe') {
-      const eventName = String(params.name || 'app.message.created');
+      const eventName = params.name === undefined ? TASK_EVENT : params.name;
       const evArgs = (params.arguments ?? {}) as Record<string, unknown>;
       const defaultChannel = cloudAgent === 'duet' ? 'duet' : 'default';
       const channel = String(evArgs.channel || defaultChannel);
@@ -3055,7 +3133,6 @@ export class DotsBridgeServer {
       const callbackUrl = String(delivery.url || delivery.callbackUrl || '').trim();
       const secret = String(delivery.secret || '').trim();
 
-      if (!worker && !this.liveCallback(binding,cloudAgent)) return {jsonrpc:'2.0',id,error:{code:-32001,message:'Reconnect with an active credential to subscribe.'}};
       if (!callbackUrl || !secret) {
         return {
           jsonrpc: '2.0',
@@ -3067,9 +3144,10 @@ export class DotsBridgeServer {
         };
       }
 
-      if (worker && (eventName !== 'app.message.created' || !isAllowedRedirectUri(callbackUrl))) {
-        return {jsonrpc:'2.0', id, error:{code:-32602,message:'Unsupported worker subscription.'}};
+      if (eventName !== TASK_EVENT || !isAllowedRedirectUri(callbackUrl)) {
+        return {jsonrpc:'2.0', id, error:{code:-32602,message:'Unsupported event name or callback URL.'}};
       }
+      if (!worker && !this.liveCallback(binding,cloudAgent)) return {jsonrpc:'2.0',id,error:{code:-32001,message:'Reconnect with an active credential to subscribe.'}};
       // Mandatory Standard Webhooks verification challenge handshake
       const challenge = crypto.randomBytes(24).toString('hex');
       const verifyId = `msg_verify_${crypto.randomBytes(6).toString('hex')}`;
@@ -3165,15 +3243,47 @@ export class DotsBridgeServer {
           id: subId,
           subscriptionId: subId,
           refreshBefore,
-          cursor: null,
+          cursor: worker ? null : this.eventWindows[cloudAgent].latestCursor,
           truncated: false,
         },
       };
     }
 
+    if (method === 'events/refresh') {
+      const subId = params.id ?? params.subscriptionId;
+      const sub = this.state.subscriptions.find(s => s.id === subId && (s.agent ?? 'dots') === cloudAgent &&
+        s.binding === binding && !s.worker && (!s.owner || s.owner === owner));
+      if (!sub || !current() || !this.liveCallback(sub.binding, cloudAgent) || !(Date.parse(sub.refreshBefore) > Date.now())) {
+        return {jsonrpc:'2.0', id, error:{code:-32602,message:'Subscription unavailable.'}};
+      }
+      sub.refreshBefore = new Date(Date.now() + 24 * 3600_000).toISOString();
+      this.saveState();
+      this.callbacks.onStatusChanged();
+      return { jsonrpc: '2.0', id, result: { id: sub.id, subscriptionId: sub.id, refreshBefore: sub.refreshBefore } };
+    }
+
+    if (method === 'events/poll') {
+      const { name = TASK_EVENT, cursor, maxEvents = 20 } = params;
+      const args = params.arguments;
+      const invalidArgs = args !== undefined && (!args || typeof args !== 'object' || Array.isArray(args));
+      const channel = (args as Record<string, unknown> | null)?.channel;
+      if (!current() || name !== TASK_EVENT || invalidArgs || (channel !== undefined && typeof channel !== 'string') ||
+          (cursor != null && typeof cursor !== 'string') || typeof maxEvents !== 'number' || !Number.isFinite(maxEvents)) {
+        return {jsonrpc:'2.0', id, error:{code:-32602,message:'Invalid event poll.'}};
+      }
+      const limit = Math.max(1, Math.min(50, Math.trunc(maxEvents)));
+      return { jsonrpc: '2.0', id, result: this.eventWindows[cloudAgent].poll(cursor, channel, limit) };
+    }
+
     if (method === 'events/unsubscribe') {
-      const subId = String(params.id || params.subscriptionId || '');
-      this.state.subscriptions = this.state.subscriptions.filter((s) => s.id !== subId || s.binding !== binding || s.worker !== worker || (s.owner && s.owner !== owner) || (s.agent ?? 'dots') !== cloudAgent);
+      const subId = params.id ?? params.subscriptionId;
+      const delivery = params.delivery as Record<string, unknown> | undefined;
+      const url = delivery?.url ?? delivery?.callbackUrl;
+      this.state.subscriptions = this.state.subscriptions.filter(s => {
+        if (s.binding !== binding || s.worker !== worker || (s.owner && s.owner !== owner) || (s.agent ?? 'dots') !== cloudAgent) return true;
+        if (subId !== undefined) return s.id !== subId;
+        return s.url !== url || (params.name !== undefined && s.eventName !== params.name);
+      });
       this.saveState();
       this.callbacks.onStatusChanged();
       return {
@@ -3358,6 +3468,80 @@ export class DotsBridgeServer {
       this.lastDuetWakeAt = 0;
       this.recentlyWoken.clear();
     }
+  }
+
+  /** Desktop diagnostic: one explicit POST, independent of mission delivery and its cooldown. */
+  async testDuetWebhook(): Promise<{ ok: boolean; status?: number; message: string; sessionUrl?: string }> {
+    const url = (this.settings.duetWebhookUrl ?? '').trim();
+    if (!url) return { ok: false, message: 'Укажите URL webhook-триггера в поле выше.' };
+    if (!isAllowedRedirectUri(url)) {
+      return { ok: false, message: 'URL webhook должен начинаться с https:// (или http://localhost).' };
+    }
+    if (this.isShuttingDown) return { ok: false, message: 'ACC завершает работу. Проверка не запущена.' };
+
+    const token = this.settings.duetWebhookToken ?? '';
+    const text = 'ACC: проверка webhook Duet. Это тест связи, выполнять задания не нужно.';
+    const spec = buildDuetWakeRequest(url, token.trim().replace(/^Bearer$/i, ''), text, {
+      type: 'acc.webhook.test', channel: 'duet', timestamp: new Date().toISOString(),
+    });
+    const log = {
+      trigger: 'wake' as const, event: 'webhook_test', targetUrl: url, isAnthropicRoutine: spec.isAnthropicRoutine,
+    };
+    if (spec.isAnthropicRoutine && !spec.hasToken) {
+      this.appendDuetWebhookLog({ ...log, outcome: 'missing_token', attempts: 0 });
+      return { ok: false, message: 'Для Claude Routine /fire необходимо указать Bearer-токен.' };
+    }
+
+    let response: Awaited<ReturnType<typeof postWebhookJson>>;
+    try {
+      response = await postWebhookJson(url, spec.headers, spec.body, 15_000,
+        AbortSignal.any([this.wakeAbort.signal, AbortSignal.timeout(15_000)]));
+    } catch {
+      this.appendDuetWebhookLog({ ...log, outcome: 'network_error', attempts: 1 });
+      return { ok: false, message: 'Нет ответа от webhook. Проверьте адрес и сетевое соединение.' };
+    }
+
+    const { status } = response;
+    const verdict = classifyDuetWebhookResponse(status, response.text);
+    const retryAfter = verdict.rateLimited && response.retryAfter && /^\d{1,9}$/.test(response.retryAfter)
+      ? response.retryAfter : undefined;
+    this.appendDuetWebhookLog({ ...log, outcome: verdict.outcome, attempts: 1, status, retryAfter });
+    if (verdict.rateLimited) {
+      return { ok: false, status, message: `Лимит запросов (HTTP ${status}). ` +
+        (retryAfter ? `Повторите через ${retryAfter} с.` : 'Повторите позже.') };
+    }
+    if (!verdict.ok) return { ok: false, status, message: `Webhook вернул ошибку HTTP ${status}.` };
+
+    const message = spec.isAnthropicRoutine
+      ? `Claude Routine /fire принял тестовый запрос (HTTP ${status}).`
+      : `Webhook принял тестовое сообщение (HTTP ${status}).`;
+    if (this.isShuttingDown || (this.settings.duetWebhookUrl ?? '').trim() !== url ||
+        (this.settings.duetWebhookToken ?? '') !== token) {
+      return { ok: true, status, message };
+    }
+    let sessionUrl: string | undefined;
+    // The receiver controls the response. Only an ordinary, credential-free HTTPS link may reach the UI.
+    // A query or fragment may contain a share/access token; omit these links instead of trying to fix them.
+    try {
+      const data = JSON.parse(response.text);
+      const raw = data?.claude_code_session_url ?? data?.session_url;
+      if (typeof raw === 'string' && /^https:\/\//i.test(raw) && !/[?#\s\\]/.test(raw)) {
+        const session = new URL(raw);
+        const target = new URL(url);
+        const privateParts = [spec.headers.Authorization?.slice('Bearer '.length),
+          decodeURIComponent(target.username), decodeURIComponent(target.password)];
+        if (session.protocol === 'https:' && !session.username && !session.password && !session.search && !session.hash &&
+            /^\/[a-zA-Z0-9._~/-]*$/.test(session.pathname) &&
+            (!spec.isAnthropicRoutine || /(^|\.)(claude\.ai|claude\.com)$/i.test(session.hostname)) &&
+            !privateParts.some(part => part && session.href.includes(part)) &&
+            this.redactWakeText(session.href) === session.href) {
+          sessionUrl = session.href;
+        }
+      }
+    } catch { /* A link is optional, even for a successful response. */ }
+    this.duetLastActivityAt = new Date().toISOString();
+    this.callbacks.onStatusChanged();
+    return { ok: true, status, message, ...(sessionUrl ? { sessionUrl } : {}) };
   }
 
   /**
