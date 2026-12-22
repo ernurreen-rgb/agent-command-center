@@ -75,7 +75,7 @@ import { DriveSync, redactSecrets } from './driveSync';
 import {
   RUN_STARTING_TOOLS,
   PAUSE_GATED_READONLY_TOOLS,
-  buildFeedEntries,
+  buildFeedEntries, taskAge, type ActiveDotsTask,
   effectivePresetForMission,
   matchApprovalOption,
   summarizeMissions,
@@ -514,7 +514,9 @@ export class OrchestratorEngine {
 
   private syncTimer?: NodeJS.Timeout;
   private syncing=false;
-  private syncTasks=new Map<string,()=>void>();
+  private syncTasks=new Map<string, {abort:()=>void; task:ActiveDotsTask}>();
+  private readonly abandonedDotsRuns = new WeakSet<AgentRunLog>();
+  private readonly dotsGeneration = new WeakMap<Mission,number>();
   /** Query only ACC-owned worktree branches in the selected, explicitly opted-in ACC repository. */
   async checkMissionPullRequests():Promise<void> {
     const settings=this.store.getSettings();
@@ -551,13 +553,13 @@ export class OrchestratorEngine {
               m.prSyncProof={number:pr.number,branch,localHead,lastPushed:result.merge};
               this.store.upsertMission(m);this.store.flushSync();
             }
-            if(m.prSyncConflict) {this.syncTasks.get(m.id)?.();this.syncTasks.delete(m.id);delete m.prSyncConflict;this.store.upsertMission(m);}
+            if(m.prSyncConflict) {this.syncTasks.get(m.id)?.abort();this.syncTasks.delete(m.id);delete m.prSyncConflict;this.store.upsertMission(m);}
             continue;
           }
           const key=[pr.number,result.main,result.head].join(':');
           if(m.prSyncConflict?.key!==key) {
-            this.syncTasks.get(m.id)?.(); this.syncTasks.delete(m.id);
-            m.prSyncConflict={key,notified:false,dispatched:false};
+            this.syncTasks.get(m.id)?.abort(); this.syncTasks.delete(m.id);
+            m.prSyncConflict={key,dispatchKey:crypto.randomUUID(),notified:false,dispatched:false};
           }
           const conflict=m.prSyncConflict;
           const title='Конфликт синхронизации PR #'+pr.number;
@@ -572,18 +574,19 @@ export class OrchestratorEngine {
           }
           const bridge=this.dotsBridge.getStatus();
           if(!conflict.finished && !this.syncTasks.has(m.id) && settings.agents.dots.enabled && settings.dotsBridge.enabled && bridge.running &&
-              (bridge.dotsTokensCount || bridge.dotsSubscriptions.length) && !this.standalone.busy() && await current()) {
-            const task=this.dotsBridge.dispatchTask({conflictKey:key,targetAgent:'dots',from:m.chiefAgent,missionId:m.id,title,prompt:summary,
+              (bridge.dotsTokensCount || bridge.dotsSubscriptions.length) && !this.standalone.busy() && await current() && !['completed','failed','blocked','aborted'].includes(m.status)) {
+            const task=this.dotsBridge.dispatchTask({conflictKey:conflict.dispatchKey ?? key,targetAgent:'dots',from:m.chiefAgent,missionId:m.id,title,prompt:summary,
               projectPath:'https://github.com/'+ACC_REPOSITORY});
             if (task.taskId) {
-              this.syncTasks.set(m.id,task.abort);
+              this.syncTasks.set(m.id,{abort:task.abort,task:{task_id:task.taskId, mission_id:m.id,
+                started_at:new Date().toISOString(), age_ms:0, state:'pending', title}});
               conflict.dispatched=true;this.store.upsertMission(m);this.store.flushSync();
               void task.promise.then(reply=>{
-                if(this.syncTasks.get(m.id)!==task.abort) return;
+                if(this.syncTasks.get(m.id)?.abort!==task.abort) return;
                 this.syncTasks.delete(m.id);
                 if(this.isShutdown || reply.aborted || this.store.getMission(m.id)?.prSyncConflict!==conflict) return;
                 conflict.finished=true;this.store.upsertMission(m);this.store.flushSync();
-              }).catch(()=>{if(this.syncTasks.get(m.id)===task.abort) this.syncTasks.delete(m.id);});
+              }).catch(()=>{if(this.syncTasks.get(m.id)?.abort===task.abort) this.syncTasks.delete(m.id);});
             }
           }
         } catch { /* Ref changed, credentials unavailable or Git failed: do not push or invent a conflict. Retry next check. */ }
@@ -770,6 +773,10 @@ export class OrchestratorEngine {
       liveAgents: this.liveAgents,
       projectContexts: this.store.getProjectContexts(),
       dotsStatus: this.dotsBridge.getStatus(),
+      activeDotsMissionIds: [...new Set([
+        ...this.dotsBridge.getActiveTasks('dots').map(t=>t.missionId), ...this.syncTasks.keys(),
+        ...this.store.getMissions().filter(m=>!m.dotsWorkerOnly && m.runs.some(r=>r.agent==='dots' && r.status==='running')).map(m=>m.id),
+      ])],
       bridgePort: this.bridge.port,
       agyMcpConnected: this.agyMcpConnected,
       driveSyncStatus: {
@@ -1259,7 +1266,10 @@ export class OrchestratorEngine {
       case 'get_mission_feed': {
         const mission = targetMission;
         if (!mission || !this.standalone.visible(mission,owner)) return { ok: false, error: 'Mission not found.' };
+        const activeDotsTasks = this.activeDotsTasks([mission]);
+        const start = mission.runs[0]?.startedAt ?? mission.createdAt;
         const { entries, truncated } = buildFeedEntries(mission, {
+          activeDotsTasks,
           since: str(args.since) || undefined,
           includeRunOutput: Boolean(args.include_run_output),
           maxChars: Number(args.max_chars) || 20_000,
@@ -1270,7 +1280,10 @@ export class OrchestratorEngine {
           mission_id: mission.id,
           title: publicMissionTitle(mission, s => this.cleanPublicText(s)),
           status: mission.status,
-          ...(mission.standalone ? {queue_state:mission.standalone.phase, reason:mission.standalone.reason} : {}),
+          active_dots_tasks:activeDotsTasks,
+          ...(mission.standalone ? {queue_state:mission.standalone.phase, reason:mission.standalone.reason,
+            standalone:{phase:mission.standalone.phase, started_at:start, age_ms:taskAge(start,
+              mission.runs[0]?.finishedAt ? Date.parse(mission.runs[0].finishedAt) : undefined)}} : {}),
           updated_at: mission.updatedAt,
           truncated,
           entries,
@@ -1369,10 +1382,11 @@ export class OrchestratorEngine {
         const mission = targetMission;
         if (!mission) return { ok: false, error: 'Mission not found.' };
         void this.driveSync?.logRemote(`${source} · stop_mission · ${mission.id}`);
-        this.abortMission(mission.id);
+        const wasRunning = mission.status === 'running' || mission.status === 'waiting_approval';
+        const cancelled = this.abortMission(mission.id);
         const status = this.store.getMission(mission.id)?.status;
-        return { ok: status === 'aborted', mission_id: mission.id, status,
-          ...(status !== 'aborted' ? {error:'Mission was not running.'} : {}) };
+        const ok = (wasRunning && status === 'aborted') || cancelled.length > 0;
+        return {ok, mission_id:mission.id, status, ...(ok ? {cancelled_dots_tasks:cancelled} : {error:'Mission was not running.'})};
       }
 
       case 'read_memory': {
@@ -2046,13 +2060,20 @@ export class OrchestratorEngine {
     }
   }
 
-  abortMission(missionId: string): void {
-    this.lanes.cancel(missionId);
+  abortMission(missionId: string) {
     const direct = this.store.getMission(missionId);
+    if (direct && !direct.standalone && !this.isShutdown && !this.deleting.has(missionId) &&
+        ['completed','failed','blocked','aborted'].includes(direct.status)) {
+      // Terminal recovery only abandons residual Dots work, not other agents or prior decisions.
+      return this.abandonDotsTasks(direct, 'Stop requested');
+    }
+    this.lanes.cancel(missionId);
     if (direct?.standalone) {
       if (activeLease(direct.standalone)) this.standalone.stop(direct, 'Stopped; not retried.');
-      return;
+      return [];
     }
+    // Capture live task IDs before generic process killers close their bridge waiters.
+    const cancelled = direct ? this.abandonDotsTasks(direct, 'Stop requested') : [];
     const killers = this.activeKillers.get(missionId);
     if (killers) {
       for (const kill of killers) {
@@ -2067,7 +2088,7 @@ export class OrchestratorEngine {
 
     const mission = this.store.getMission(missionId);
     // Stop any remaining process on exit without cancelling an owner's durable decision.
-    if (this.isShutdown && mission?.approvals.some((a) => isOpenAcceptance(mission, a))) return;
+    if (this.isShutdown && mission?.approvals.some((a) => isOpenAcceptance(mission, a))) return cancelled;
 
     // Cancel any pending approvals for this mission
     for (const [approvalId, entry] of Array.from(this.pendingApprovals.entries())) {
@@ -2108,6 +2129,7 @@ export class OrchestratorEngine {
       }
     }
     this.emitSnapshot();
+    return cancelled;
   }
 
   abortRun(runId: string): void {
@@ -2685,6 +2707,7 @@ export class OrchestratorEngine {
       if (result.errorText) result.errorText = this.cleanPublicText(result.errorText);
     }
     const freshMission = this.store.getMission(missionId);
+    if (this.abandonedDotsRuns.has(runLog)) return;
     runLog.finishedAt = new Date().toISOString();
     runLog.outputText = result.outputText;
     runLog.errorText = result.errorText;
@@ -3129,6 +3152,7 @@ ${directiveBody}`;
     }
 
     const freshMission = this.store.getMission(missionId);
+    if (this.abandonedDotsRuns.has(runLog)) return;
     runLog.finishedAt = new Date().toISOString();
     runLog.outputText = result.outputText;
     runLog.errorText = result.errorText;
@@ -3310,7 +3334,11 @@ ${directiveBody}`;
       !(mission.remoteSource && this.store.getSettings().remoteControl.paused) &&
       (!step || (mission.pipeline?.directiveId===step.directive.id && mission.status==='running'));
     type Outcome={ok:boolean; agent:AgentId; output:string; failureKind?:RunAgentResult['failureKind']; error?:string; sessionId?:string; aborted?:boolean};
+    const generation = this.dotsGeneration.get(mission);
     const run=async(target:AgentId):Promise<Outcome>=>{
+      if (target === 'dots' && generation !== this.dotsGeneration.get(mission)) {
+        return {ok:false,aborted:true,agent:target,output:'',error:'Mission ended before dispatch.'};
+      }
       if (!valid() || !this.store.getSettings().agents[target]?.enabled || !this.cliStatuses[target]?.installed ||
           (target==='dots' && this.standalone.busy())) return {ok:false,aborted:true,agent:target,output:'',error:'Queued route unavailable.'};
       const cwd = this.getMissionCwd(mission);
@@ -3453,6 +3481,7 @@ ${directiveBody}`;
         this.unregisterKiller(mission.id, runId, killHandle);
       }
 
+      if (this.abandonedDotsRuns.has(runLog)) return {ok:false, aborted:true, agent:target, output:'', error:runLog.errorText};
       runLog.finishedAt = new Date().toISOString();
       runLog.outputText = result.outputText;
       runLog.errorText = result.errorText;
@@ -3661,12 +3690,73 @@ ${directiveBody}`;
     });
   }
 
+  /** Join by task ID so bridge, sync and persisted run records describe one task once. */
+  private activeDotsTasks(missions: Mission[]): ActiveDotsTask[] {
+    const tasks = new Map<string,ActiveDotsTask>();
+    const visible = new Set<string>();
+    const redact = (s:string) => this.dotsBridge.redactWakeText(this.cleanPublicText(s));
+    const clean = (s:string) => shortPublic(s, 200, redact);
+    for (const m of missions) {
+      if (m.dotsWorkerOnly || m.standalone) continue;
+      visible.add(m.id);
+      for (const r of m.runs) if (r.agent === 'dots' && r.status === 'running') {
+        const id = r.sessionId || r.id;
+        tasks.set(id,{task_id:clean(id), mission_id:m.id, state:'running', started_at:r.startedAt,
+          age_ms:taskAge(r.startedAt), title:clean(r.taskTitle)});
+      }
+      const sync = this.syncTasks.get(m.id)?.task;
+      if (sync) tasks.set(sync.task_id,{...sync, age_ms:taskAge(sync.started_at), title:clean(sync.title)});
+    }
+    for (const t of this.dotsBridge.getActiveTasks('dots', missions.length===1 ? missions[0].id : undefined, redact)) {
+      if (visible.has(t.missionId)) tasks.set(t.taskId,{task_id:t.taskId, mission_id:t.missionId,
+        started_at:t.createdAt, age_ms:t.ageMs, state:t.status, title:t.title});
+    }
+    return [...tasks.values()];
+  }
+
+  private abandonDotsTasks(m: Mission, reason: string) {
+    if (m.dotsWorkerOnly || m.standalone) return [];
+    this.dotsGeneration.set(m,(this.dotsGeneration.get(m) ?? 0) + 1);
+    const tasks = this.activeDotsTasks([m]);
+    const at = new Date().toISOString();
+    const explanation = reason + '. ACC no longer accepts results; remote execution may continue.';
+    this.dotsBridge.cancelMissionTasks(m.id, explanation);
+    const sync = this.syncTasks.get(m.id);
+    if (sync) {
+      this.syncTasks.delete(m.id);
+      sync.abort();
+      if (m.prSyncConflict) m.prSyncConflict.finished = true;
+    }
+    for (const r of m.runs) if (r.agent === 'dots' && r.status === 'running') {
+      this.abandonedDotsRuns.add(r);
+      r.status = 'aborted'; r.finishedAt = at; r.errorText = explanation;
+      this.runLogger.finish(r);
+      for (const msg of m.messages ?? []) if (msg.runId === r.id && msg.status === 'running') msg.status = 'aborted';
+    }
+    if (this.liveAgents.dots.missionId === m.id) this.liveAgents.dots = {agent:'dots',state:'idle'};
+    if (tasks.length) {
+      for (const t of tasks) (m.messages ??= []).push({id:'msg_'+crypto.randomUUID(), missionId:m.id,
+        createdAt:at, from:'dots', to:'user', kind:'reply', status:'aborted', title:'Dots task abandoned by ACC',
+        body:`task_id: ${t.task_id}; previous_state: ${t.state}; age_ms: ${t.age_ms}. ${explanation}`});
+      m.updatedAt = at;
+      this.store.upsertMission(m);
+      this.store.flushSync();
+      this.emitSnapshot();
+    }
+    return tasks.map(({task_id, state:previous_state, started_at, age_ms}) => ({task_id, previous_state, started_at, age_ms}));
+  }
+
   private async handleGetTeamStatus(missionId: string): Promise<unknown> {
-    const history = runSignals(this.store.getMissions().filter(m => !m.dotsWorkerOnly));
-    const mission = this.store.getMission(missionId);
+    const visible = this.store.getMissions().filter(m => !m.dotsWorkerOnly && !m.standalone);
+    const history = runSignals(visible);
+    const active = this.activeDotsTasks(visible);
+    const dotsLive = this.liveAgents.dots;
+    const privateLive = !!dotsLive.missionId && !visible.some(m=>m.id===dotsLive.missionId);
+    const dotsState = active.length ? 'working' : privateLive ? 'idle' : dotsLive.state;
+    const mission = visible.find(m=>m.id===missionId);
     const settings = this.store.getSettings();
     return {
-      missionId,
+      missionId:mission?.id ?? '',
       chiefAgent: mission?.chiefAgent ?? settings.chiefAgent,
       workspaceMode: mission?.workspaceMode ?? settings.workspaceMode,
       cwd: mission ? this.getMissionCwd(mission) : settings.projectPath,
@@ -3677,9 +3767,12 @@ ${directiveBody}`;
         enabled: settings.agents[id].enabled,
         role: settings.agents[id].role,
         queue_length: this.lanes.length(id),
-        liveState: this.liveAgents[id].state,
-        currentTask: this.liveAgents[id].currentTask ? shortPublic(this.liveAgents[id].currentTask, 200, s => this.cleanPublicText(s)) : null,
-        availability: availability(settings.agents[id].enabled, this.cliStatuses[id].installed, this.liveAgents[id].state, this.authQuotas[id], history.get(id)),
+        ...(id === 'dots' ? {active_tasks:active} : {}),
+        liveState: id === 'dots' ? dotsState : this.liveAgents[id].state,
+        currentTask: id === 'dots' && privateLive ? null : this.liveAgents[id].currentTask ? shortPublic(this.liveAgents[id].currentTask, 200, s => this.cleanPublicText(s)) : null,
+        availability: {...availability(settings.agents[id].enabled, this.cliStatuses[id].installed,
+          id === 'dots' ? dotsState : this.liveAgents[id].state, this.authQuotas[id], history.get(id)),
+          ...(id === 'dots' && active.length ? {state:'busy'} : {})},
       })),
     };
   }
@@ -3837,7 +3930,9 @@ ${directiveBody}`;
   }
 
   private notifyTerminal(m: Mission, body = ''): void {
-    if (!['completed', 'aborted', 'failed', 'blocked'].includes(m.status) || this.isShutdown) return;
+    if (!['completed', 'aborted', 'failed', 'blocked'].includes(m.status)) return;
+    this.abandonDotsTasks(m, 'Mission ' + m.status);
+    if (this.isShutdown) return;
     const key = (m.directives.at(-1)?.id ?? m.pipeline?.directiveId ?? 'initial') + ':' + m.status;
     if (m.status === 'aborted') {
       if (this.terminalNotices.get(m) === key) return;

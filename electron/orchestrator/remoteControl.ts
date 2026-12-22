@@ -146,7 +146,7 @@ export function getCloudControlToolDefs(agentLabel: string) {
     {
       name: 'get_mission_feed',
       description:
-        'Read one mission feed: directives, agent messages, reports, approvals and (optionally) run outputs, newest last. Pass since (ISO time) to get only new items.',
+        'Read one mission feed: directives, messages, reports, approvals, active Dots tasks with state and age, and optional run outputs, newest last. Pass since (ISO time) to get only new items.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -214,7 +214,7 @@ export function getCloudControlToolDefs(agentLabel: string) {
     },
     {
       name: 'stop_mission',
-      description: 'Stop all running agents of a mission. Always allowed, even when remote tasks are paused.',
+      description: 'Stop a running mission, or abandon remaining Dots tasks on a finished mission. ACC rejects later results; it cannot stop remote execution or undo external actions. Allowed while remote tasks are paused.',
       inputSchema: {
         type: 'object',
         properties: { mission_id: { type: 'string' } },
@@ -280,15 +280,32 @@ export function summarizeMissions(missions: Mission[], includeArchived: boolean,
 
 export interface FeedEntry {
   at: string;
-  kind: 'directive' | 'message' | 'report' | 'approval' | 'run' | 'webhook_delivery';
+  kind: 'directive' | 'message' | 'report' | 'approval' | 'run' | 'webhook_delivery' | 'dots_task';
   text: string;
+}
+
+export interface ActiveDotsTask {
+  task_id: string; mission_id: string; state: 'pending' | 'in_progress' | 'running';
+  started_at: string; age_ms: number; title: string;
+}
+
+export function taskAge(start: string, end = Date.now()) {
+  const ms = end - Date.parse(start);
+  return Number.isFinite(ms) ? Math.max(0, ms) : 0;
 }
 
 export function buildFeedEntries(
   m: Mission,
-  opts: { since?: string; includeRunOutput?: boolean; maxChars?: number; clean?: (s:string)=>string }
+  opts: { activeDotsTasks?: ActiveDotsTask[]; since?: string; includeRunOutput?: boolean; maxChars?: number; clean?: (s:string)=>string }
 ): { entries: FeedEntry[]; truncated: boolean } {
   const entries: FeedEntry[] = [];
+  for (const t of opts.activeDotsTasks ?? []) {
+    entries.push({at:t.started_at, kind:'dots_task', text:`[dots ${t.task_id}, ${t.state}] started_at: ${t.started_at}; age_ms: ${t.age_ms}; ${t.title}`});
+  }
+  if (m.dotsWorkerOnly && m.standalone) {
+    const start = m.runs[0]?.startedAt ?? m.createdAt;
+    entries.push({at:m.updatedAt, kind:'dots_task', text:`[standalone dots, ${m.standalone.phase}] started_at: ${start}; age_ms: ${taskAge(start, m.runs[0]?.finishedAt ? Date.parse(m.runs[0].finishedAt) : undefined)}`});
+  }
   for (const d of m.webhookDeliveries ?? []) {
     const http = d.httpStatus === undefined ? '' : ' HTTP ' + d.httpStatus;
     entries.push({at:d.at, kind:'webhook_delivery',
@@ -319,7 +336,8 @@ export function buildFeedEntries(
     if (m.dotsWorkerOnly) {
       for (const progress of run.publicProgress ?? []) entries.push({ at: progress.at, kind: 'run', text: '[progress dots] ' + progress.text });
     }
-    const head = `[run ${run.id} ${run.agent}${run.isChief ? ' chief' : ''}, ${run.status}] ${run.taskTitle}`;
+    const clock = run.agent === 'dots' && run.status === 'running' ? `; age_ms: ${taskAge(run.startedAt)}` : '';
+    const head = `[run ${run.id} ${run.agent}${run.isChief ? ' chief' : ''}, ${run.status}${clock}] ${run.taskTitle}`;
     entries.push({
       at: run.finishedAt || run.startedAt,
       kind: 'run',

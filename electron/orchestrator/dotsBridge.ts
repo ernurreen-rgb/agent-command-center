@@ -141,6 +141,8 @@ export interface DotsTaskRecord {
   createdAt: string;
   status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'aborted';
   workerOnly?: boolean;
+  cancelledAt?: string;
+  cancelReason?: string;
   progressLines: string[];
   response?: string;
 }
@@ -1738,6 +1740,35 @@ export class DotsBridgeServer {
     } catch { /* Poll remains authoritative; the durable scheduler bounds retries. */ }
   }
 
+  /** Safe metadata only; never export prompts, progress, or standalone leases. */
+  getActiveTasks(targetAgent?: CloudBridgeAgent, missionId?: string, clean = (s:string) => this.redactWakeText(s)) {
+    return [...this.tasks.values()].flatMap(t =>
+      !t.workerOnly && (!targetAgent || t.targetAgent === targetAgent) &&
+      (missionId === undefined || t.missionId === missionId) && (t.status === 'pending' || t.status === 'in_progress')
+        ? [{ taskId:t.id, missionId:t.missionId, targetAgent:t.targetAgent, status:t.status, createdAt:t.createdAt,
+             ageMs:Math.max(0, Date.now() - Date.parse(t.createdAt)), title:shortPublic(t.title, 200, clean) }]
+        : []);
+  }
+
+  /** Closes ACC's side only: remote execution and prior external effects cannot be cancelled. */
+  cancelTask(id: string, reason: string): boolean {
+    const t = this.tasks.get(id);
+    if (!t || t.workerOnly || (t.status !== 'pending' && t.status !== 'in_progress')) return false;
+    t.status = 'aborted';
+    t.cancelledAt = new Date().toISOString();
+    t.cancelReason = shortPublic(reason, 200, s => this.redactWakeText(s));
+    const waiter = this.waiters.get(id);
+    this.waiters.delete(id);
+    waiter?.resolve({ok:false, outputText:'', errorText:t.cancelReason, aborted:true});
+    this.callbacks.onStatusChanged();
+    return true;
+  }
+
+  cancelMissionTasks(missionId: string, reason: string) {
+    return this.getActiveTasks('dots', missionId).filter(t => this.cancelTask(t.taskId, reason))
+      .map(t => ({...t, previousStatus:t.status}));
+  }
+
   dispatchTask(params: {
     /** Internal stable key for a saved conflict task; never taken from a cloud tool argument. */
     conflictKey?: string;
@@ -1769,6 +1800,10 @@ export class DotsBridgeServer {
     const taskId = params.conflictKey && targetAgent==='dots'
       ? 'dot_sync_'+crypto.createHash('sha256').update(JSON.stringify([params.missionId,params.conflictKey])).digest('hex').slice(0,24)
       : `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+    // A saved conflict may be resumed after restart, never reopen a live or closed ID in this process.
+    if (this.tasks.has(taskId)) {
+      return {taskId:'', promise:Promise.resolve({ok:false, outputText:'', errorText:'Task ID already issued.'}), abort:()=>{}, dismiss:()=>{}};
+    }
     const record: DotsTaskRecord = {
       id: taskId,
       targetAgent,
@@ -1784,9 +1819,7 @@ export class DotsBridgeServer {
       progressLines: [],
     };
     this.tasks.set(taskId, record);
-    this.callbacks.onStatusChanged();
 
-    let abortFn = () => {};
     const promise = new Promise<{
       ok: boolean;
       outputText: string;
@@ -1794,17 +1827,12 @@ export class DotsBridgeServer {
       aborted?: boolean;
     }>((resolve) => {
       this.waiters.set(taskId, { resolve, onProgress: params.onProgress });
-      abortFn = () => {
-        const w = this.waiters.get(taskId);
-        if (w) {
-          this.waiters.delete(taskId);
-          record.status = 'aborted';
-          this.callbacks.onStatusChanged();
-          w.resolve({ ok: false, outputText: '', errorText: 'Отменено пользователем.', aborted: true });
-        }
-      };
-
-      if (!params.receiptOnly) void this.emitAppMessageEvent(record, params.onProgress);
+      this.callbacks.onStatusChanged();
+      if (!params.receiptOnly && this.waiters.has(taskId)) {
+        void this.emitAppMessageEvent(record, line => {
+          if (this.waiters.has(taskId) && this.tasks.get(taskId) === record) params.onProgress?.(line);
+        });
+      }
     });
 
     const dismiss = () => {
@@ -1815,7 +1843,7 @@ export class DotsBridgeServer {
       waiter.resolve({ ok: true, outputText: 'Уведомление закрыто.' });
       this.callbacks.onStatusChanged();
     };
-    return { taskId, promise, abort: abortFn, dismiss };
+    return { taskId, promise, abort: () => { if (this.tasks.get(taskId) === record) this.cancelTask(taskId, 'Отменено пользователем.'); }, dismiss };
   }
 
   private async emitAppMessageEvent(
@@ -3207,6 +3235,13 @@ export class DotsBridgeServer {
           status: t.status,
         })),
       };
+    }
+
+    if (name === 'report_task_progress' || name === 'reply_to_task') {
+      const task = this.tasks.get(String(args.task_id || ''));
+      if (task?.targetAgent === cloudAgent && !task.workerOnly && task.status === 'aborted') {
+        return {ok:false, cancelled:true, error:'Task abandoned by ACC; no further results accepted.'};
+      }
     }
 
     if (name === 'report_task_progress') {

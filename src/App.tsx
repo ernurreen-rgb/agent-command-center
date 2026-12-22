@@ -1074,6 +1074,13 @@ export default function App() {
                 </label>
               </details>
             )}
+            {activeMission && !isMissionRunning && snapshot.activeDotsMissionIds?.includes(activeMission.id) && (
+              <button type="button" className="mx-4 my-1 text-sm underline"
+                title="ACC перестанет принимать ответы. Работа в облаке может продолжиться."
+                onClick={() => void window.commandCenter.abortMission(activeMission.id)}>
+                Прекратить приём результатов Dots
+              </button>
+            )}
             <DirectiveComposer
               value={directiveText}
               onChange={setDirectiveText}

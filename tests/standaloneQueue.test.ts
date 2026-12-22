@@ -786,6 +786,13 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     const status = async () => (await tool('/mcp',observer,'get_team_status')).agents.find((a:{id:string}) => a.id === 'dots').availability;
     const before = await status();
     const t = await submit('private-failure');
+    const team = await tool('/mcp',observer,'get_team_status');
+    expect(team.agents.find((a:{id:string})=>a.id==='dots').active_tasks).toEqual([]);
+    for (const value of [t.task_id,t.mission_id,'private-failure']) expect(JSON.stringify(team)).not.toContain(value);
+    const feed = await control('get_mission_feed',{mission_id:t.mission_id});
+    expect(feed.standalone).toEqual({phase:'pending',started_at:expect.any(String),age_ms:expect.any(Number)});
+    expect(feed.active_dots_tasks).toEqual([]);
+    expect(feed.entries.some((e:{text:string})=>e.text.includes('[standalone dots, pending]'))).toBe(true);
     expect((await wt(w,'get_pending_tasks')).count).toBe(1);
     expect((await claim(w,t.task_id)).claimed).toBe(true);
     expect((await wt(w,'reply_to_task',{task_id:t.task_id,status:'failed',response:'fixture: usage limit reached'})).delivered).toBe(true);

@@ -338,7 +338,7 @@ export interface Mission {
   /** Last normal sync push; lets the checked-out branch stay untouched across subsequent main updates. */
   prSyncProof?: {number:number;branch:string;localHead:string;lastPushed:string};
   /** Only written for a verified conflict on this mission's ACC-owned remote PR. */
-  prSyncConflict?: { key:string; notified:boolean; dispatched:boolean; finished?:boolean };
+  prSyncConflict?: { key:string; dispatchKey?:string; notified:boolean; dispatched:boolean; finished?:boolean };
   /** Standalone Duet → Dots turn; never continue it through a local chief. */
   dotsWorkerOnly?: boolean;
   standalone?: import('./standalone').StandaloneLease;
@@ -416,6 +416,7 @@ export interface OrchestratorSnapshot {
   liveAgents: Record<AgentId, LiveAgentState>;
   projectContexts: Record<string, ProjectContext>;
   dotsStatus: DotsBridgeStatus;
+  activeDotsMissionIds?: string[];
   bridgePort: number;
   agyMcpConnected: boolean;
   driveSyncStatus?: {
