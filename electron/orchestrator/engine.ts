@@ -33,7 +33,7 @@ import type {
 import { ACCEPT, REJECT, REQUEST_FIXES, reviewSettings, acceptanceBody, checkPipelineRoles, isOpenAcceptance, reviewPrompt } from './pipeline';
 import { FINISH_EVENTS, missionNotice, noticeText, publicMissionTitle, publicApprovalDescription, shortPublic } from './missionNotice';
 import { AgentLanes } from './agentLanes';
-import { noteSuccess, observedAgentStatus, runSignals } from './agentAvailability';
+import { availability, noteSuccess, observedAgentStatus, runSignals } from './agentAvailability';
 import { ACC_REPOSITORY, boundPr, isAccProject, readOpenAccPr, syncOpenBranch, verifiedMissionBranch } from './prAutoSync';
 import { createPrStatusReader } from './prStatus';
 import {allowed as boardAllowed,createBoardReader,reviewedSource,parseReview,reviewFormat,PUBLIC_REPO} from './prBoard';
@@ -310,7 +310,7 @@ export class OrchestratorEngine {
       onGetPrStatus: createPrStatusReader(undefined, s => this.cleanPublicText(s)),
       onGetTeamStatus: async () => {
         const active = this.store.getMissions().find(m=>!m.dotsWorkerOnly);
-        return this.handleGetTeamStatus(active?.id || '');
+        return this.observedTeamStatus(active?.id || '');
       },
       onGetProjectDiff: async () => {
         const active = this.store.getMissions().find(m=>!m.dotsWorkerOnly);
@@ -404,7 +404,7 @@ export class OrchestratorEngine {
       onDelegateParallel: (payload) => this.handleDelegateParallel(payload),
       onReport: (payload) => this.handleReport(payload),
       onRequestApproval: (payload) => this.handleRequestApproval(payload),
-      onGetTeamStatus: (missionId) => this.handleGetTeamStatus(missionId),
+      onGetTeamStatus: (missionId) => this.observedTeamStatus(missionId),
       onGetProjectDiff: (missionId) => this.getMissionDiff(missionId),
       onOpenInBrowser: async ({ missionId, target }) => {
         const clean = target.trim();
@@ -760,6 +760,52 @@ export class OrchestratorEngine {
       plan: 'Cloud MCP',
       quotas: [],
     };
+  }
+
+  private agentSignals() {
+    const history = runSignals(this.store.getMissions());
+    for (const id of ['dots','duet'] as const) {
+      const signal = history.get(id) ?? {};
+      noteSuccess(signal, this.dotsBridge.getVerifiedSuccess(id));
+      history.set(id, signal);
+    }
+    return history;
+  }
+
+  private agentLiveView(): Record<AgentId,LiveAgentState> {
+    if (!ALL_AGENTS.some(id=>this.liveAgents[id].state==='error')) return this.liveAgents;
+    const history = this.agentSignals(), agents = {...this.liveAgents};
+    for (const id of ALL_AGENTS) {
+      const live = agents[id];
+      if (live.state !== 'error') continue;
+      const {liveState} = observedAgentStatus(this.store.getSettings().agents[id].enabled, this.cliStatuses[id].installed,
+        live.state, this.authQuotas[id], history.get(id), Date.now(), live.errorAt);
+      if (liveState !== live.state) agents[id] = {agent:id,state:liveState};
+    }
+    return agents;
+  }
+
+  /** Keep the team inventory independent of the health projection (including any reported active tasks). */
+  private async observedTeamStatus(missionId: string) {
+    const raw = this.store.getMission(missionId);
+    const scopedId = raw?.dotsWorkerOnly || raw?.standalone ? '' : missionId;
+    const team = await this.handleGetTeamStatus(scopedId) as {agents:{
+      id:AgentId; liveState:LiveAgentState['state']; currentTask:string|null; active_tasks?:unknown[];
+    }[]};
+    const history = this.agentSignals();
+    const settings = this.store.getSettings(), now = Date.now();
+    return {...team, agents:team.agents.map(agent=>{
+      const {id} = agent;
+      const live = this.liveAgents[id];
+      const mission = live.missionId ? this.store.getMission(live.missionId) : undefined;
+      const visible = !mission?.dotsWorkerOnly && !mission?.standalone;
+      const state = observedAgentStatus(settings.agents[id].enabled, this.cliStatuses[id].installed,
+        visible ? agent.liveState : 'idle', this.authQuotas[id], history.get(id), now, visible ? live.errorAt : undefined);
+      return {...agent, ...state,
+        currentTask: visible ? agent.currentTask : null,
+        // Work already reported by the team inventory remains busy, even during recovery.
+        ...(id === 'dots' && !!agent.active_tasks?.length ? {liveState:'working',availability:{...state.availability,state:'busy'}} : {})};
+    })};
   }
 
   getSnapshot(): OrchestratorSnapshot {
@@ -3668,49 +3714,26 @@ ${directiveBody}`;
     });
   }
 
-  private agentSignals() {
-    const history = runSignals(this.store.getMissions());
-    for (const id of ['dots','duet'] as const) {
-      const signal = history.get(id) ?? {};
-      noteSuccess(signal, this.dotsBridge.getVerifiedSuccess(id));
-      history.set(id, signal);
-    }
-    return history;
-  }
-
-  private agentLiveView(): Record<AgentId,LiveAgentState> {
-    if (!ALL_AGENTS.some(id=>this.liveAgents[id].state==='error')) return this.liveAgents;
-    const history = this.agentSignals(), agents = {...this.liveAgents};
-    for (const id of ALL_AGENTS) {
-      const live = agents[id];
-      if (live.state !== 'error') continue;
-      const {liveState} = observedAgentStatus(this.store.getSettings().agents[id].enabled, this.cliStatuses[id].installed,
-        live.state, this.authQuotas[id], history.get(id), Date.now(), live.errorAt);
-      if (liveState !== live.state) agents[id] = {agent:id,state:liveState};
-    }
-    return agents;
-  }
-
   private async handleGetTeamStatus(missionId: string): Promise<unknown> {
-    const history = this.agentSignals();
+    const history = runSignals(this.store.getMissions().filter(m => !m.dotsWorkerOnly));
     const mission = this.store.getMission(missionId);
-    const settings = this.store.getSettings(), now = Date.now();
-    const publicMission = mission?.dotsWorkerOnly || mission?.standalone ? undefined : mission;
+    const settings = this.store.getSettings();
     return {
-      missionId: publicMission?.id ?? '',
-      chiefAgent: publicMission?.chiefAgent ?? settings.chiefAgent,
-      workspaceMode: publicMission?.workspaceMode ?? settings.workspaceMode,
-      cwd: publicMission ? this.getMissionCwd(publicMission) : settings.projectPath,
-      agents: ALL_AGENTS.map(id => {
-        const live = this.liveAgents[id], cfg=settings.agents[id], cli=this.cliStatuses[id];
-        const m = live.missionId ? this.store.getMission(live.missionId) : undefined;
-        const visible = !m?.dotsWorkerOnly && !m?.standalone;
-        const state = observedAgentStatus(cfg.enabled, cli.installed, visible ? live.state : 'idle',
-          this.authQuotas[id], history.get(id), now, visible ? live.errorAt : undefined);
-        return {id,name:cli.name,installed:cli.installed,enabled:cfg.enabled,role:cfg.role,
-          queue_length:this.lanes.length(id),...state,
-          currentTask:visible && live.currentTask ? shortPublic(live.currentTask, 200, s => this.cleanPublicText(s)) : null};
-      }),
+      missionId,
+      chiefAgent: mission?.chiefAgent ?? settings.chiefAgent,
+      workspaceMode: mission?.workspaceMode ?? settings.workspaceMode,
+      cwd: mission ? this.getMissionCwd(mission) : settings.projectPath,
+      agents: ALL_AGENTS.map((id) => ({
+        id,
+        name: this.cliStatuses[id].name,
+        installed: this.cliStatuses[id].installed,
+        enabled: settings.agents[id].enabled,
+        role: settings.agents[id].role,
+        queue_length: this.lanes.length(id),
+        liveState: this.liveAgents[id].state,
+        currentTask: this.liveAgents[id].currentTask ? shortPublic(this.liveAgents[id].currentTask, 200, s => this.cleanPublicText(s)) : null,
+        availability: availability(settings.agents[id].enabled, this.cliStatuses[id].installed, this.liveAgents[id].state, this.authQuotas[id], history.get(id)),
+      })),
     };
   }
 
