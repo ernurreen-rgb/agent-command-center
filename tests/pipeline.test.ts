@@ -667,6 +667,124 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
     expect(desktopDecision).not.toHaveBeenCalled(); expect(cliRun).not.toHaveBeenCalled();
   });
 
+  const bridge = () => (engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+  function detached(m:Mission, title='Synthetic detached task', targetAgent:'dots'|'duet'='dots') {
+    return bridge().dispatchTask({missionId:m.id, from:'codex', title, prompt:'synthetic prompt', targetAgent,
+      projectPath:project, receiptOnly:true});
+  }
+  const remote = (name:string,m:Mission) => tool('duet',duetKey,name,{mission_id:m.id});
+
+  it.each(['completed','failed','blocked','aborted'] as const)(
+    'abandons residual tasks on %s without changing the mission verdict or accepting late replies', async status => {
+      const dots = await connectDots(), m = engine.createMission({missionMode:'chief'});
+      m.status = status;
+      const one = detached(m,'Fixture Bearer syntheticCredential765'), two = detached(m);
+      const other = detached(engine.createMission()), duet = detached(m, 'Unrelated Duet', 'duet');
+      expect((await tool('dots',dots,'report_task_progress',{task_id:one.taskId,message:'fixture'})).ok).toBe(true);
+      const orphan = {id:'run_1234567890',missionId:m.id,agent:'dots' as const,isChief:false,taskTitle:'orphan',
+        prompt:'',cwd:project,status:'running' as const,startedAt:new Date(Date.now()-39000).toISOString(),outputText:'',streamLines:[]};
+      m.runs.push(orphan);
+      const feed = await remote('get_mission_feed',m);
+      expect(feed.active_dots_tasks).toHaveLength(3);
+      expect(feed.active_dots_tasks).toEqual(expect.arrayContaining([
+        expect.objectContaining({task_id:one.taskId,state:'in_progress',age_ms:expect.any(Number)}),
+        expect.objectContaining({task_id:two.taskId,state:'pending',started_at:expect.any(String)}),
+        expect.objectContaining({task_id:orphan.id,state:'running',age_ms:expect.any(Number)})]));
+      expect(feed.entries.filter((e:any)=>e.kind==='dots_task')).toHaveLength(3);
+      expect(feed.entries.find((e:any)=>e.kind==='run').text).toContain('age_ms:');
+      const team = await tool('duet',duetKey,'get_team_status');
+      const member = team.agents.find((a:any)=>a.id==='dots');
+      expect(member).toMatchObject({availability:{state:'busy'},liveState:'working'});
+      expect(member.active_tasks).toHaveLength(4);
+      expect(JSON.stringify([team,feed])).not.toContain('syntheticCredential765');
+      expect(engine.getSnapshot().activeDotsMissionIds).toContain(m.id);
+      const stop = await remote('stop_mission',m);
+      expect(stop).toMatchObject({ok:true,status,mission_id:m.id});
+      expect(stop.cancelled_dots_tasks).toHaveLength(3);
+      for (const task of [one,two]) expect(await task.promise).toMatchObject({ok:false,aborted:true,outputText:''});
+      expect(orphan).toMatchObject({status:'aborted',finishedAt:expect.any(String),errorText:expect.stringContaining('remote execution may continue')});
+      const persisted = new StateStore(state).getMission(m.id)!;
+      expect(persisted.status).toBe(status);
+      const events = persisted.messages!.filter(msg=>msg.title==='Dots task abandoned by ACC');
+      expect(events).toHaveLength(3);
+      expect(events.map(e=>e.body).join(' ')).toContain('previous_state: in_progress');
+      expect(JSON.stringify(events)).not.toContain('syntheticCredential765');
+      const final = await remote('get_mission_feed',m);
+      expect(final.active_dots_tasks).toEqual([]);
+      expect(engine.getSnapshot().activeDotsMissionIds).not.toContain(m.id);
+      expect(final.entries.some((e:any)=>e.text.includes(one.taskId)&&e.text.includes('Stop requested'))).toBe(true);
+      for (const [name,data] of [['report_task_progress',{message:'late'}],['reply_to_task',{response:'late'}]] as const)
+        expect(await tool('dots',dots,name,{task_id:one.taskId,...data})).toMatchObject({ok:false,cancelled:true});
+      expect(await remote('get_mission_feed',m)).toEqual(final);
+      expect(await remote('stop_mission',m)).toMatchObject({ok:false,status,error:'Mission was not running.'});
+      expect((await tool('dots',dots,'get_pending_tasks')).tasks.map((t:any)=>t.task_id)).toEqual([other.taskId]);
+      expect((await tool('duet',duetKey,'get_pending_tasks')).tasks.map((t:any)=>t.task_id)).toContain(duet.taskId);
+      duet.abort();other.abort();
+    });
+
+  it.each(['chief','direct','pipeline'] as const)('closes detached work at the real %s terminal transition',async mode=>{
+    const dots=await connectDots();let release!:()=>void;
+    const hold=new Promise<void>(r=>{release=r;});
+    cliRun.mockImplementation(async()=>{await hold;return success('finished');});
+    engine.updateSettings({pipeline:localRoles});
+    const m=engine.createMission({missionMode:mode==='pipeline'?'pipeline':'chief',chiefAgent:'codex'});
+    const start=mode==='direct' ? await engine.sendDirectMessage({missionId:m.id,targetAgent:'codex',text:'fixture'}) :
+      await engine.sendDirective({missionId:m.id,text:'fixture'});
+    expect(start.ok).toBe(true);
+    const task=detached(m);release();
+    if(mode==='pipeline') {
+      await finishAt(m.id,'duet_acceptance');
+      expect(engine.resolveApproval(m.pipeline!.approvalId!,REJECT).ok).toBe(true);
+    }
+    expect(await task.promise).toMatchObject({ok:false,aborted:true});
+    expect(m.status).toBe(mode==='pipeline'?'failed':'completed');
+    expect((await tool('dots',dots,'reply_to_task',{task_id:task.taskId,response:'late'})).cancelled).toBe(true);
+    expect((await remote('get_mission_feed',m)).entries.some((e:any)=>e.text.includes('Mission '+m.status))).toBe(true);
+  });
+
+  it('abandons a live local-bridge delegation when its chief exits, and never starts its queued sibling',async()=>{
+    const dots=await connectDots();
+    let release!:()=>void, first!:Promise<any>, queued!:Promise<any>;
+    const hold=new Promise<void>(r=>{release=r;});
+    cliRun.mockImplementationOnce(async o=>{
+      const delegate=(name:string)=>fetch(o.bridgeUrl+'/api/delegate',{method:'POST',
+        headers:{'Content-Type':'application/json','x-cc-token':o.bridgeToken},
+        body:JSON.stringify({missionId:o.missionId,targetAgent:'dots',taskTitle:name,prompt:'fixture only'})}).then(r=>r.json());
+      first=delegate('first detached');
+      await vi.waitFor(async()=>expect((await tool('dots',dots,'get_pending_tasks')).count).toBe(1),eventWait);
+      queued=delegate('second detached');
+      await hold;
+      return success('chief finished');
+    });
+    const {missionId}=await engine.sendDirective({text:'fixture',chiefAgent:'codex',missionMode:'chief'});
+    const m=mission(missionId);
+    try {
+      await vi.waitFor(async()=>expect((await tool('duet',duetKey,'get_team_status')).agents.find((a:any)=>a.id==='dots').queue_length).toBe(1),eventWait);
+    } finally { release(); }
+    expect(await first).toMatchObject({ok:false,aborted:true});
+    expect((await queued).ok).toBe(false);
+    expect(m.status).toBe('completed');
+    expect(m.runs.filter(r=>r.agent==='dots').map(r=>r.status)).toEqual(['aborted']);
+    expect(m.messages?.filter(msg=>msg.title==='Dots task abandoned by ACC')).toHaveLength(1);
+    expect((await tool('dots',dots,'get_pending_tasks')).count).toBe(0);
+  });
+
+  it('stops an in-progress direct cloud run once and preserves its log after the waiter settles',async()=>{
+    const dots=await connectDots();
+    const started=await engine.sendDirectMessage({targetAgent:'dots',text:'fixture'});
+    const m=mission(started.missionId);
+    const [t]=(await tool('dots',dots,'get_pending_tasks')).tasks;
+    expect((await tool('dots',dots,'report_task_progress',{task_id:t.task_id,message:'fixture'})).ok).toBe(true);
+    expect((await remote('get_mission_feed',m)).active_dots_tasks).toHaveLength(1);
+    engine.abortMission(m.id);
+    const stopFeed=await remote('get_mission_feed',m);
+    expect(m.runs[0]).toMatchObject({status:'aborted',errorText:expect.stringContaining('remote execution may continue')});
+    expect(engine.getSnapshot().liveAgents.dots.state).toBe('idle');
+    expect((await tool('dots',dots,'reply_to_task',{task_id:t.task_id,response:'late'})).cancelled).toBe(true);
+    expect(await remote('get_mission_feed',m)).toEqual(stopFeed);
+    expect(stopFeed.status).toBe('aborted');
+  });
+
   it('defaults sync off, ignores unowned worktrees and sends one conflict task and Duet wake per head pair',async()=>{
     const dots=await connectDots();
     const {url,events}=await receiver(), cfg=engine.getSnapshot().settings;
@@ -687,6 +805,15 @@ describe('mission pipeline (public engine entry points, actual Git, MCP and loca
       expect(m.reports.filter(r=>r.title.includes('PR #12'))).toHaveLength(1);
       expect(m.prSyncConflict?.dispatched).toBe(true);
       await vi.waitFor(()=>expect(events.filter(e=>e.event==='pr_sync_conflict')).toHaveLength(1),eventWait);
+      m.status='completed';
+      const feed=await remote('get_mission_feed',m);
+      expect(feed.active_dots_tasks).toHaveLength(1);
+      expect(feed.active_dots_tasks[0].task_id).toBe(pending[0].task_id);
+      expect((await remote('stop_mission',m)).cancelled_dots_tasks).toHaveLength(1);
+      await engine.checkMissionPullRequests();
+      expect((await tool('dots',dots,'get_pending_tasks')).count).toBe(0);
+      expect((await tool('dots',dots,'reply_to_task',{task_id:pending[0].task_id,response:'late'})).cancelled).toBe(true);
+      expect(m.prSyncConflict?.finished).toBe(true);
     } finally {identity.mockRestore();origin.mockRestore();vi.mocked(prSync.readOpenAccPr).mockRestore();merge.mockRestore();}
   });
 

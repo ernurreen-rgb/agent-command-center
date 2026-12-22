@@ -404,6 +404,7 @@ export interface OrchestratorSnapshot {
   liveAgents: Record<AgentId, LiveAgentState>;
   projectContexts: Record<string, ProjectContext>;
   dotsStatus: DotsBridgeStatus;
+  activeDotsMissionIds?: string[];
   bridgePort: number;
   agyMcpConnected: boolean;
   driveSyncStatus?: {
