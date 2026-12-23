@@ -347,11 +347,9 @@ export const TeamDrawer: React.FC<TeamDrawerProps> = ({
                                     : `Локальный мост :${dotsStatus?.port ?? 47821}`
                             : dotsStatus?.dotsSubscriptions?.length
                               ? `Подключён · ${dotsStatus.dotsSubscriptions.length} подп.`
-                              : dotsStatus?.dotsTokensCount
-                                ? 'Подключён · OAuth'
-                                : dotsStatus?.tunnelActive
-                                  ? 'Мост и туннель готовы'
-                                  : `Локальный мост :${dotsStatus?.port ?? 47821}`}
+                              : dotsStatus?.dotsSseClientsCount
+                                ? 'Подключён · SSE'
+                                : 'Нет подписки или SSE · нужен опрос'}
                         </span>
                         <button
                           onClick={onOpenDotsSettings}

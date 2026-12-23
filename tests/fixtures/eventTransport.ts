@@ -4,6 +4,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { expect } from 'vitest';
+import { OrchestratorEngine } from '../../electron/orchestrator/engine';
+import { StateStore } from '../../electron/orchestrator/store';
 import { DEFAULT_DOTS_SYSTEM_PROMPT, DotsBridgeServer } from '../../electron/orchestrator/dotsBridge';
 
 export const DOTS = '/mcp', DUET = '/mcp/duet', WORKER = '/mcp/worker';
@@ -14,7 +16,7 @@ export const fixture = {
   duet: 'synthetic-duet-access', key: 'synthetic-duet-key', worker: 'synthetic-worker-access',
 };
 
-export async function eventBridge() {
+export async function eventBridge(withEngine = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acc-events-'));
   // Stable resource identity even on an ephemeral listening port. Never dial this host.
   const authority = 'https://bridge.fixture.invalid';
@@ -32,16 +34,30 @@ export async function eventBridge() {
     agent: t.agent, createdAt, redirectUris: ['http://localhost/test-redirect']}));
   fs.writeFileSync(path.join(dir, 'dots-bridge-state.json'),
     JSON.stringify({bridgeAddress: authority, duetApiKey: fixture.key, tokens, clients, subscriptions: []}));
-  const bridge = new DotsBridgeServer(dir, {
+  const config = {
     enabled: true, port: 0, requireOAuth: true, publicUrl: authority, ngrokDomain: '', systemPrompt: DEFAULT_DOTS_SYSTEM_PROMPT,
-  }, {
-    onStatusChanged() {}, workerUsed: () => false,
-    onGetTeamStatus: async () => ({}), onGetProjectDiff: async () => ({}),
-    onDelegateLocal: async () => ({ok: true, agent: 'codex', output: ''}),
-    onSendReport: async () => ({ok: true, reportId: 'report'}),
-  });
-  const port = await bridge.startServer(0);
-  const base = 'http://127.0.0.1:' + port;
+  };
+  let engine:OrchestratorEngine|undefined;
+  function makeBridge() {
+    if (withEngine) {
+      const store=new StateStore(dir);
+      store.updateSettings({dotsBridge:config,projectPath:dir});store.flushSync();
+      engine=new OrchestratorEngine(dir,dir,{onSnapshotChanged(){},onStreamEvent(){},onNotify(){}});
+      return (engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
+    }
+    return new DotsBridgeServer(dir,config,{
+      onStatusChanged() {}, workerUsed: () => false,
+      onGetTeamStatus: async () => ({}), onGetProjectDiff: async () => ({}),
+      onDelegateLocal: async () => ({ok: true, agent: 'codex', output: ''}),
+      onSendReport: async () => ({ok: true, reportId: 'report'}),
+    });
+  }
+  let bridge=makeBridge();
+  let base='http://127.0.0.1:' + await bridge.startServer(0);
+  async function restart() {
+    if (engine) await engine.shutdown(); else bridge.shutdown();
+    bridge=makeBridge();base='http://127.0.0.1:' + await bridge.startServer(0);
+  }
   const requests = new Set<http.ClientRequest>();
   const receivers: http.Server[] = [];
   let id = 0;
@@ -85,10 +101,10 @@ export async function eventBridge() {
       project_name: 'Project-' + targetAgent, workspace_path: workspacePath,
       channel: targetAgent === 'duet' ? 'duet' : 'default', created_at: expect.any(String)}};
   }
-  function stream(route: string, key: string) {
+  function stream(route: string, key: string, lastId?:string) {
     return new Promise<{ frames: string[]; closed: Promise<void>; disconnect: () => void }>((resolve, reject) => {
       const req = http.get(new URL(route, base), {agent: false,
-        headers: {Accept: 'text/event-stream', Authorization: 'Bearer ' + key}}, res => {
+        headers: {Accept: 'text/event-stream', Authorization: 'Bearer ' + key,...(lastId?{'Last-Event-ID':lastId}:{})}}, res => {
         if (res.statusCode !== 200 || !res.headers['content-type']?.startsWith('text/event-stream')) {
           res.resume(); reject(new Error('Expected SSE, received HTTP ' + res.statusCode)); return;
         }
@@ -111,7 +127,7 @@ export async function eventBridge() {
       req.once('error', reject);
     });
   }
-  async function callback() {
+  async function callback(onDelivery?:()=>Promise<void>) {
     const bytes = Buffer.from('test-only-webhook-signing-secret');
     const secret = 'whsec_' + bytes.toString('base64');
     const calls: Array<{body: any; signed: boolean; path: string}> = [];
@@ -124,6 +140,7 @@ export async function eventBridge() {
       const expected = 'v1,' + crypto.createHmac('sha256', bytes).update([id, ts, raw].join('.')).digest('base64');
       const signed = !!id && typeof ts === 'string' && /^\d+$/.test(ts) && req.headers['webhook-signature'] === expected;
       calls.push({body, signed, path: req.url!});
+      if (body.name===EVENT) await onDelivery?.();
       res.writeHead(signed ? 200 : 400, {'Content-Type': 'application/json', Connection: 'close'});
       res.end(JSON.stringify(body.type === 'verification'
         ? {challenge: req.url === '/decline' ? 'not-verified' : body.challenge} : {ok: true}));
@@ -135,11 +152,11 @@ export async function eventBridge() {
   }
   async function close() {
     for (const req of requests) req.destroy();
-    bridge.shutdown();
+    if (engine) await engine.shutdown(); else bridge.shutdown();
     await Promise.all(receivers.map(s => new Promise<void>(ok => { s.close(() => ok()); s.closeAllConnections(); })));
     fs.rmSync(dir, {recursive: true, force: true});
   }
-  return {bridge, expiresAt, post, rpc, dispatch, stream, callback, close};
+  return {get bridge(){return bridge;}, restart, expiresAt, post, rpc, dispatch, stream, callback, close};
 }
 
 export function messages(frames: string[]) {

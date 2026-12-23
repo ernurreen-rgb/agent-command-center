@@ -2,6 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DotsTaskRecord } from '../electron/orchestrator/dotsBridge';
 import { DAY, DOTS, DUET, WORKER, EVENT, eventBridge, fixture, messages } from './fixtures/eventTransport';
 
+// Tunnel binaries on the runner are not part of this HTTP transport fixture.
+vi.mock('node:child_process', async importOriginal => {
+  const real=await importOriginal<typeof import('node:child_process')>();
+  return {...real,spawnSync:(...args:Parameters<typeof real.spawnSync>) =>
+    args[0]==='where.exe' && Array.isArray(args[1]) && ['ngrok','cloudflared','ssh'].includes(args[1][0])
+      ? {status:1,stdout:''} : Reflect.apply(real.spawnSync,null,args)};
+});
+
 type Harness = Awaited<ReturnType<typeof eventBridge>>;
 const pauseLimit = {timeout: 3000, interval: 10};
 const realSetTimeout = setTimeout, realClearTimeout = clearTimeout;
@@ -31,6 +39,142 @@ describe('ordinary MCP events over authenticated loopback HTTP', () => {
     call(route, key, 'events/subscribe', {name: EVENT, delivery: {url, secret}});
   const counts = (dots: number, duet: number) => expect(h.bridge.getStatus())
     .toMatchObject({dotsSseClientsCount: dots, duetSseClientsCount: duet});
+
+  const tool = async (name:string, args:object={}, key=fixture.dots) =>
+    JSON.parse((await call(DOTS,key,'tools/call',{name,arguments:args})).content[0].text);
+  const rotate = (key:string) => h.post('/oauth/token', new URLSearchParams({
+    grant_type:'refresh_token',refresh_token:key+'-refresh',client_id:key+'-client',
+  }));
+
+  it.each(['revoke token','disconnect audience'])('preserves only the exact ordinary subscription on refresh/restart, until %s',async mode=>{
+    const hook=await h.callback(), other=await h.callback();
+    const a=await subscribe(hook.url,hook.secret), b=await subscribe(other.url,other.secret,DOTS,fixture.otherDots);
+    const oldStream=await h.stream(DOTS,fixture.dots);
+    const result=await rotate(fixture.dots);
+    expect(result.status).toBe(200);const fresh=result.json.access_token;
+    await closedNow(oldStream);
+    expect((await h.post(DOTS,{jsonrpc:'2.0',id:1,method:'ping'},fixture.dots)).status).toBe(401);
+    expect((await h.rpc(DOTS,fresh,'events/refresh',{id:b.id})).error.code).toBe(-32602);
+    expect((await h.rpc(DOTS,fixture.otherDots,'events/refresh',{id:a.id})).error.code).toBe(-32602);
+    expect(h.bridge.getStatus().dotsSubscriptions.find(x=>x.id===a.id)?.refreshBefore).toBe(a.refreshBefore);
+    await h.restart();
+    expect((await call(DOTS,fresh,'events/refresh',{id:a.id})).id).toBe(a.id);
+    const active=h.dispatch('dots','persisted');
+    await vi.waitFor(()=>expect(other.calls.filter(x=>x.body.name===EVENT)).toHaveLength(1),pauseLimit);
+    expect(hook.calls.filter(x=>x.body.name===EVENT)).toMatchObject([{signed:true,body:{data:active.expected}}]);
+    expect(messages(oldStream.frames)).toEqual([]);
+    if (mode==='revoke token') expect((await h.post('/oauth/revoke',new URLSearchParams({token:fresh}))).status).toBe(200);
+    else h.bridge.revokeAllConnections('dots');
+    expect((await h.post(DOTS,{jsonrpc:'2.0',id:2,method:'ping'},fresh)).status).toBe(401);
+    h.dispatch('dots','after-revoke');
+    if (mode==='revoke token') await vi.waitFor(()=>expect(other.calls.filter(x=>x.body.name===EVENT)).toHaveLength(2),pauseLimit);
+    expect(h.bridge.getStatus().dotsSubscriptions.some(x=>x.id===a.id)).toBe(false);
+    expect(hook.calls.filter(x=>x.body.name===EVENT)).toHaveLength(1);
+  });
+
+  it('keeps exact Duet OAuth ownership without transferring key subscriptions or renewing an expired lease',async()=>{
+    vi.useFakeTimers({toFake:['Date']});
+    const hook=await h.callback();
+    const dot=await subscribe(hook.url,hook.secret);
+    vi.setSystemTime(Date.now()+DAY+1);
+    const a=await subscribe(hook.url+'/oauth',hook.secret,DUET,fixture.duet);
+    const b=await subscribe(hook.url+'/key',hook.secret,DUET,fixture.key);
+    const dt=await rotate(fixture.dots), du=await rotate(fixture.duet);
+    expect([dt.status,du.status]).toEqual([200,200]);
+    expect((await h.rpc(DOTS,dt.json.access_token,'events/refresh',{id:dot.id})).error.code).toBe(-32602);
+    expect((await call(DUET,du.json.access_token,'events/refresh',{id:a.id})).id).toBe(a.id);
+    expect((await h.rpc(DUET,du.json.access_token,'events/refresh',{id:b.id})).error.code).toBe(-32602);
+    expect((await h.rpc(DUET,fixture.key,'events/refresh',{id:a.id})).error.code).toBe(-32602);
+    expect((await rotate(fixture.worker)).status).toBe(400);
+  });
+
+  it('replays only pending ordinary work on subscribe and resumes SSE after the last delivered event',async()=>{
+    h.dispatch('dots','private',true);h.dispatch('duet','wrong-agent');
+    const dead=h.dispatch('dots','cancelled');dead.task.abort();
+    const moving=h.dispatch('dots','already-working');
+    await tool('report_task_progress',{task_id:moving.task.taskId,message:'working'});
+    h.bridge.dispatchTask({missionId:'receipt',title:'receipt',from:'user',prompt:'receipt',projectPath:'/test',receiptOnly:true});
+    const a=h.dispatch('dots','first'),b=h.dispatch('dots','second');
+    const page=await poll(), first=page.events.find((e:any)=>e.data.task_id===a.task.taskId);
+    const stream=await h.stream(DOTS,fixture.dots,first.eventId);
+    const worker=await h.stream(WORKER,fixture.worker);
+    const hook=await h.callback();await subscribe(hook.url,hook.secret);
+    await vi.waitFor(()=>expect(hook.calls.filter(x=>x.body.name===EVENT)).toHaveLength(2),pauseLimit);
+    expect(hook.calls.filter(x=>x.body.name===EVENT).map(x=>x.body.data.task_id)).toEqual([a.task.taskId,b.task.taskId]);
+    const status=await tool('get_connection_status');
+    expect(status).toMatchObject({pending_tasks_count:2,push:{ready:true,webhook_subscriptions:1,sse_clients:1}});
+    const live=h.dispatch('dots','positive-control');
+    await vi.waitFor(()=>expect(messages(stream.frames).map(x=>x.params.data.data.task_id)).toEqual([b.task.taskId,live.task.taskId]),pauseLimit);
+    expect(messages(worker.frames)).toEqual([]);
+    expect((await poll()).events.map((e:any)=>e.eventId)).toEqual([...page.events.map((e:any)=>e.eventId),
+      messages(stream.frames)[1].params.data.eventId]);
+  });
+
+  it('coalesces callback catch-up by recipient, respects exact grants and caps status-triggered attempts',async()=>{
+    vi.useFakeTimers({toFake:['Date']});
+    const hook=await h.callback();h.dispatch('dots','bounded');
+    await subscribe(hook.url,hook.secret);
+    const events=()=>hook.calls.filter(x=>x.body.name===EVENT);
+    await vi.waitFor(()=>expect(events()).toHaveLength(1),pauseLimit);
+    const advance=()=>vi.setSystemTime(Date.now()+31_000);
+    await Promise.all(Array.from({length:8},()=>tool('get_connection_status')));
+    expect(events()).toHaveLength(1);
+    advance();await tool('get_connection_status',{},fixture.otherDots);expect(events()).toHaveLength(1);
+    for (const count of [2,3]) {
+      await tool('get_connection_status');await vi.waitFor(()=>expect(events()).toHaveLength(count),pauseLimit);
+      advance();
+    }
+    await tool('get_connection_status');await subscribe(hook.url,hook.secret);
+    const next=h.dispatch('dots','barrier');
+    await vi.waitFor(()=>expect(events().at(-1)?.body.data.task_id).toBe(next.task.taskId),pauseLimit);
+    expect(events()).toHaveLength(4);
+    expect(new Set(events().slice(0,3).map(x=>x.body.eventId)).size).toBe(1);
+    expect(events().every(x=>x.signed)).toBe(true);
+  });
+
+  it('rechecks a subscription grant between queued callback deliveries',async()=>{
+    h.dispatch('dots','first');h.dispatch('dots','still-pending');
+    let revoked!:()=>void;const barrier=new Promise<void>(r=>revoked=r);
+    const hook=await h.callback(async()=>{
+      await h.post('/oauth/revoke',new URLSearchParams({token:fixture.dots}));revoked();
+    });
+    await subscribe(hook.url,hook.secret);
+    await barrier;
+    const control=await h.callback();await subscribe(control.url,control.secret,DOTS,fixture.otherDots);
+    await vi.waitFor(()=>expect(control.calls.filter(x=>x.body.name===EVENT)).toHaveLength(2),pauseLimit);
+    expect(hook.calls.filter(x=>x.body.name===EVENT)).toHaveLength(1);
+  });
+
+  it('bounds repeated fresh SSE connections without creating new events',async()=>{
+    vi.useFakeTimers({toFake:['Date']});
+    const original=h.dispatch('dots','queued').task.taskId;
+    const first=await h.stream(DOTS,fixture.dots);
+    await vi.waitFor(()=>expect(messages(first.frames)[0]?.params.data.data.task_id).toBe(original),pauseLimit);
+    first.disconnect();await first.closed;
+    const second=await h.stream(DOTS,fixture.dots);
+    const fresh=h.dispatch('dots','live-barrier').task.taskId;
+    await vi.waitFor(()=>expect(messages(second.frames).map(x=>x.params.data.data.task_id)).toEqual([fresh]),pauseLimit);
+    vi.setSystemTime(Date.now()+31_000);await tool('get_connection_status');
+    await vi.waitFor(()=>expect(messages(second.frames).map(x=>x.params.data.data.task_id)).toEqual([fresh,original]),pauseLimit);
+    expect((await poll()).events).toHaveLength(2);
+  });
+
+  it('surfaces missing push in team status and dispatch progress, then observes subscription and SSE independently',async()=>{
+    await h.close();h=await eventBridge(true);
+    const readiness=async()=>(await tool('get_team_status')).agents.find((a:any)=>a.id==='dots').push;
+    expect(await readiness()).toEqual({webhook_subscriptions:0,sse_clients:0,ready:false});
+    const lines:string[]=[];
+    h.bridge.dispatchTask({targetAgent:'dots',missionId:'feed',from:'user',title:'feed',prompt:'private fixture',
+      projectPath:'/test',onProgress:line=>lines.push(line)});
+    expect(lines.join(' ')).toContain('get_pending_tasks()');
+    expect(lines.join(' ')).toContain('Нет активной подписки или SSE');
+    const stream=await h.stream(DOTS,fixture.dots);
+    await vi.waitFor(()=>expect(messages(stream.frames)).toHaveLength(1),pauseLimit);
+    expect(await readiness()).toEqual({webhook_subscriptions:0,sse_clients:1,ready:true});
+    const hook=await h.callback();await subscribe(hook.url,hook.secret);
+    expect(await readiness()).toEqual({webhook_subscriptions:1,sse_clients:1,ready:true});
+    for(const secret of [hook.url,hook.secret,fixture.dots,'private fixture'])expect(lines.join(' ')).not.toContain(secret);
+  });
 
   it('advertises poll for ordinary clients only; worker subscription never exposes an ordinary cursor', async () => {
     for (const [route, key] of [[DOTS, fixture.dots], [DUET, fixture.key], [WORKER, fixture.worker]]) {

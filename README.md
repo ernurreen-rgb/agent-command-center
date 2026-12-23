@@ -6,6 +6,7 @@ Desktop orchestrator for **Claude Code**, **Codex CLI**, and **Antigravity CLI (
 
 - **Dynamic Chief Orchestrator:** Pick which harness commands the mission (`Claude`, `Codex`, or `Antigravity`) while the others act as specialist subordinates in the same workspace.
 - **Native MCP Bridge (`command_center`):** Exposes `delegate_to_agent`, `delegate_parallel`, `send_report`, `request_approval`, `get_team_status`, `get_project_diff`, and `open_in_browser` to the active Chief AI.
+- **Mission scratch space:** Each ordinary mission gets a [managed temporary directory](docs/mission-scratch.md) for verification clones, logs, and other disposable files.
 - **Parallel Delegation & Direct Chat:** Run multiple agents concurrently on independent subtasks, filter the conversation feed per model, or message any model directly.
 - **Live Activity & Clickable Files:** Expandable inline step progress during runs, plus clickable file links in reports and messages (HTML files open directly in your browser).
 - **Shared Project Instructions & Memory:** Define rules and persistent facts once per project folder (with one-click import from `CLAUDE.md` / `AGENTS.md`) — automatically injected into Claude, Codex, and Antigravity.
