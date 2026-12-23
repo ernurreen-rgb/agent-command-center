@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import {vi,it,expect,beforeEach,afterEach,describe} from 'vitest';
@@ -19,6 +19,9 @@ vi.mock('node:child_process', async importOriginal => {
   const real = await importOriginal<typeof import('node:child_process')>();
   return {...real, spawn:vi.fn(real.spawn), spawnSync:vi.fn(real.spawnSync)};
 });
+
+// Keep native delegates independent of mockReset and of any later test wrapper.
+const nativeChild = await vi.importActual<typeof import('node:child_process')>('node:child_process');
 
 describe('OAuth bridge authority selection', () => {
   it('allows only the configured public authority or the bound loopback listener', () => {
@@ -42,7 +45,8 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
   let hooks:http.Server[] = [];
   const approve=vi.fn(async()=>true);
   const connectionConsent=vi.fn(async()=>true);
-  const newEngine=()=>new OrchestratorEngine(dir,dir,{onSnapshotChanged:()=>{},onStreamEvent:()=>{},onNotify:()=>{},
+  const snapshots = new EventEmitter();
+  const newEngine=()=>new OrchestratorEngine(dir,dir,{onSnapshotChanged:()=>{ snapshots.emit('change'); },onStreamEvent:()=>{},onNotify:()=>{},
     onConfirmRemoteRun:approve,onConfirmDotsConnection:connectionConsent});
   async function start(){
     engine=newEngine();
@@ -53,7 +57,27 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     vi.spyOn(cli,'probeAllAuthQuotas').mockResolvedValue(snapshot.authQuotas);
     await engine.init(); base=engine.getSnapshot().dotsStatus.localUrl;
   }
+  const providers = ['ngrok','cloudflared','ssh'];
+  const binaryName = (file:string) => file.split(/[/\\]/).at(-1)?.replace(/\.exe$/i,'') || '';
+  let installed: (provider:string) => boolean;
+  function isolateTunnelDiscovery() {
+    installed = () => false;
+    const exists = fs.existsSync.bind(fs);
+    vi.spyOn(fs,'existsSync').mockImplementation(file => {
+      const name = binaryName(String(file));
+      return providers.includes(name) ? installed(name) : exists(file);
+    });
+    vi.mocked(spawn).mockImplementation(nativeChild.spawn);
+    vi.mocked(spawnSync).mockImplementation(((cmd:string,args:string[],opts:unknown) => {
+      if (cmd !== 'where.exe' || !providers.includes(args[0])) return Reflect.apply(nativeChild.spawnSync,null,[cmd,args,opts]);
+      const present = installed(args[0]);
+      return {status:present ? 0 : 1,stdout:present ? args[0] : ''};
+    }) as typeof spawnSync);
+  }
   beforeEach(async()=>{
+    // Status snapshots discover providers even before init. Never spawn where.exe
+    // or inspect host tunnel installations; keep the actual resolver and status code.
+    isolateTunnelDiscovery();
     dir=fs.mkdtempSync(path.join(os.tmpdir(),'acc-single-')); hooks=[];
     // Keep the exact approved resource stable even while other test files start servers in parallel.
     const reservation=http.createServer();
@@ -68,7 +92,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     connectionConsent.mockReset().mockResolvedValue(true);
     await start(); duet=engine.generateDuetApiKey().apiKey;
   });
-  afterEach(async()=>{vi.useRealTimers();await engine.shutdown();vi.restoreAllMocks();vi.mocked(spawn).mockReset();vi.mocked(spawnSync).mockReset();vi.unstubAllGlobals();
+  afterEach(async()=>{await engine.shutdown();vi.useRealTimers();vi.restoreAllMocks();vi.mocked(spawn).mockReset();vi.mocked(spawnSync).mockReset();vi.unstubAllGlobals();
     await Promise.all(hooks.map(h=>new Promise<void>(ok=>{h.close(()=>ok());h.closeAllConnections();})));fs.rmSync(dir,{recursive:true,force:true});});
   async function post(route:string,payload:object|string,key?:string,transport=base){
     const form=payload instanceof URLSearchParams, body=form?payload.toString():JSON.stringify(payload);
@@ -106,12 +130,15 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
   const claim=(w:string,t:string,attempt_id='execution')=>wt(w,'claim_task',{task_id:t,attempt_id});
   const submit=(id='fixture-1',key=duet,prompt='Private synthetic marker')=>control('start_mission',{chief_agent:'dots',prompt,request_id:id},key);
   async function endpoint(onEvent?:()=>Promise<void>){
-    const events:any[]=[];
+    const events:any[]=[], arrivals = new EventEmitter();
+    async function received(count:number) {
+      while (events.length < count) await once(arrivals,'event');
+    }
     const h=http.createServer(async(req,res)=>{const bufs=[];for await(const c of req)bufs.push(c);
-      const j=JSON.parse(Buffer.concat(bufs).toString());if(!j.challenge){events.push(j);await onEvent?.();}
+      const j=JSON.parse(Buffer.concat(bufs).toString());if(!j.challenge){events.push(j);arrivals.emit('event');await onEvent?.();}
       res.setHeader('Connection','close');res.end(JSON.stringify(j.challenge?{challenge:j.challenge}:{ok:true}));});
     await new Promise<void>(ok=>h.listen(0,'127.0.0.1',ok));hooks.push(h);
-    return {events,delivery:{url:'http://127.0.0.1:'+(h.address() as {port:number}).port,secret:'synthetic-hint-secret'}};
+    return {events,received,delivery:{url:'http://127.0.0.1:'+(h.address() as {port:number}).port,secret:'synthetic-hint-secret'}};
   }
   it.each(['dots','duet'] as const)('revokes only the approved %s audience and shared legacy grants',async selected=>{
     const chosen=selected==='dots'?'/mcp':'/mcp/duet', other=selected==='dots'?'/mcp/duet':'/mcp';
@@ -201,22 +228,10 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       }
       kill() { queueMicrotask(() => this.exit(0)); return true; }
     }
-    const exists = fs.existsSync.bind(fs);
-    const executables = ['ngrok','cloudflared','ssh'];
-    const candidate = (filename:string) => filename.split(/[/\\]/).at(-1)?.replace(/\.exe$/i,'') || '';
-    vi.spyOn(fs,'existsSync').mockImplementation(file => {
-      const name = candidate(String(file));
-      return executables.includes(name) ? name !== 'ngrok' || state.ngrok : exists(file);
-    });
-    const realSync = vi.mocked(spawnSync).getMockImplementation()!;
-    vi.mocked(spawnSync).mockImplementation(((cmd:string,args:string[],opts:unknown) =>
-      cmd === 'where.exe' && executables.includes(args[0])
-        ? {status:args[0] === 'ngrok' && !state.ngrok ? 1 : 0,stdout:args[0]}
-        : Reflect.apply(realSync,null,[cmd,args,opts])) as typeof spawnSync);
-    const realSpawn = vi.mocked(spawn).getMockImplementation()!;
+    installed = name => name !== 'ngrok' || state.ngrok;
     vi.mocked(spawn).mockImplementation(((cmd:string,args:string[],opts:unknown) => {
-      const name = candidate(cmd);
-      if (!executables.includes(name)) return Reflect.apply(realSpawn,null,[cmd,args,opts]);
+      const name = binaryName(cmd);
+      if (!providers.includes(name)) return Reflect.apply(nativeChild.spawn,null,[cmd,args,opts]);
       const proc = new FakeTunnel();
       launches.push({name,at:Date.now(),target:args[1],proc});
       if (!state.online && state.failure === 'exit') queueMicrotask(() => proc.exit());
@@ -231,6 +246,38 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     });
     vi.stubGlobal('fetch',fetchAgent);
     return {state,launches,fetchAgent,entry,reply};
+  }
+
+  it.each([1,2])('forwards non-provider processes through the native delegates after resets (round %i)', async () => {
+    fakeProvider();
+    const args = ['-e', 'process.stdout.write("fixture-ok")'];
+    const sync = spawnSync(process.execPath, args, {encoding:'utf8'});
+    expect([sync.status, sync.stdout]).toEqual([0, 'fixture-ok']);
+    const child = spawn(process.execPath, args, {stdio:['ignore','pipe','ignore']});
+    let output = ''; child.stdout.on('data', chunk => { output += String(chunk); });
+    expect((await once(child, 'close'))[0]).toBe(0);
+    expect(output).toBe('fixture-ok');
+  });
+
+  it('isolates provider discovery from the host before startup, across restart and when availability changes',async () => {
+    const available = () => engine.getSnapshot().dotsStatus.tunnelAvailable;
+    expect(available()).toEqual({ngrok:false,cloudflared:false,ssh:false});
+    await engine.shutdown(); await start();
+    expect(available()).toEqual({ngrok:false,cloudflared:false,ssh:false});
+    const {state} = fakeProvider();
+    expect(available()).toEqual({ngrok:true,cloudflared:true,ssh:true});
+    state.ngrok = false;
+    expect(available()).toEqual({ngrok:false,cloudflared:true,ssh:true});
+  });
+
+  // updateSettings starts applySettings without returning its promise. Await the
+  // actual operation so listener assertions never depend on a polling interval.
+  function updateBridge(patch: Parameters<typeof engine.updateSettings>[0]) {
+    const apply = vi.spyOn(server(),'applySettings');
+    const next = apply.mock.calls.length;
+    engine.updateSettings(patch);
+    expect(apply).toHaveBeenCalledTimes(next+1);
+    return apply.mock.results[next].value;
   }
 
   function setStatic(autoStartTunnel: boolean | undefined) {
@@ -305,24 +352,25 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     const {d,w,t} = await staticArtifacts();
     const saved = readBridgeState();
     const cfg = engine.getSnapshot().settings.dotsBridge;
-    const settings = (patch:Partial<typeof cfg>) => engine.updateSettings({dotsBridge:{...cfg,...patch}});
-    settings({enabled:false});
+    const settings = (patch:Partial<typeof cfg>) => updateBridge({dotsBridge:{...cfg,...patch}});
+    // Disabling must take effect in this turn; only enabling waits for listen().
+    void settings({enabled:false});
     expect(server().getStatus().running).toBe(false);
     expect(server().acceptsWorker((engine.getSnapshot().missions.find(m=>m.id === t.mission_id)!).standalone!.worker)).toBe(false);
     expect(readBridgeState()).toEqual(saved);
     expect(leasePhase(t.mission_id)).toBe('pending');
-    settings({enabled:true});
-    await vi.waitFor(() => expect(server().getStatus().running).toBe(true));
+    await settings({enabled:true});
+    expect(server().getStatus().running).toBe(true);
     expect((await rpc('/mcp',d,'ping')).status).toBe(503);
     expect((await server().startTunnel()).ok).toBe(true);
     expect((await rpc('/mcp',d,'ping')).status).toBe(200);
     expect(readBridgeState()).toEqual(saved);
-    settings({enabled:false});
-    settings({enabled:false,ngrokDomain:'changed.fixture.invalid'});
+    void settings({enabled:false});
+    void settings({enabled:false,ngrokDomain:'changed.fixture.invalid'});
     expect(readBridgeState()).toMatchObject({bridgeAddress:'https://changed.fixture.invalid',tokens:[],subscriptions:[]});
     expect(leasePhase(t.mission_id)).toBe('aborted');
-    settings({enabled:true});
-    await vi.waitFor(() => expect(server().getStatus().running).toBe(true));
+    await settings({enabled:true});
+    expect(server().getStatus().running).toBe(true);
     expect((await server().startTunnel()).ok).toBe(true);
     expect((await rpc('/mcp',d,'ping')).status).toBe(401);
     expect((await rpc('/mcp/worker',w,'ping')).status).toBe(401);
@@ -552,8 +600,10 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       launches[0].proc.exit();
       expect(server().getStatus().reconnecting).toBe(true);
     }
-    engine.updateSettings({dotsBridge:{...engine.getSnapshot().settings.dotsBridge,port}});
-    await vi.waitFor(() => expect(launches.at(-1)!.target).toBe('127.0.0.1:' + port));
+    const restart = vi.spyOn(server(),'startTunnel');
+    await updateBridge({dotsBridge:{...engine.getSnapshot().settings.dotsBridge,port}});
+    expect(launches.at(-1)!.target).toBe('127.0.0.1:' + port);
+    const restarted = restart.mock.results.at(-1)!.value;
     base = server().getStatus().localUrl;
     expect(base).toBe('http://127.0.0.1:' + port);
     if (old) {
@@ -562,7 +612,8 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       expect(await server().startTunnel('ngrok')).toMatchObject({ok:false,error:expect.stringContaining('already starting')});
       releaseNew(reply([entry('127.0.0.1:' + port)]));
     }
-    await vi.waitFor(() => expect(server().getStatus().tunnelActive).toBe(true));
+    await restarted;
+    expect(server().getStatus().tunnelActive).toBe(true);
     expect(launches).toHaveLength(mode === 'starting' ? 3 : 2);
     await expect(rpc('/mcp',d,'ping',{},oldBase)).rejects.toThrow();
     expect((await rpc('/mcp',d,'ping')).status).toBe(200);
@@ -600,10 +651,12 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect(first).not.toBe(last);
     const cfg = engine.getSnapshot().settings.dotsBridge;
     // No await between edits: the first listener has not finished binding yet.
+    const restart = vi.spyOn(server(),'startTunnel');
     const a = server().applySettings({...cfg,port:first});
     const b = server().applySettings({...cfg,port:last});
     await Promise.all([a,b]);
-    await vi.waitFor(() => expect(server().getStatus().tunnelActive).toBe(true));
+    await restart.mock.results.at(-1)!.value;
+    expect(server().getStatus().tunnelActive).toBe(true);
     expect(server().getStatus().localUrl).toBe('http://127.0.0.1:' + last);
     expect(launches.map(p=>p.target)).toEqual([original,'127.0.0.1:' + last]);
   });
@@ -702,6 +755,8 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
   });
 
   it.each(['restart','resume','drop'])('retains static-bound grants, subscriptions and pending work across %s', async event => {
+    // Recovery concerns identity and persistence, not queue retry deadlines.
+    vi.spyOn(Date,'now').mockReturnValue(Date.now());
     const restartTunnel = vi.spyOn(DotsBridgeServer.prototype,'startTunnel').mockImplementation(async function(this:DotsBridgeServer) {
       this.stopTunnel(false); return {ok:false,error:'synthetic offline provider'};
     });
@@ -934,7 +989,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await wt(otherWorker,'reply_to_task',{task_id:task.task_id,response:'other'})).ok).toBe(false);
     expect((await tool('/mcp',normal,'get_pending_tasks')).tasks).toEqual([]);
     expect((await wt(w,'reply_to_task',{task_id:task.task_id,response:'early'})).ok).toBe(false);
-    await vi.waitFor(()=>expect(endpoint1.events.length).toBe(1));expect(endpoint2.events).toHaveLength(0);
+    await endpoint1.received(1);expect(endpoint1.events.length).toBe(1);expect(endpoint2.events).toHaveLength(0);
     for(const hidden of [task.task_id,task.mission_id,'Private synthetic marker',dir])expect(JSON.stringify(endpoint1.events)).not.toContain(hidden);
     const [a,b]=await Promise.all([wt(w,'get_pending_tasks'),wt(w,'get_pending_tasks')]);expect(a.tasks).toEqual(b.tasks);expect(a.count).toBe(1);
     expect((await claim(w,task.task_id)).claimed).toBe(true);
@@ -948,19 +1003,24 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await wt(w,'get_pending_tasks')).count).toBe(0);
   });
   it.each(['pause','stop','revoke owner','revoke worker','deadline','disable'])('prevents late poll or wake and releases the slot: %s',async action=>{
+    // Install this test's clock before init registers the actual one-second queue sweep.
+    await engine.shutdown();
+    vi.useFakeTimers({toFake:['Date','setInterval','clearInterval']});
+    await start();
     const w=await connect(), h=await endpoint();
     await rpc('/mcp/worker',w,'events/subscribe',{delivery:h.delivery});
-    const task=await submit();expect(task.ok).toBe(true);await vi.waitFor(()=>expect(h.events.length).toBe(1));
+    const task=await submit();expect(task.ok).toBe(true);await h.received(1);expect(h.events.length).toBe(1);
     const cfg=engine.getSnapshot().settings;
     if(action==='pause')engine.updateSettings({remoteControl:{...cfg.remoteControl,paused:true}});
     if(action==='stop')engine.abortMission(task.mission_id);
     if(action==='revoke owner')engine.revokeDuetApiKey();
     if(action==='revoke worker')await post('/oauth/revoke',new URLSearchParams({token:w}));
     if(action==='disable')engine.updateSettings({agents:{...cfg.agents,dots:{...cfg.agents.dots,enabled:false}}});
-    if(action==='deadline')vi.spyOn(Date,'now').mockReturnValue(Date.now()+CLAIM_MS+1);
+    if(action==='deadline')vi.setSystemTime(Date.now()+CLAIM_MS+1);
     if(action==='revoke worker')expect((await rpc('/mcp/worker',w,'tools/list')).status).toBe(401);
     else expect((await wt(w,'get_pending_tasks')).count).toBe(0);
-    await vi.waitFor(()=>expect(engine.getSnapshot().missions[0].status).toBe('aborted'),{timeout:4500});
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(engine.getSnapshot().missions[0].status).toBe('aborted');
     expect(h.events.length).toBe(1);
   });
   it('applies one reservation across ingress, frees stale claimed jobs without re-executing',async()=>{
@@ -1004,12 +1064,12 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     const w=await connect(), h=await endpoint();
     await rpc('/mcp/worker',w,'events/subscribe',{delivery:h.delivery});
     const t=Date.now(), now=vi.spyOn(Date,'now').mockReturnValue(t);
-    const m=await submit();await vi.waitFor(()=>expect(h.events).toHaveLength(1));
+    const m=await submit();await h.received(1);expect(h.events).toHaveLength(1);
     const cfg=engine.getSnapshot().settings;
     const tick=()=>engine.updateSettings({remoteControl:{...cfg.remoteControl}});
     now.mockReturnValue(t+1999);tick();expect(engine.getSnapshot().missions[0].standalone?.wakeAttempts).toBe(1);
-    now.mockReturnValue(t+2000);tick();await vi.waitFor(()=>expect(h.events).toHaveLength(2));
-    now.mockReturnValue(t+12000);tick();await vi.waitFor(()=>expect(h.events).toHaveLength(3));
+    now.mockReturnValue(t+2000);tick();await h.received(2);expect(h.events).toHaveLength(2);
+    now.mockReturnValue(t+12000);tick();await h.received(3);expect(h.events).toHaveLength(3);
     now.mockReturnValue(t+120000);tick();expect(engine.getSnapshot().missions[0].standalone?.wakeAttempts).toBe(3);
     expect((await wt(w,'get_pending_tasks')).count).toBe(1);expect((await control('stop_mission',{mission_id:m.mission_id})).ok).toBe(true);
     const w2=await connect(), expired=await endpoint();
@@ -1056,7 +1116,13 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     expect((await control('send_directive',{mission_id:remote.id,text:'fixture'})).ok).toBe(false);
     engine.updateSettings({chiefAgent:'dots'});const local=engine.createMission({chiefAgent:'claude',workspaceMode:'direct'});
     expect((await control('send_directive',{mission_id:local.id,text:'fixture'})).ok).toBe(true);
-    await vi.waitFor(()=>expect(engine.getSnapshot().missions.find(x=>x.id===local.id)?.chiefAgent).toBe('claude'));
+    const current = () => engine.getSnapshot().missions.find(x=>x.id===local.id);
+    // HTTP acknowledges scheduling, not completion. The synthetic chief still reads
+    // the workspace for its report; on Windows that Git process can hold the cwd.
+    while (current()?.status === 'running') await once(snapshots,'change');
+    expect(current()?.chiefAgent).toBe('claude');
+    expect(current()?.status).toBe('completed');
+    expect(runners.runCliAgent).toHaveBeenCalledWith(expect.objectContaining({agent:'claude',missionId:local.id}));
   });
   it.each([null,0,false,{},[]])('rejects a non-string mission selector without resolving another mission: %j',async selector=>{
     const local=engine.createMission({chiefAgent:'claude',workspaceMode:'direct'});
@@ -1166,7 +1232,7 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     const bridge=(engine as unknown as {dotsBridge:DotsBridgeServer}).dotsBridge;
     const task=bridge.dispatchTask({targetAgent:'dots',from:'claude',missionId:'synthetic',
       prompt:'fixture',title:'fixture',projectPath:dir});
-    await vi.waitFor(()=>expect(last.events).toHaveLength(1));task.abort();
+    await last.received(1);expect(last.events).toHaveLength(1);task.abort();
     expect(h.events).toHaveLength(1);expect(stale.events).toHaveLength(0);
   });
 
