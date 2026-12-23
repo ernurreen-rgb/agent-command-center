@@ -85,24 +85,38 @@ async function discover(): Promise<Mount[]> {
     if (process.platform === 'win32') {
       const win = process.env.SystemRoot || 'C:\\Windows';
       if (!/^[a-z]:[\\/]/i.test(win)) return [];
-      const system = path.join(win, 'System32');
-      // DriveType (GetDriveType) consumes volume metadata instead of touching a requested path.
-      // No request/path interpolation, startup profile, or synchronous child process.
+      const system = path.win32.join(win, 'System32');
+      // Only the OS volume table: never interpolate a request, inspect the target path,
+      // or infer a drive type from a drive letter, cwd, temp path, or an old table.
       const script =
         "foreach ($d in [IO.DriveInfo]::GetDrives()) { [Console]::WriteLine($d.Name + '|' + $d.DriveType) }";
-      const { stdout } = await run(
-        path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-        {
-          encoding: 'utf8',
-          cwd: system,
-          env: { SystemRoot: win, WINDIR: win, PATH: system },
-          timeout: 8000,
-          maxBuffer: 8192,
-          windowsHide: true,
+      const exe = path.win32.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const deadline = performance.now() + 18_000;
+      // The first probe pays for cold CLR startup (same 15 s as the Windows ACL
+      // probe). A timeout may be retried once on the now-warm host; never restart
+      // a permanent failure or let a delayed callback reset the wall-time budget.
+      for (const ceiling of [15_000, 3_000]) {
+        const timeout = Math.min(ceiling, Math.floor(deadline - performance.now()));
+        if (timeout < 1) break;
+        try {
+          const { stdout } = await run(exe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+            encoding: 'utf8', cwd: system, env: { SystemRoot: win, WINDIR: win, PATH: system },
+            timeout, maxBuffer: 8192, windowsHide: true,
+          });
+          if (performance.now() > deadline) return [];
+          const mounts = parseWindowsVolumes(stdout);
+          // Reject partial/malformed or contradictory inventories as a whole.
+          if (mounts.length !== stdout.trim().split(/\r?\n/).length ||
+              new Set(mounts.map(m => m.at)).size !== mounts.length) return [];
+          return mounts;
+        } catch (error) {
+          const e = error as { killed?: boolean; code?: string | number };
+          // execFile supplies killed=true for its own timeout; buffer overflow
+          // carries a separate string error code. Discard even plausible partial stdout.
+          if (e?.code !== 'ETIMEDOUT' && !(e?.killed === true && (e.code == null || typeof e.code === 'number'))) break;
         }
-      );
-      return parseWindowsVolumes(stdout);
+      }
+      return [];
     }
   } catch {
     /* an unknown volume is not treated as local */
@@ -111,12 +125,18 @@ async function discover(): Promise<Mount[]> {
 }
 
 async function table(): Promise<Mount[]> {
-  if (cache && Date.now() < cache.until) return cache.mounts;
+  if (cache && performance.now() < cache.until) return cache.mounts;
+  cache = undefined; // An expired positive result is never a fallback on failure.
   if (pending) return pending;
   pending = discover()
     .then((result) => {
       const mounts = result.sort((a, b) => b.at.length - a.at.length);
-      cache = { mounts, until: Date.now() + (mounts.length ? 15_000 : 1000) };
+      // On Windows an empty/failed probe is not evidence about the next caller's
+      // drive. Concurrent callers still share one bounded probe. Non-Windows
+      // platforms retain their existing short negative-cache behavior.
+      if (mounts.length || process.platform !== 'win32') {
+        cache = { mounts, until: performance.now() + (mounts.length ? 15_000 : 1000) };
+      }
       return mounts;
     })
     .finally(() => {
@@ -131,9 +151,11 @@ export function isAbsoluteLocalSyntax(target: string, platform = process.platfor
 }
 export async function onLocalVolume(target: string, sink: 'project' | 'audit' = 'project') {
   if (!isAbsoluteLocalSyntax(target)) return false;
-  const t = process.platform === 'win32' ? target.toLowerCase() : target;
+  const windows = process.platform === 'win32';
+  const t = windows ? target.toLowerCase() : target;
+  const sep = windows ? path.win32.sep : path.posix.sep;
   const m = (await table()).find(
-    ({ at }) => at === t || t.startsWith(at.endsWith(path.sep) ? at : at + path.sep)
+    ({ at }) => at === t || t.startsWith(at.endsWith(sep) ? at : at + sep)
   );
   return m?.kind === 'local' || (sink === 'audit' && m?.kind === 'removable');
 }

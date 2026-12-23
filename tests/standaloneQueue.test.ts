@@ -20,6 +20,9 @@ vi.mock('node:child_process', async importOriginal => {
   return {...real, spawn:vi.fn(real.spawn), spawnSync:vi.fn(real.spawnSync)};
 });
 
+// Keep native delegates independent of mockReset and of any later test wrapper.
+const nativeChild = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+
 describe('OAuth bridge authority selection', () => {
   it('allows only the configured public authority or the bound loopback listener', () => {
     const configured = 'https://bridge.fixture.invalid';
@@ -64,9 +67,9 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       const name = binaryName(String(file));
       return providers.includes(name) ? installed(name) : exists(file);
     });
-    const original = vi.mocked(spawnSync).getMockImplementation()!;
+    vi.mocked(spawn).mockImplementation(nativeChild.spawn);
     vi.mocked(spawnSync).mockImplementation(((cmd:string,args:string[],opts:unknown) => {
-      if (cmd !== 'where.exe' || !providers.includes(args[0])) return Reflect.apply(original,null,[cmd,args,opts]);
+      if (cmd !== 'where.exe' || !providers.includes(args[0])) return Reflect.apply(nativeChild.spawnSync,null,[cmd,args,opts]);
       const present = installed(args[0]);
       return {status:present ? 0 : 1,stdout:present ? args[0] : ''};
     }) as typeof spawnSync);
@@ -226,10 +229,9 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
       kill() { queueMicrotask(() => this.exit(0)); return true; }
     }
     installed = name => name !== 'ngrok' || state.ngrok;
-    const realSpawn = vi.mocked(spawn).getMockImplementation()!;
     vi.mocked(spawn).mockImplementation(((cmd:string,args:string[],opts:unknown) => {
       const name = binaryName(cmd);
-      if (!providers.includes(name)) return Reflect.apply(realSpawn,null,[cmd,args,opts]);
+      if (!providers.includes(name)) return Reflect.apply(nativeChild.spawn,null,[cmd,args,opts]);
       const proc = new FakeTunnel();
       launches.push({name,at:Date.now(),target:args[1],proc});
       if (!state.online && state.failure === 'exit') queueMicrotask(() => proc.exit());
@@ -245,6 +247,17 @@ describe('Standalone Duet → Dots, authenticated loopback MCP', () => {
     vi.stubGlobal('fetch',fetchAgent);
     return {state,launches,fetchAgent,entry,reply};
   }
+
+  it.each([1,2])('forwards non-provider processes through the native delegates after resets (round %i)', async () => {
+    fakeProvider();
+    const args = ['-e', 'process.stdout.write("fixture-ok")'];
+    const sync = spawnSync(process.execPath, args, {encoding:'utf8'});
+    expect([sync.status, sync.stdout]).toEqual([0, 'fixture-ok']);
+    const child = spawn(process.execPath, args, {stdio:['ignore','pipe','ignore']});
+    let output = ''; child.stdout.on('data', chunk => { output += String(chunk); });
+    expect((await once(child, 'close'))[0]).toBe(0);
+    expect(output).toBe('fixture-ok');
+  });
 
   it('isolates provider discovery from the host before startup, across restart and when availability changes',async () => {
     const available = () => engine.getSnapshot().dotsStatus.tunnelAvailable;
