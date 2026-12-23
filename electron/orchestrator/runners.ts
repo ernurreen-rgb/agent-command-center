@@ -24,6 +24,7 @@ export interface RunAgentOptions {
   isChief: boolean;
   permissionPreset: PermissionPreset;
   queueReview?: boolean;
+  scratchDir?: string;
   model?: string;
   effort?: EffortLevel;
   sessionId?: string;
@@ -233,6 +234,10 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
     CC_AGENT_ID: opts.agent,
     ...(opts.agent === 'claude' && opts.isChief ? { MCP_TOOL_TIMEOUT: '1800000' } : {}),
   };
+
+  // Never inherit another mission's path (Windows environment keys ignore case).
+  for (const key of Object.keys(childEnv)) if(key.toUpperCase()==='CC_SCRATCH_DIR') delete childEnv[key];
+  if(opts.scratchDir && !opts.queueReview) childEnv.CC_SCRATCH_DIR=opts.scratchDir;
 
   if (opts.queueReview) {
     for (const key of Object.keys(childEnv)) if (/^(?:CC_|GIT_|GH_)|^GITHUB_TOKEN$/i.test(key)) delete childEnv[key];
@@ -745,19 +750,10 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
       }
     };
 
-    proc.on('error', (err) => {
-      cleanupTempFiles();
-      if (!usage.durationMs) usage.durationMs = Date.now() - startedWallMs;
-      resolve({
-        ok: false,
-        aborted,
-        exitCode: -1,
-        outputText: finalResultText || textParts.join('\n').trim(),
-        errorText: clean(err.message),
-        sessionId: capturedSessionId,
-        usage,
-      });
-    });
+    // 'error' is not a process lifetime boundary (e.g. a failed kill). ChildProcess
+    // emits 'close' even on spawn failure; keep mission leases through that event.
+    let processError: string | undefined;
+    proc.on('error', (err) => { processError = clean(err.message); });
 
     proc.on('close', (code) => {
       if (stdoutBuf.trim()) parseJsonLine(stdoutBuf);
@@ -769,14 +765,14 @@ export async function runCliAgent(opts: RunAgentOptions): Promise<RunAgentResult
 
       const joinedText = textParts.join('\n');
       const combinedOutput = (finalResultText || joinedText).trim();
-      const ok = !aborted && !providerFailed && code === 0;
+      const ok = processError === undefined && !aborted && !providerFailed && code === 0;
       resolve({
         ok,
         aborted,
-        exitCode: code,
+        exitCode: processError === undefined ? code : -1,
         outputText: combinedOutput,
         failureKind: !ok && !aborted && confirmedLimit ? 'usage_limit' : undefined,
-        errorText: ok ? undefined : stderrLines.join('\n') || (providerFailed ? 'CLI сообщил об ошибке.' : `Process exited with code ${String(code)}`),
+        errorText: ok ? undefined : processError || stderrLines.join('\n') || (providerFailed ? 'CLI сообщил об ошибке.' : `Process exited with code ${String(code)}`),
         sessionId: capturedSessionId,
         usage,
       });
